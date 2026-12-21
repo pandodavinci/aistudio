@@ -1,4 +1,4 @@
-# spacebench aistudio: roadmap
+# SpaceBench AI Studio: roadmap
 
 ## The prototype: prove the whole idea, zero polish
 

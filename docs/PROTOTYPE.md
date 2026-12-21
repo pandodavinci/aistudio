@@ -1,4 +1,4 @@
-# spacebench aistudio prototype: features, verification, known gaps
+# SpaceBench AI Studio prototype: features, verification, known gaps
 
 This is the reference for reviewing the prototype (as of commit `a1123f3`, pushed to `spacebench/aistudio`). Each
 feature lists **where it lives**, **how it was verified**, and **what is not verified**. Design

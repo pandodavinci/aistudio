@@ -1,4 +1,4 @@
-# spacebench aistudio: architecture
+# SpaceBench AI Studio: architecture
 
 ```
 ┌────────────────────┐  HTTP + WebSocket  ┌──────────────────────────────────────┐

@@ -1,4 +1,4 @@
-# spacebench aistudio
+# SpaceBench AI Studio
 
 A local music studio for open music-generation models: generate songs, split them into tracks,
 play and export them, from a desktop app or from other agents over MCP. The default model is
@@ -68,7 +68,7 @@ other agents ──MCP (/mcp)────┤
 
 ### The default model: ACE Music V1 Flash
 
-aistudio does not bundle models. Its default backend drives the open-source `acemusic` Python
+AI Studio does not bundle models. Its default backend drives the open-source `acemusic` Python
 engine with the weights from Hugging Face
 ([`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)).
 Install them one of two ways.
@@ -80,19 +80,19 @@ environment for your GPU (`acemusic setup`) and downloads the weights it needs
 curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh     # Linux, macOS
 irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.ps1 | iex          # Windows
 ```
-aistudio then finds everything in `~/.local/share/acemusic/` (`runtime/` and `models/`) with no
+AI Studio then finds everything in `~/.local/share/acemusic/` (`runtime/` and `models/`) with no
 configuration. On Windows it also looks in `%LOCALAPPDATA%\acemusic`.
 
 **B. From source.** Clone [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash)
 and follow its [install guide](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/INSTALL.md)
 (`uv sync` with the extra for your platform). Download the weights with
-`hf download ACE-Music/ACE-Music-V1-Flash --local-dir <models>`. Then tell aistudio where both are:
+`hf download ACE-Music/ACE-Music-V1-Flash --local-dir <models>`. Then tell AI Studio where both are:
 ```sh
 export STUDIO_FLASH_PYTHON=/path/to/ACE-Music-V1-Flash/.venv/bin/python   # or upstream's ACEMUSIC_PYTHON
 export STUDIO_FLASH_MODELS=/path/to/models                                # contains dit/, decoder/, lm-int8/ …
 ```
 
-aistudio picks the language-model precision from what is in the models folder:
+AI Studio picks the language-model precision from what is in the models folder:
 - `lm-int8` → 8-bit, `lm-int4` → 4-bit, `lm` → 16-bit.
 - On macOS, the MLX weights.
 - `STUDIO_FLASH_BITS` overrides the choice.
@@ -204,7 +204,7 @@ Read the logs first when something goes wrong.
 
 ## License
 
-aistudio's own code has no license yet. Third-party pieces:
+AI Studio's own code has no license yet. Third-party pieces:
 - `acemusic` engine: Apache-2.0.
 - ACE Music weights: Community License.
 - LAME: LGPL, statically linked.
