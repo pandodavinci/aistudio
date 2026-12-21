@@ -28,6 +28,9 @@ pub struct GenerateRequest {
     pub keyscale: Option<String>,
     #[serde(default)]
     pub seed: Option<i64>,
+    /// Music model id (see `GET /api/music-models`). None = the default model.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Chain step 2 when the audio is ready.
     #[serde(default)]
     pub then_import: bool,
@@ -87,6 +90,9 @@ pub struct Generation {
     pub title: String,
     pub request: GenerateRequest,
     pub seed: Option<i64>,
+    /// Id of the music model that made it.
+    #[serde(default)]
+    pub model: String,
     /// What the model planned: bpm, key, caption it wrote, … (raw).
     #[serde(default)]
     pub plan: serde_json::Value,
@@ -116,6 +122,17 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub duration_secs: f64,
     pub created_at: u64,
+}
+
+/// A music model the server can run. The first available one is the default.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    /// Weights and runtime present on this machine.
+    pub available: bool,
+    /// Currently in GPU memory.
+    pub loaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

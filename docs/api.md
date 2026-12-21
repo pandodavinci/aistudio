@@ -14,6 +14,7 @@ Everything is local, so clients read audio files **directly from the paths** in
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued) |
 | POST | `/api/import` | `ImportRequest` → `Job` (queued) |
 | POST | `/api/jobs/{id}/cancel` | → `Job` |
+| GET | `/api/music-models` | → `[ModelInfo]` (picker; first available = default). `GenerateRequest.model` picks one |
 | GET | `/api/models` | → `{"state": ModelState}` |
 | POST | `/api/models/unload` | → `{"state": "unloaded"}` |
 | GET (WebSocket) | `/api/events` | server → client text frames, each one `Event` as JSON |

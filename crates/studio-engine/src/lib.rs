@@ -1,14 +1,9 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Supervision of the Python workers: the Flash music engine and the stems separator.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub mod audio;
+pub mod backend;
+pub mod flash;
+pub mod process;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use backend::{MusicBackend, catalog};
+pub use flash::{FlashConfig, FlashEngine, FlashEvent};
