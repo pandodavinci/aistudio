@@ -1,0 +1,15 @@
+/target
+**/*.rs.bk
+.venv/
+__pycache__/
+*.pyc
+# never commit weights or generated audio
+*.safetensors
+*.wav
+*.flac
+*.ogg
+*.mp3
+/models/
+/outputs/
+.env
+.claude/settings.local.json
