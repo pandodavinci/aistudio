@@ -1,6 +1,17 @@
 [package]
 name = "studio-cli"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "studio"
+path = "src/main.rs"
 
 [dependencies]
+studio-core.workspace = true
+studio-engine.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4", features = ["derive"] }

@@ -1,3 +1,107 @@
-fn main() {
-    println!("Hello, world!");
+//! Dev CLI: run step 1 (generate) or step 2 (import to tracks) without the server.
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use studio_core::GenerateRequest;
+use studio_engine::{backend::ProgressFn, catalog};
+
+#[derive(Parser)]
+#[command(name = "studio", about = "Studio dev CLI")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List music models.
+    Models,
+    /// Step 1: generate audio from a prompt.
+    Generate {
+        caption: String,
+        #[arg(long)]
+        lyrics_file: Option<PathBuf>,
+        #[arg(long)]
+        duration: Option<f64>,
+        #[arg(long)]
+        seed: Option<i64>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long, default_value = "out.wav")]
+        out: PathBuf,
+    },
+    /// Step 2: separate any audio file into tracks.
+    Import {
+        input: PathBuf,
+        #[arg(long, default_value = "tracks")]
+        out: PathBuf,
+    },
+}
+
+fn printer() -> ProgressFn {
+    let start = std::time::Instant::now();
+    let mut last = String::new();
+    Box::new(move |stage: &str, frac: Option<f32>| {
+        let line = match frac {
+            Some(f) => format!("{stage} {:>3.0}%", f * 100.0),
+            None => stage.to_string(),
+        };
+        if line != last {
+            eprintln!("[{:>6.1}s] {line}", start.elapsed().as_secs_f32());
+            last = line;
+        }
+    })
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    match Cli::parse().cmd {
+        Cmd::Models => {
+            for m in catalog() {
+                let i = m.info();
+                println!("{:<22} {:<24} {}", i.id, i.name, if i.available { "available" } else { "not installed" });
+            }
+        }
+        Cmd::Generate { caption, lyrics_file, duration, seed, model, out } => {
+            let lyrics = lyrics_file.map(std::fs::read_to_string).transpose()?;
+            let req = GenerateRequest { caption, lyrics, duration, seed, model: model.clone(), ..Default::default() };
+            let models = catalog();
+            let backend = match &model {
+                Some(id) => models.iter().find(|m| m.info().id == *id).context("unknown model")?,
+                None => models.iter().find(|m| m.info().available).context("no model available")?,
+            }
+            .clone();
+            let out = std::path::absolute(out)?;
+            // Make sure Ctrl-C still frees the GPU.
+            let b2 = backend.clone();
+            let task = tokio::spawn(async move { b2.generate(&req, &out, printer()).await.map(|g| (g, out)) });
+            tokio::select! {
+                res = task => {
+                    let res = res?;
+                    backend.unload().await;
+                    let (g, out) = res?;
+                    println!("{} ({:.1}s, seed {:?})", out.display(), g.duration_secs, g.seed);
+                    println!("plan: {}", g.plan);
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    eprintln!("interrupted; unloading");
+                    backend.unload().await;
+                    bail!("interrupted");
+                }
+            }
+        }
+        Cmd::Import { input, out } => {
+            let s = studio_engine::stems::separate(&std::path::absolute(input)?, &std::path::absolute(out)?, printer()).await?;
+            println!("{} ({:.1}s)", s.source.display(), s.duration_secs);
+            for t in s.tracks {
+                println!("  {:<7} peak {:.2}  {}", t.name, t.peak, t.path.display());
+            }
+        }
+    }
+    Ok(())
 }

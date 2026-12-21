@@ -1,0 +1,109 @@
+//! REST + WebSocket routes (docs/api.md).
+
+use axum::{
+    Json, Router,
+    extract::{Path, State, WebSocketUpgrade, ws::Message},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::json;
+use studio_core::*;
+
+use crate::state::Shared;
+
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
+        .route("/api/generations", get(generations))
+        .route("/api/projects", get(projects))
+        .route("/api/jobs", get(jobs))
+        .route("/api/jobs/{id}", get(job))
+        .route("/api/jobs/{id}/cancel", post(cancel))
+        .route("/api/generate", post(generate))
+        .route("/api/import", post(import))
+        .route("/api/music-models", get(music_models))
+        .route("/api/models", get(models))
+        .route("/api/models/unload", post(unload))
+        .route("/api/events", get(events))
+}
+
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+fn bad(e: anyhow::Error) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+}
+
+async fn generations(State(s): State<Shared>) -> Json<Vec<Generation>> {
+    Json(s.generations.read().await.clone())
+}
+
+async fn projects(State(s): State<Shared>) -> Json<Vec<Project>> {
+    Json(s.projects.read().await.clone())
+}
+
+async fn jobs(State(s): State<Shared>) -> Json<Vec<Job>> {
+    Json(s.jobs.read().await.clone())
+}
+
+async fn job(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
+    s.job(&id).await.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such job".into()))
+}
+
+async fn cancel(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
+    s.cancel(&id).await.map(Json).map_err(bad)
+}
+
+async fn generate(State(s): State<Shared>, Json(req): Json<GenerateRequest>) -> Result<Json<Job>, ApiError> {
+    s.submit(JobSpec::Generate(req)).await.map(Json).map_err(bad)
+}
+
+async fn import(State(s): State<Shared>, Json(req): Json<ImportRequest>) -> Result<Json<Job>, ApiError> {
+    s.submit(JobSpec::Import(req)).await.map(Json).map_err(bad)
+}
+
+async fn music_models(State(s): State<Shared>) -> Json<Vec<ModelInfo>> {
+    Json(s.models())
+}
+
+async fn models(State(s): State<Shared>) -> Json<serde_json::Value> {
+    Json(json!({"state": s.model_state()}))
+}
+
+async fn unload(State(s): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
+    if s.is_busy() {
+        return Err(ApiError(StatusCode::CONFLICT, "a job is running; cancel it first".into()));
+    }
+    s.unload().await;
+    Ok(Json(json!({"state": "unloaded"})))
+}
+
+async fn events(State(s): State<Shared>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |mut socket| async move {
+        let mut rx = s.events.subscribe();
+        // Start with the current model state so clients don't need a second request.
+        let hello = serde_json::to_string(&Event::Models { state: s.model_state() }).unwrap();
+        if socket.send(Message::Text(hello.into())).await.is_err() {
+            return;
+        }
+        loop {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Ok(ev) => {
+                        let text = serde_json::to_string(&ev).unwrap();
+                        if socket.send(Message::Text(text.into())).await.is_err() { break; }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                },
+                msg = socket.recv() => if !matches!(msg, Some(Ok(_))) { break },
+            }
+        }
+    })
+}

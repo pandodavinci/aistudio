@@ -4,6 +4,7 @@ pub mod audio;
 pub mod backend;
 pub mod flash;
 pub mod process;
+pub mod stems;
 
 pub use backend::{MusicBackend, catalog};
 pub use flash::{FlashConfig, FlashEngine, FlashEvent};

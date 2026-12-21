@@ -16,3 +16,7 @@ Read this first when resuming. Update it and commit after every finished piece.
 ## Facts learned while building
 - Engine output: `<out>/versions/<id>/audio.f32` = interleaved stereo f32, 48 kHz.
 - The first model load in the official app took ~4 min (13:02:49 → 13:06:59). Expect slow cold starts.
+- P1 engine bridge: `studio generate "…" --duration 30` works (2026-12-21). Cold model load ~150 s,
+  music ~53 tok/s (25 tok = 1 s of audio). Unload needed SIGKILL on the group (vLLM); VRAM back to baseline.
+- Pluggable `MusicBackend` (crates/studio-engine/src/backend.rs): Flash default; ACE-Step 1.5 listed, not installed.
+- P3/P4 server + MCP written (`studiod`, crates/studio-server); compiles; end-to-end test pending.
