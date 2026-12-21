@@ -17,6 +17,8 @@ pub struct AppState {
     queue: mpsc::UnboundedSender<String>,
     /// Id of the job the worker is running.
     running: RwLock<Option<String>>,
+    /// When the last job finished (or the server started): drives the idle unload.
+    last_activity: std::sync::Mutex<std::time::Instant>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -52,6 +54,7 @@ impl AppState {
             events,
             queue,
             running: RwLock::default(),
+            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
         });
         Ok((state, rx))
     }
@@ -178,6 +181,21 @@ impl AppState {
         self.running.try_read().map(|r| r.is_some()).unwrap_or(true)
     }
 
+    /// Free the GPU when the music model has sat unused for `after` (no job running or queued).
+    /// Matters most with no GUI (MCP only): nobody presses Unload, and the model holds ~12 GB.
+    pub async fn idle_unloader(self: Shared, after: std::time::Duration) {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            let idle = self.last_activity.lock().unwrap().elapsed();
+            let queued = self.jobs.read().await.iter().any(|j| j.status == JobStatus::Queued);
+            if idle >= after && !queued && !self.is_busy() && self.backends.iter().any(|b| b.is_loaded()) {
+                tracing::info!("music model idle for {} min: unloading to free the GPU", idle.as_secs() / 60);
+                self.unload().await;
+            }
+        }
+    }
+
     /// Save a new or changed song and tell the clients.
     async fn put_song(&self, song: Song) -> Result<()> {
         write_song(&song)?;
@@ -209,6 +227,7 @@ impl AppState {
                 JobSpec::Split { song_id } => self.run_split(&id, &song_id).await,
             };
             *self.running.write().await = None;
+            *self.last_activity.lock().unwrap() = std::time::Instant::now();
             match res {
                 Ok(song_id) => {
                     tracing::info!("job {id} done -> song {song_id}");
@@ -394,20 +413,11 @@ impl AppState {
 
     /// The music engine sizes itself to the whole GPU; separation needs ~1.5 GB.
     async fn free_vram_for_split(&self) {
-        if self.backends.iter().any(|b| b.is_loaded()) && gpu_free_mib().is_none_or(|f| f < 2500) {
+        if self.backends.iter().any(|b| b.is_loaded()) && studio_engine::gpu::free_mib().is_none_or(|f| f < 2500) {
             tracing::info!("not enough free VRAM for separation; unloading the music model");
             self.unload().await;
         }
     }
-}
-
-/// Free VRAM of GPU 0 in MiB, via nvidia-smi (Linux and Windows). None if unknown.
-fn gpu_free_mib() -> Option<u32> {
-    let out = std::process::Command::new("nvidia-smi")
-        .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).lines().next()?.trim().parse().ok()
 }
 
 fn title_from(caption: &str) -> String {

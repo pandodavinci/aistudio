@@ -1,7 +1,7 @@
 # Studio (working name)
 
 A local music-generation studio for **ACE Music V1 Flash**: a Rust server that owns the GPU,
-a [Rune](https://github.com/anomalyco/rune) desktop GUI (Linux + Windows) showing each song as separate
+a [Rune](https://github.com/anomalyco/rune) desktop GUI (Linux + Windows; macOS in progress) showing each song as separate
 tracks, and an MCP endpoint so other agents/projects can generate music.
 
 Two ways in: **generate** a song from a prompt, or **import** your own audio (FLAC/WAV/MP3/OGG).
@@ -19,14 +19,18 @@ uv sync --project worker             # separation worker env (torch + audio-sepa
 The music model uses the runtime + weights already installed by ACE Music under
 `~/.local/share/acemusic/` (override with `STUDIO_FLASH_PYTHON` / `STUDIO_FLASH_MODELS`).
 
-Run server + GUI:
+Run it (Windows: `.\scripts\run.ps1` with the same modes):
 ```bash
-scripts/run.sh
+scripts/run.sh            # app: server + GUI (closing the GUI stops a server it started)
+scripts/run.sh server     # server only, for MCP clients — no window
+scripts/run.sh gui        # GUI only, connects to a running server
 ```
+Options: `--port N` (default 7777), `--idle-unload MIN` (free the GPU after MIN idle minutes,
+default 10, 0 = never). Starting the app while a server runs just attaches the GUI to it.
 First generation loads the model (~2–3 min); after that a 30 s song takes ~30 s.
 "Unload model" in the status bar, or quitting, frees the GPU.
 
-Use it from Claude Code in any other project (with `studiod` running):
+Use it from Claude Code in any other project (with the server running, e.g. `scripts/run.sh server`):
 ```bash
 claude mcp add --transport http studio http://127.0.0.1:7777/mcp
 ```

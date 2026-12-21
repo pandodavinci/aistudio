@@ -65,10 +65,23 @@ impl FlashConfig {
     }
 }
 
+/// The acemusic data folder: `$XDG_DATA_HOME` or `~/.local/share/acemusic` on Linux **and macOS**
+/// (the engine's own docs install there on Apple silicon too), `%LOCALAPPDATA%\acemusic` on Windows.
+/// On macOS `~/Library/Application Support/acemusic` is also tried.
 fn acemusic_data_dir() -> PathBuf {
-    directories::ProjectDirs::from("", "", "acemusic")
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("acemusic"))
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !cfg!(windows) {
+        if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
+            candidates.push(PathBuf::from(x).join("acemusic"));
+        }
+        if let Some(b) = directories::BaseDirs::new() {
+            candidates.push(b.home_dir().join(".local/share/acemusic"));
+        }
+    }
+    if let Some(d) = directories::ProjectDirs::from("", "", "acemusic") {
+        candidates.push(d.data_local_dir().to_path_buf());
+    }
+    candidates.iter().find(|d| d.join("runtime").is_dir()).or(candidates.first()).cloned().unwrap_or_else(|| PathBuf::from("acemusic"))
 }
 
 fn find_runtime_python(runtime: &Path) -> Option<PathBuf> {

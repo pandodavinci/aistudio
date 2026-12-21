@@ -22,3 +22,4 @@ rmcp = { version = "3.16", features = ["server", "transport-streamable-http-serv
 schemars = "1"
 tracing-appender = "0.2"
 tower-http = { version = "0.6", features = ["trace"] }
+clap = { version = "4", features = ["derive", "env"] }

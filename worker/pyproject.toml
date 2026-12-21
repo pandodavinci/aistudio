@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Stem separation worker (audio-separator + htdemucs_6s)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "audio-separator[gpu]>=0.30",
+    # CUDA build of onnxruntime on Linux/Windows; plain on macOS (torch uses Metal/MPS there).
+    "audio-separator[gpu]>=0.30; sys_platform != 'darwin'",
+    "audio-separator>=0.30; sys_platform == 'darwin'",
     "torch",
     "numpy",
     "soundfile",
@@ -15,7 +17,8 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-torch = [{ index = "pytorch-cu128" }]
+# CUDA wheels on Linux/Windows (NVIDIA); macOS gets the regular PyPI build (Metal/MPS).
+torch = [{ index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

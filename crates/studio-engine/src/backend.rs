@@ -115,7 +115,20 @@ impl AceEngineBackend {
         if !self.variant.weights_present(&cfg.models) {
             bail!("{} is not installed", self.variant.name());
         }
-        let cfg = FlashConfig { extra_args: self.variant.extra_args(), ..cfg };
+        let mut extra_args = self.variant.extra_args();
+        // The engine budgets the card as if it were alone (12 GB card: 1 GiB LM cache). When the
+        // desktop already holds a lot of VRAM that ran out of memory at warm-up, so step down to
+        // the 10 GB plan's 512 MiB cache. STUDIO_FLASH_KV_MIB forces a value.
+        let kv_mib = std::env::var("STUDIO_FLASH_KV_MIB").ok().and_then(|v| v.parse::<u64>().ok()).or_else(|| {
+            let (free, total) = crate::gpu::vram_mib()?;
+            let used_by_others = total.saturating_sub(free);
+            (total <= 12_800 && used_by_others > 600).then_some(512)
+        });
+        if let Some(kv) = kv_mib {
+            tracing::info!("GPU already in use by other apps ({:?}); engine LM cache = {kv} MiB", crate::gpu::vram_mib());
+            extra_args.extend(["--kv-cache-memory-bytes".to_string(), (kv << 20).to_string()]);
+        }
+        let cfg = FlashConfig { extra_args, ..cfg };
         progress("loading model", None);
         tracing::info!("loading {} (python {})", self.variant.name(), cfg.python.display());
         let engine = FlashEngine::spawn(&cfg).await?;

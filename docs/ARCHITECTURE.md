@@ -113,6 +113,29 @@ Files are encoded in parallel (one thread each): a 4-min song, mix + 6 tracks �
 Licence note: LAME is LGPL and statically linked; fine for personal use, revisit before distributing
 binaries (dynamic link or make MP3 an optional feature).
 
+## Launch modes and GPU lifetime
+
+`studiod` runs alone (MCP-only use) or under the GUI: `scripts/run.sh [app|server|gui]`
+(`run.ps1` on Windows). The music model loads on the first generation and is unloaded after
+`--idle-unload` minutes (default 10) without a job: nobody presses Unload when only agents use it.
+If the desktop already holds > 600 MiB of a ≤ 12.5 GB card, the engine is started with a 512 MiB
+LM cache instead of its 1 GiB default (it budgets as if alone and ran out of memory at warm-up).
+
+## Platforms
+
+| | Linux | Windows | macOS (Apple silicon) |
+|---|---|---|---|
+| Rust server / CLI / MCP | tested | builds untested | should build (Unix code paths) |
+| GUI (Rune, cpal) | tested | untested | Rune supports macOS; untested |
+| Music engine (official runtime) | vLLM + PyTorch CUDA | official runtime (C++/CUDA) | **MLX** (engine default on Apple silicon), same weights |
+| Stem worker | torch cu128 | torch cu128 | torch from PyPI (MPS), locked |
+| Import conversion | ffmpeg | ffmpeg (must be installed) | ffmpeg (brew) |
+| GPU memory checks | nvidia-smi | nvidia-smi | none → always unload before a split |
+
+Each music model is a `MusicBackend` that reports whether it can run here (`available`): a model
+with no runtime for this machine just shows as unavailable, the way ACE-Step 1.5 shows "not
+installed" today.
+
 ## Data folder
 
 `~/.local/share/studio/` (Windows: `%LOCALAPPDATA%\studio\`), via the `directories` crate:

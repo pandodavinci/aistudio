@@ -5,9 +5,43 @@ mod mcp;
 mod state;
 
 use anyhow::Result;
+use clap::Parser;
+
+/// Local music server: REST + WebSocket for the GUI, MCP at /mcp for agents. Runs fine alone.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Port on 127.0.0.1 (env STUDIO_PORT).
+    #[arg(long, env = "STUDIO_PORT", default_value_t = studio_core::DEFAULT_PORT)]
+    port: u16,
+    /// Unload the music model after this many idle minutes; 0 = keep it loaded (env STUDIO_IDLE_UNLOAD).
+    #[arg(long, env = "STUDIO_IDLE_UNLOAD", default_value_t = 10)]
+    idle_unload: u64,
+}
+
+/// Ctrl-C, or SIGTERM on Unix (kill, systemd, closing a terminal tab).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut close = tokio::signal::windows::ctrl_close().expect("console close handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = close.recv() => {}
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
     // Terminal: short. File (<data>/logs/studiod.log): everything we log, for diagnosing sessions.
     use tracing_subscriber::{EnvFilter, Layer, layer::SubscriberExt, util::SubscriberInitExt};
     let logs = studio_core::paths::logs_dir();
@@ -26,25 +60,34 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer().with_target(false).compact().with_filter(filter()))
         .init();
     tracing::info!("===== studiod session start (pid {}) =====", std::process::id());
-    let port: u16 = std::env::var("STUDIO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(studio_core::DEFAULT_PORT);
+    let port = args.port;
     let (state, queue) = state::AppState::new()?;
     tokio::spawn(state.clone().run_queue(queue));
+    if args.idle_unload > 0 {
+        tokio::spawn(state.clone().idle_unloader(std::time::Duration::from_secs(args.idle_unload * 60)));
+    }
 
     let trace = tower_http::trace::TraceLayer::new_for_http()
         .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO))
         .on_request(())
         .on_response(tower_http::trace::DefaultOnResponse::new().level(tracing::Level::INFO));
     let app = api::routes().merge(mcp::routes(state.clone())).with_state(state.clone()).layer(trace);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            anyhow::bail!("port {port} is in use: is studiod already running? (or pick another with --port)")
+        }
+        Err(e) => return Err(e.into()),
+    };
     tracing::info!("studiod on http://127.0.0.1:{port} (data: {}, log: {})", studio_core::paths::data_dir().display(), log_path.display());
     for m in state.models() {
         tracing::info!("music model {:<20} {}", m.id, if m.available { "available" } else { "not installed" });
     }
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    tracing::info!("MCP: claude mcp add --transport http studio http://127.0.0.1:{port}/mcp");
+    if args.idle_unload > 0 {
+        tracing::info!("the music model loads on the first generation and unloads after {} idle min", args.idle_unload);
+    }
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     tracing::info!("stopping: freeing the GPU…");
     state.unload().await;
     tracing::info!("stopped; GPU freed");

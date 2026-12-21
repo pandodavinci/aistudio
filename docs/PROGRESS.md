@@ -53,6 +53,18 @@ Read this first when resuming. Update it and commit after every finished piece.
 - User couldn't find the button (grey, far right). Now "Export song…" in accent colour right after the
   title; panel checked in a debug-build snapshot.
 
+## Server-only mode + Mac prep (2026-12-21)
+- `scripts/run.sh [app|server|gui]` + `scripts/run.ps1` (Windows, untested). studiod: `--port`,
+  `--idle-unload` (default 10 min), SIGTERM/console-close graceful stop, clear "port in use" error,
+  prints the `claude mcp add` line. App mode reuses a running server and leaves it running.
+- Verified (copy of the library, port 7799): server-only + MCP generate_music 10 s → done; idle
+  unload after 1 min → VRAM 11588 → 836 MiB; port clash message; app mode attaching to it.
+- Found + fixed: warm-up OOM when the desktop used ~900 MiB VRAM → engine LM cache 512 MiB in that
+  case (`STUDIO_FLASH_KV_MIB` overrides). Verified: load 74 s, generation OK.
+- Mac: engine has an MLX backend (default on Apple silicon, same weights); worker deps now resolve
+  for macOS (uv lock: torch 2.16 PyPI; Linux env unchanged); runtime discovery also tries
+  ~/.local/share/acemusic on macOS. Nothing run on a Mac.
+
 ## Not verified yet
 - GUI clicks (Generate, Import, drop, M/S/volume, seek), and hearing playback: needs a human.
 - Exit test 3 with a real second Claude Code session: the `claude` CLI sign-in on this machine

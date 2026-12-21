@@ -2966,6 +2966,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "clap",
  "rmcp",
  "schemars",
  "serde",
