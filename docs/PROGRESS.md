@@ -17,6 +17,16 @@ Read this first when resuming. Update it and commit after every finished piece.
   real window connects to studiod and receives the library; audio stream opens at 48 kHz.
 - Exit test 5: stopping studiod mid-generation → VRAM 11716 → 433 MiB, no leftover process.
 
+## Feedback round 1 (2026-12-21) — fixed
+- "Generate does nothing": the request did reach the server, but the GUI gave no visible feedback
+  during the ~2 min model load, and closing the GUI (run.sh) stopped the server, killing the job.
+  Fix: status line under the prompt (stage + elapsed + "first time ~2 min"), "Generating…" button,
+  clearer server errors. Verified with STUDIO_GUI_AUTOTEST in the real window: done in ~2 min.
+- Lyrics box overflow: now `rune::auto_grow(…, 3, 8)` (grows to 8 lines, then scrolls). Not yet
+  seen on screen (headless snapshot needs an active display).
+- Logs: gui.log + studiod.log in ~/.local/share/studio/logs (see CLAUDE.md).
+- Shutdown 15 s → 4.5 s, terminal is quiet, run.sh says "Stopping… / Stopped."
+
 ## Not verified yet
 - GUI clicks (Generate, Import, drop, M/S/volume, seek), and hearing playback: needs a human.
 - Exit test 3 with a real second Claude Code session: the `claude` CLI sign-in on this machine

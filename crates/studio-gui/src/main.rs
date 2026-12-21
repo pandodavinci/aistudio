@@ -2,6 +2,8 @@
 //! Mock mode (no server): `STUDIO_GUI_MOCK=<dir with stems/*.wav> studio-gui`.
 mod api;
 mod audio;
+#[macro_use]
+mod log;
 mod view;
 mod waveform;
 
@@ -57,6 +59,9 @@ pub struct State {
     pub live_playhead: Live<[f32; 2]>,
     pub live_time: LiveText,
     pub mock: bool,
+    /// When Generate was last clicked, until the server's job shows up.
+    pub sending: Option<std::time::Instant>,
+    pub autotest_fired: bool,
 }
 
 fn fmt_time(a: f64, b: f64) -> String {
@@ -77,6 +82,8 @@ impl State {
             notice: String::new(),
             live_playhead: Live::new([HEADER_W, 0.0]), live_time: LiveText::new("00:00 / 00:00"),
             mock: false,
+            sending: None,
+            autotest_fired: false,
         };
         if let Ok(dir) = std::env::var("STUDIO_GUI_MOCK") { s.load_mock(Path::new(&dir)); }
         s
@@ -115,6 +122,8 @@ impl State {
                 error: Some("out of memory".into()), result: None, created_at: 0 },
         ];
         self.caption = TextEdit::new("dark synthwave with arpeggios");
+        // Long lyrics: the box must cap its height and scroll, not push the page.
+        self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light\n[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
         self.open_project(p);
         // synchronous load for headless snapshots
         for i in 0..self.lanes.len() {
@@ -204,7 +213,8 @@ impl State {
     pub fn generate(&mut self) {
         let t = |e: &TextEdit| e.text.trim().to_string();
         let opt = |e: &TextEdit| Some(t(e)).filter(|x| !x.is_empty());
-        if t(&self.caption).is_empty() { self.notice = "caption is empty".into(); return; }
+        if !self.online { self.notice = "server offline: start studiod".into(); log!("generate clicked while offline"); return; }
+        if t(&self.caption).is_empty() { self.notice = "caption is empty: describe the music first".into(); log!("generate clicked with empty caption"); return; }
         let req = GenerateRequest {
             caption: t(&self.caption), lyrics: opt(&self.lyrics),
             duration: opt(&self.duration).and_then(|x| x.parse().ok()),
@@ -212,31 +222,59 @@ impl State {
             keyscale: opt(&self.key), then_import: self.then_import,
             model: self.model_sel.clone(), ..Default::default()
         };
+        log!("generate clicked: caption={:?} lyrics={} chars duration={:?} bpm={:?} key={:?} model={:?} then_import={}",
+            req.caption, req.lyrics.as_deref().map_or(0, str::len), req.duration, req.bpm, req.keyscale, req.model, req.then_import);
+        self.sending = Some(std::time::Instant::now());
+        self.notice = "sending to server…".into();
         api::generate(&self.inbox, &req);
     }
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Online(o) => { self.online = o; }
-            Msg::Generations(v) => { debug_log(&format!("{} generations", v.len())); self.generations = v }
-            Msg::Projects(v) => { debug_log(&format!("{} projects", v.len())); self.projects = v }
+            Msg::Online(o) => { if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
+            Msg::Tick => {}
+            Msg::Generations(v) => { log!("loaded {} generations", v.len()); self.generations = v }
+            Msg::Projects(v) => { log!("loaded {} projects", v.len()); self.projects = v }
             Msg::Jobs(v) => self.jobs = v,
             Msg::MusicModels(v) => {
                 if self.model_sel.as_ref().is_none_or(|id| !v.iter().any(|m| &m.id == id && m.available)) {
                     self.model_sel = v.iter().find(|m| m.available).map(|m| m.id.clone());
                 }
                 self.music_models = v;
+                // Test hook: fill the form and press Generate exactly like the button does.
+                if std::env::var_os("STUDIO_GUI_AUTOTEST").is_some() && !self.autotest_fired && self.online {
+                    self.autotest_fired = true;
+                    self.caption = TextEdit::new("cozy acoustic folk for a harbor village level");
+                    self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
+                    self.duration = TextEdit::new("30");
+                    log!("autotest: pressing Generate");
+                    self.generate();
+                }
             }
             Msg::Models(st) => self.model_state = Some(st),
-            Msg::Notice(n) => self.notice = n,
+            Msg::Notice(n) => { log!("notice: {n}"); if n.contains("failed") { self.sending = None; } self.notice = n }
             Msg::Event(e) => match e {
-                Event::Job(j) => match self.jobs.iter_mut().find(|x| x.id == j.id) {
-                    Some(x) => *x = j,
-                    None => self.jobs.insert(0, j),
-                },
-                Event::GenerationAdded(g) => if !self.generations.iter().any(|x| x.id == g.id) { self.generations.insert(0, g) },
-                Event::ProjectAdded(p) => if !self.projects.iter().any(|x| x.id == p.id) { self.projects.insert(0, p) },
-                Event::Models { state } => self.model_state = Some(state),
+                Event::Job(j) => {
+                    self.sending = None;
+                    match self.jobs.iter_mut().find(|x| x.id == j.id) {
+                        Some(x) => {
+                            if x.status != j.status || x.stage != j.stage {
+                                log!("job {} {:?} stage={} error={:?}", j.id, j.status, j.stage, j.error);
+                            }
+                            *x = j
+                        }
+                        None => { log!("job {} new {:?}", j.id, j.status); self.jobs.insert(0, j) }
+                    }
+                }
+                Event::GenerationAdded(g) => {
+                    log!("generation added: {} {:?}", g.id, g.title);
+                    if !self.generations.iter().any(|x| x.id == g.id) { self.generations.insert(0, g) }
+                }
+                Event::ProjectAdded(p) => {
+                    log!("project added: {} {:?}", p.id, p.title);
+                    if !self.projects.iter().any(|x| x.id == p.id) { self.projects.insert(0, p) }
+                }
+                Event::Models { state } => { log!("model state: {state:?}"); self.model_state = Some(state) }
             },
             Msg::TrackLoaded(g, i, r) => self.set_loaded(g, i, r),
             Msg::Preview(r) => match r {
@@ -255,15 +293,23 @@ impl State {
     }
 }
 
-fn debug_log(msg: &str) {
-    if std::env::var_os("STUDIO_GUI_LOG").is_some() { eprintln!("[gui] {msg}"); }
-}
-
 fn setup(s: &mut State, waker: rune::Waker) {
     s.inbox.set_waker(waker);
+    // Headless renders (--snap/--tree/--script) must not open the sound card or run timers.
+    let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script"));
+    if headless {
+        log!("headless render: audio and timers off");
+        if !s.mock { api::spawn_net(s.inbox.clone()); }
+        return;
+    }
     if s.ensure_audio().is_some() { s.apply_gains(); }
     if std::env::var_os("STUDIO_GUI_AUTOPLAY").is_some() { s.toggle_play(); }
-    if !s.mock { api::spawn_net(s.inbox.clone()); }
+    if !s.mock {
+        api::spawn_net(s.inbox.clone());
+        // 1 Hz redraw so elapsed times keep moving during long silent stages (model loading).
+        let inbox = s.inbox.clone();
+        std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(1)); inbox.push(Msg::Tick); });
+    }
     // ~60 fps playhead / clock driver, reading the audio thread's atomic position.
     let (ph, lt, inbox, sh) = (s.live_playhead.clone(), s.live_time.clone(), s.inbox.clone(), s.audio.as_ref().map(|a| a.sh.clone()));
     let Some(sh) = sh else { return };
@@ -294,6 +340,8 @@ fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    log::init();
+    std::panic::set_hook(Box::new(|p| log!("PANIC: {p}")));
     rune::run(AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),

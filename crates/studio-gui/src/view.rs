@@ -57,8 +57,12 @@ fn generate_panel(s: &State) -> El {
     }
     let left = col().grow(1.0).gap(6.0)
         .child(field(&s.caption, "caption", "Caption: style / description of the music").on_edit(|s: &mut State| &mut s.caption).single_line())
-        .child(field(&s.lyrics, "lyrics", "Lyrics ([Verse] / [Chorus]…), empty = instrumental").min_h(64.0)
-            .return_inserts_newline(true).on_edit(|s: &mut State| &mut s.lyrics));
+        // Grows to 8 lines, then scrolls inside (long lyrics must not push the page away).
+        .child(rune::auto_grow(
+            field(&s.lyrics, "lyrics", "Lyrics ([Verse] / [Chorus]…), empty = instrumental")
+                .return_inserts_newline(true).on_edit(|s: &mut State| &mut s.lyrics),
+            3, 8))
+        .child(status_line(s));
     let right = col().w(300.0).gap(6.0)
         .child(row().gap(6.0)
             .child(field(&s.duration, "duration", "secs").w(70.0).on_edit(|s: &mut State| &mut s.duration).single_line())
@@ -72,7 +76,11 @@ fn generate_panel(s: &State) -> El {
                 .on_press(|s: &mut State| s.then_import = !s.then_import))
             .child(label("then import to tracks")))
         .child(row().gap(8.0)
-            .child(btn("generate".to_string(), "Generate").on_press(|s: &mut State| s.generate()))
+            .child({
+                let busy = s.sending.is_some() || active_generate(s).is_some();
+                let b = btn("generate".to_string(), if busy { "Generating…" } else { "Generate" });
+                if s.sending.is_some() { b.opacity(0.5) } else { b.on_press(|s: &mut State| s.generate()) }
+            })
             .child(btn("import-file".to_string(), "Import audio file…").on_press(|_: &mut State, tx: &mut Tx| {
                 let o = FileDialogOptions { title: "Import audio".into(), ..Default::default() };
                 tx.open_files(o, |s: &mut State, r, _| match r {
@@ -82,6 +90,45 @@ fn generate_panel(s: &State) -> El {
                 });
             })));
     row().gap(12.0).padding(10.0).fill(t.card).child(left).child(right)
+}
+
+/// The generate job the user is waiting for: the newest queued or running one.
+fn active_generate(s: &State) -> Option<&Job> {
+    s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_)) && matches!(j.status, JobStatus::Queued | JobStatus::Running))
+}
+
+/// One line under the prompt: what is happening right now, always visible.
+fn status_line(s: &State) -> El {
+    let t = tok::theme(true);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (msg, color) = if let Some(j) = active_generate(s) {
+        let secs = now.saturating_sub(j.created_at);
+        let stage = match j.stage.as_str() {
+            "loading model" => "loading the model into the GPU (first time ~2 min)".to_string(),
+            "music" => "composing".to_string(),
+            "plan" => "planning the song".to_string(),
+            other => other.to_string(),
+        };
+        let pct = j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+        let status = if j.status == JobStatus::Queued { "queued".to_string() } else { format!("{stage}{pct}") };
+        (format!("● Generating: {status} · {}:{:02}", secs / 60, secs % 60), GREEN)
+    } else if let Some(t0) = s.sending {
+        (format!("● Sending to server… {}s", t0.elapsed().as_secs()), GREEN)
+    } else if !s.online {
+        ("○ Server offline: start studiod (scripts/run.sh starts both)".to_string(), RED)
+    } else if s.notice.contains("failed") || s.notice.contains("empty") || s.notice.contains("offline") {
+        (s.notice.clone(), RED)
+    } else if let Some(j) = s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_))) {
+        match j.status {
+            JobStatus::Done => ("✓ Last generation done: it is at the top of Generations (▶ to play)".to_string(), t.text_secondary),
+            JobStatus::Failed => (format!("✗ Last generation failed: {}", j.error.clone().unwrap_or_default()), RED),
+            JobStatus::Cancelled => ("Last generation was cancelled".to_string(), t.text_secondary),
+            _ => (String::new(), t.text_secondary),
+        }
+    } else {
+        ("Ready. Describe the music, then Generate.".to_string(), t.text_secondary)
+    };
+    text(msg).key("status-line").font(type_::LABEL).color(color).truncate()
 }
 
 fn sidebar(s: &State) -> El {

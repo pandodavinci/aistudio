@@ -245,9 +245,8 @@ impl FlashEngine {
             let _ = stdin.write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n").await;
             let _ = stdin.flush().await;
         }
-        if tokio::time::timeout(Duration::from_secs(8), child.wait()).await.is_err() {
-            tracing::info!("engine did not exit on shutdown; terminating its process group");
-        }
+        // The engine never exits by itself here (its vLLM child keeps it), so wait briefly.
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         // The vLLM grandchild survives its parent, so always clean the whole group.
         process::terminate_tree(self.pid).await;
         let _ = child.kill().await;

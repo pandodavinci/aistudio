@@ -9,3 +9,9 @@
   and stop only the processes we started.
 - Dev engine: the official app's runtime venv and weights under `~/.local/share/acemusic/`. Don't modify them.
 - Never commit weights or audio (see `.gitignore`).
+- **When the user reports a problem, read the logs first** (each launch starts with a
+  `===== … session start =====` line): `~/.local/share/studio/logs/gui.log` (every click, request,
+  result, server event), `studiod.log` (every HTTP request, job transition, model load/unload),
+  `flash-engine.log` (the Python engine), and `projects/<id>/separate.log` (stem worker).
+- Headless `--snap` needs an active (unlocked) display here; when it hangs, test behaviour with
+  `STUDIO_GUI_AUTOTEST=1 studio-gui` (fills the form and presses Generate) and read the logs.

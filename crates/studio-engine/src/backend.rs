@@ -117,6 +117,7 @@ impl AceEngineBackend {
         }
         let cfg = FlashConfig { extra_args: self.variant.extra_args(), ..cfg };
         progress("loading model", None);
+        tracing::info!("loading {} (python {})", self.variant.name(), cfg.python.display());
         let engine = FlashEngine::spawn(&cfg).await?;
         let started = std::time::Instant::now();
         let waited = engine
@@ -126,7 +127,7 @@ impl AceEngineBackend {
             engine.shutdown().await;
             return Err(e);
         }
-        tracing::info!("{} ready in {:.0}s", self.variant.name(), started.elapsed().as_secs_f32());
+        tracing::info!("model loaded: {} ready in {:.0}s", self.variant.name(), started.elapsed().as_secs_f32());
         self.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
         *slot = Some(engine.clone());
         Ok(engine)
@@ -256,7 +257,9 @@ impl MusicBackend for AceEngineBackend {
 
     async fn unload(&self) {
         if let Some(engine) = self.engine.lock().await.take() {
+            tracing::info!("unloading {}", self.variant.name());
             engine.shutdown().await;
+            tracing::info!("unloaded {}", self.variant.name());
         }
         self.loaded.store(false, std::sync::atomic::Ordering::SeqCst);
     }

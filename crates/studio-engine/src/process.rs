@@ -29,13 +29,13 @@ pub async fn terminate_tree(pid: u32) {
         unsafe {
             libc::killpg(pgid, libc::SIGTERM);
         }
-        for _ in 0..50 {
+        for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if unsafe { libc::killpg(pgid, 0) } != 0 {
                 return;
             }
         }
-        tracing::info!("process group {pgid} still alive after SIGTERM; sending SIGKILL");
+        tracing::debug!("process group {pgid} still alive after SIGTERM; sending SIGKILL");
         unsafe {
             libc::killpg(pgid, libc::SIGKILL);
         }

@@ -20,3 +20,5 @@ tracing-subscriber.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 rmcp = { version = "3.16", features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "1"
+tracing-appender = "0.2"
+tower-http = { version = "0.6", features = ["trace"] }

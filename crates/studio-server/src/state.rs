@@ -85,6 +85,7 @@ impl AppState {
             result: None,
             created_at: now(),
         };
+        tracing::info!("job {} queued: {}", job.id, serde_json::to_string(&job.spec).unwrap_or_default().chars().take(300).collect::<String>());
         self.jobs.write().await.insert(0, job.clone());
         let _ = self.events.send(Event::Job(job.clone()));
         let _ = self.queue.send(job.id.clone());
@@ -145,6 +146,7 @@ impl AppState {
             if job.status != JobStatus::Queued {
                 continue;
             }
+            tracing::info!("job {id} running");
             *self.running.write().await = Some(id.clone());
             self.update(&id, |j| { j.status = JobStatus::Running; j.stage = "starting".into(); }).await;
             let res = match job.spec.clone() {
@@ -154,6 +156,7 @@ impl AppState {
             *self.running.write().await = None;
             match res {
                 Ok(result) => {
+                    tracing::info!("job {id} done -> {result}");
                     self.update(&id, |j| {
                         j.status = JobStatus::Done;
                         j.stage = "done".into();
@@ -187,6 +190,9 @@ impl AppState {
             let pct = frac.map(|f| (f * 100.0) as i32).unwrap_or(-1);
             if last.0 == stage && last.1 == pct {
                 return;
+            }
+            if last.0 != stage {
+                tracing::info!("job {id} stage: {stage}");
             }
             last = (stage.to_string(), pct);
             let (state, id, stage) = (state.clone(), id.clone(), stage.to_string());

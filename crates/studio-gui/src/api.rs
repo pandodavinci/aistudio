@@ -8,6 +8,8 @@ pub const BASE: &str = "http://127.0.0.1:7777";
 
 pub enum Msg {
     Online(bool),
+    /// Redraw tick (elapsed timers).
+    Tick,
     Generations(Vec<Generation>),
     Projects(Vec<Project>),
     Jobs(Vec<Job>),
@@ -37,7 +39,7 @@ impl Inbox {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into()
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into()
 }
 
 fn get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
@@ -49,9 +51,24 @@ fn get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
 pub fn post(inbox: &Arc<Inbox>, path: &'static str, body: serde_json::Value, what: &'static str) {
     let inbox = inbox.clone();
     std::thread::spawn(move || {
+        crate::log!("POST {path} {body}");
         match agent().post(format!("{BASE}{path}")).send_json(&body) {
-            Ok(_) => inbox.push(Msg::Notice(format!("{what}: ok"))),
-            Err(e) => inbox.push(Msg::Notice(format!("{what} failed: {e}"))),
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                let text = r.body_mut().read_to_string().unwrap_or_default();
+                crate::log!("POST {path} -> {status} {text}");
+                if status < 300 {
+                    inbox.push(Msg::Notice(format!("{what}: accepted")));
+                } else {
+                    let err = serde_json::from_str::<serde_json::Value>(&text).ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text);
+                    inbox.push(Msg::Notice(format!("{what} failed: {err}")));
+                }
+            }
+            Err(e) => {
+                crate::log!("POST {path} -> error {e}");
+                inbox.push(Msg::Notice(format!("{what} failed: {e}")));
+            }
         }
     });
 }
@@ -85,7 +102,10 @@ pub fn spawn_net(inbox: Arc<Inbox>) {
         if get::<serde_json::Value>("/api/health").is_ok() {
             inbox.push(Msg::Online(true));
             refresh(&inbox);
-            if let Ok((mut ws, _)) = tungstenite::connect(format!("ws://{}/api/events", &BASE[7..])) {
+            let ws = tungstenite::connect(format!("ws://{}/api/events", &BASE[7..]));
+            if let Err(e) = &ws { crate::log!("events websocket failed: {e}"); }
+            if let Ok((mut ws, _)) = ws {
+                crate::log!("events websocket connected");
                 loop {
                     match ws.read() {
                         Ok(tungstenite::Message::Text(t)) => {
