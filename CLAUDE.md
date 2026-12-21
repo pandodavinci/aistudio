@@ -13,5 +13,9 @@
   `===== … session start =====` line): `~/.local/share/studio/logs/gui.log` (every click, request,
   result, server event), `studiod.log` (every HTTP request, job transition, model load/unload),
   `flash-engine.log` (the Python engine), and `songs/<id>/separate.log` (stem worker).
-- Headless `--snap` needs an active (unlocked) display here; when it hangs, test behaviour with
-  `STUDIO_GUI_AUTOTEST=1 studio-gui` (fills the form and presses Generate) and read the logs.
+- **Snapshots need the DEBUG build**: Rune's `--snap/--tree/--script` flags exist only in debug
+  builds (release needs the `tooling` feature); a release binary ignores them and opens a real
+  window (looks like a hang). Use:
+  `STUDIO_GUI_MOCK=<dir with source.wav + stems/> target/debug/studio-gui --snap out.png --size 1400x900 --settle`
+  and `--script s.json --snap out.png --at 1.0` to click by element key first. Look at the PNG.
+- Behaviour against a live server: `STUDIO_GUI_AUTOTEST=generate|split|play|export` and read gui.log.

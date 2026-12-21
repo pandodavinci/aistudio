@@ -225,12 +225,14 @@ fn song_view(s: &State) -> El {
         SongSource::Generated { .. } => "generated".to_string(),
         SongSource::Imported { file_name } => format!("imported: {file_name}"),
     };
-    let export_btn = btn("export-open".to_string(), if s.export_open { "Export ✕" } else { "Export…" })
+    // Right after the title, in the accent colour: the user missed a grey button at the far right.
+    let mut export_btn = btn("export-open".to_string(), if s.export_open { "Close export" } else { "Export song…" }).px(14.0)
         .on_press(|s: &mut State| { s.export_open = !s.export_open; crate::log!("export panel {}", if s.export_open { "opened" } else { "closed" }); });
+    if !s.export_open { export_btn = export_btn.fill(tok::accent(0, true)); }
     let title = row().gap(12.0).items_center()
-        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate().grow(1.0).w(0.0))
-        .child(label(format!("{} · {origin}", mm(song.duration_secs))))
-        .child(export_btn);
+        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate().max_w(700.0))
+        .child(export_btn)
+        .child(label(format!("{} · {origin}", mm(song.duration_secs))));
 
     // Same left column as the track lanes, so every waveform starts at the same x and the
     // playhead lines up across rows.

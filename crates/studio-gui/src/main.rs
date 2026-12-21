@@ -183,7 +183,7 @@ impl State {
         self.model_sel = Some("ace-flash".into());
         self.jobs = vec![
             Job { id: "j1".into(), spec: JobSpec::Generate(GenerateRequest::default()), status: JobStatus::Running,
-                stage: "music".into(), progress: Some(0.42), error: None, song_id: None, created_at: 0 },
+                stage: "music".into(), progress: Some(0.42), error: None, song_id: None, created_at: now() - 75 },
             Job { id: "j2".into(), spec: JobSpec::Split { song_id: "m2".into() }, status: JobStatus::Running,
                 stage: "separating".into(), progress: Some(0.3), error: None, song_id: Some("m2".into()), created_at: 0 },
         ];

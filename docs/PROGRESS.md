@@ -49,7 +49,9 @@ Read this first when resuming. Update it and commit after every finished piece.
   line + Open folder. Server `POST /api/songs/{id}/export`; MCP `export` has `format`.
 - Verified: thedeep (248 s) mix+6 tracks: FLAC 3.3 s (decoded PCM md5 == source WAV), MP3 4.9 s
   (320 kbps, ID3 title, decodes), WAV 0.06 s; bad track → 400; MCP mp3 subset + bad format error;
-  GUI autotest `export` (STUDIO_GUI_EXPORT_DIR) wrote 7 MP3s. Panel not seen on screen yet.
+  GUI autotest `export` (STUDIO_GUI_EXPORT_DIR) wrote 7 MP3s.
+- User couldn't find the button (grey, far right). Now "Export song…" in accent colour right after the
+  title; panel checked in a debug-build snapshot.
 
 ## Not verified yet
 - GUI clicks (Generate, Import, drop, M/S/volume, seek), and hearing playback: needs a human.
@@ -59,8 +61,7 @@ Read this first when resuming. Update it and commit after every finished piece.
 
 ## Known issues / notes
 - Linux GUI build needs `libasound2-dev` (cpal/ALSA); installed on this machine.
-- Headless `--snap` hangs on this machine even for Rune's hello example (display env); use the
-  STUDIO_GUI_AUTOTEST hooks + gui.log instead.
+- Headless `--snap` only works with the debug build (see CLAUDE.md); it never hung, release just ignored it.
 - Unload takes ~13 s (shutdown → SIGTERM → SIGKILL: the vLLM child ignores SIGTERM).
 
 ## Next action
