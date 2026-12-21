@@ -1,4 +1,7 @@
 //! Shared types between studiod, the GUI, the CLI and MCP. Serde only, no I/O except `paths`.
+//!
+//! The model: a **Song** is one piece of audio (generated, or imported from a file). Its
+//! **tracks** (stems) are an optional layer: empty until the song is split.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -10,7 +13,7 @@ pub const DEFAULT_PORT: u16 = 7777;
 /// The tracks `htdemucs_6s` produces, in display order.
 pub const STEMS: [&str; 6] = ["vocals", "drums", "bass", "guitar", "piano", "other"];
 
-/// Step 1: make audio from a prompt.
+/// Make a new song from a prompt.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GenerateRequest {
     /// Style / description of the music (required).
@@ -31,24 +34,22 @@ pub struct GenerateRequest {
     /// Music model id (see `GET /api/music-models`). None = the default model.
     #[serde(default)]
     pub model: Option<String>,
-    /// Chain step 2 when the audio is ready.
-    #[serde(default)]
-    pub then_import: bool,
+    /// Split the new song into tracks when it is ready.
+    #[serde(default, alias = "then_import")]
+    pub then_split: bool,
 }
 
-/// Step 2: separate any audio into tracks.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ImportSource {
-    /// A local audio file (FLAC, WAV, MP3, OGG, …).
-    Path(PathBuf),
-    /// A generation from step 1.
-    Generation(String),
-}
-
+/// Add a song from a local audio file (FLAC, WAV, MP3, OGG, M4A).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportRequest {
-    pub source: ImportSource,
+    pub path: PathBuf,
+    /// Split it into tracks right away (default true).
+    #[serde(default = "yes")]
+    pub split: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +57,8 @@ pub struct ImportRequest {
 pub enum JobSpec {
     Generate(GenerateRequest),
     Import(ImportRequest),
+    /// Separate an existing song into tracks.
+    Split { song_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,32 +76,32 @@ pub struct Job {
     pub id: String,
     pub spec: JobSpec,
     pub status: JobStatus,
-    /// Human-readable stage, e.g. "loading models", "plan", "music tokens", "separating".
+    /// Human-readable stage, e.g. "loading model", "plan", "music", "separating".
     pub stage: String,
     /// 0.0..=1.0 when known.
     pub progress: Option<f32>,
     pub error: Option<String>,
-    /// Set when done: the generation or project id this job produced.
-    pub result: Option<String>,
+    /// The song this job is about: known from the start for `Split`, set when done otherwise.
+    pub song_id: Option<String>,
     pub created_at: u64,
 }
 
-/// Output of step 1.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Generation {
-    pub id: String,
-    pub title: String,
-    pub request: GenerateRequest,
-    pub seed: Option<i64>,
-    /// Id of the music model that made it.
-    #[serde(default)]
-    pub model: String,
-    /// What the model planned: bpm, key, caption it wrote, … (raw).
-    #[serde(default)]
-    pub plan: serde_json::Value,
-    pub duration_secs: f64,
-    pub audio: PathBuf,
-    pub created_at: u64,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SongSource {
+    Generated {
+        request: GenerateRequest,
+        /// Id of the music model that made it.
+        model: String,
+        seed: Option<i64>,
+        /// What the model planned: bpm, keyscale, caption it wrote, … (raw).
+        #[serde(default)]
+        plan: serde_json::Value,
+    },
+    Imported {
+        /// Original file name.
+        file_name: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,18 +113,24 @@ pub struct Track {
     pub peak: f32,
 }
 
-/// Output of step 2.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Project {
+pub struct Song {
     pub id: String,
     pub title: String,
-    /// Where the audio came from: a file name or "generation:<id>".
-    pub origin: String,
-    /// 48 kHz stereo copy of the input.
-    pub source: PathBuf,
-    pub tracks: Vec<Track>,
+    pub source: SongSource,
+    /// The full mix: 48 kHz stereo 16-bit WAV.
+    pub audio: PathBuf,
     pub duration_secs: f64,
+    /// Empty until split. Same length and rate as `audio`.
+    #[serde(default)]
+    pub tracks: Vec<Track>,
     pub created_at: u64,
+}
+
+impl Song {
+    pub fn is_split(&self) -> bool {
+        !self.tracks.is_empty()
+    }
 }
 
 /// A music model the server can run. The first available one is the default.
@@ -135,6 +144,7 @@ pub struct ModelInfo {
     pub loaded: bool,
 }
 
+/// State of the *music* model in GPU memory (the splitter is a short-lived process).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelState {
@@ -148,8 +158,8 @@ pub enum ModelState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     Job(Job),
-    GenerationAdded(Generation),
-    ProjectAdded(Project),
+    /// A song was added, or changed (e.g. its tracks appeared). Always the full song.
+    Song(Song),
     Models { state: ModelState },
 }
 

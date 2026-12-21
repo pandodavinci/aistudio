@@ -16,13 +16,13 @@ use studio_core::*;
 
 use crate::state::Shared;
 
-const INSTRUCTIONS: &str = "Local music studio. Two decoupled steps: \
-(1) generate_music makes a song (audio) from a style caption and optional lyrics; \
-(2) import_to_tracks separates any audio (a generation, or a local file) into tracks: \
-vocals, drums, bass, guitar, piano, other. Both are slow GPU jobs (a 3-minute song takes \
-about 3 minutes, plus model loading the first time; separation ~20 s): they return a job_id \
-at once; poll get_job every 10-30 s until status is done, then use export to copy the files \
-where you need them. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
+const INSTRUCTIONS: &str = "Local music studio. Everything is a song: generate_music makes one \
+from a style caption and optional lyrics; import_audio adds one from a local audio file. A song can \
+then be split into tracks (vocals, drums, bass, guitar, piano, other) with split_tracks, or in one go \
+with then_split / split. These are slow GPU jobs (a 3-minute song takes about 3 minutes, plus ~1.5 min \
+of model loading the first time; a split ~20-40 s): they return a job_id at once; poll get_job every \
+10-30 s until status is done (it then includes the song with its file paths), and use export to copy \
+the files where you need them. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
 Leave lyrics empty for an instrumental.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -45,19 +45,18 @@ pub struct GenerateArgs {
     /// Music model id from list_models. Omit for the default.
     #[serde(default)]
     pub model: Option<String>,
-    /// Also separate the result into tracks when it is ready.
+    /// Also split the song into tracks when it is ready.
     #[serde(default)]
-    pub then_import: bool,
+    pub then_split: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ImportArgs {
-    /// Absolute path of a local audio file (FLAC, WAV, MP3, OGG). Give this or generation_id.
+    /// Absolute path of a local audio file (FLAC, WAV, MP3, OGG, M4A).
+    pub path: String,
+    /// Split it into tracks right away. Default true.
     #[serde(default)]
-    pub path: Option<String>,
-    /// A generation id from generate_music / list_generations.
-    #[serde(default)]
-    pub generation_id: Option<String>,
+    pub split: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -66,12 +65,17 @@ pub struct IdArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SongArgs {
+    pub song_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExportArgs {
-    /// A generation id or a project id.
-    pub id: String,
+    pub song_id: String,
     /// Destination folder (absolute path). Created if missing.
     pub dest_dir: String,
-    /// For a project: which tracks to copy (e.g. ["drums","bass"]). Omit for all tracks plus the source mix.
+    /// Which tracks to copy (e.g. ["drums","bass"]), if the song is split. Omit to copy the full
+    /// mix (plus every track when the song is split).
     #[serde(default)]
     pub tracks: Option<Vec<String>>,
     /// Base file name without extension. Defaults to a slug of the title.
@@ -93,13 +97,20 @@ fn err(e: impl std::fmt::Display) -> String {
     text(json!({"error": e.to_string()}))
 }
 
+fn queued(r: anyhow::Result<Job>) -> String {
+    match r {
+        Ok(j) => text(json!({"job_id": j.id, "status": j.status, "song_id": j.song_id})),
+        Err(e) => err(format!("{e:#}")),
+    }
+}
+
 #[tool_router]
 impl StudioMcp {
     fn new(state: Shared) -> Self {
         Self { state, tool_router: Self::tool_router() }
     }
 
-    #[tool(description = "Step 1: queue a song generation. Returns a job; poll get_job with its id.")]
+    #[tool(description = "Queue a new song generation. Returns a job; poll get_job with its id.")]
     async fn generate_music(&self, Parameters(a): Parameters<GenerateArgs>) -> String {
         let req = GenerateRequest {
             caption: a.caption,
@@ -109,53 +120,45 @@ impl StudioMcp {
             keyscale: a.key,
             seed: a.seed,
             model: a.model,
-            then_import: a.then_import,
+            then_split: a.then_split,
         };
-        match self.state.submit(JobSpec::Generate(req)).await {
-            Ok(j) => text(json!({"job_id": j.id, "status": j.status})),
-            Err(e) => err(format!("{e:#}")),
-        }
+        queued(self.state.submit(JobSpec::Generate(req)).await)
     }
 
-    #[tool(description = "Step 2: queue separation of audio into tracks (vocals, drums, bass, guitar, piano, other), from a local file path or a generation_id. Returns a job; poll get_job.")]
-    async fn import_to_tracks(&self, Parameters(a): Parameters<ImportArgs>) -> String {
-        let source = match (a.path, a.generation_id) {
-            (Some(p), None) => ImportSource::Path(PathBuf::from(p)),
-            (None, Some(g)) => ImportSource::Generation(g),
-            _ => return err("give exactly one of path or generation_id"),
-        };
-        match self.state.submit(JobSpec::Import(ImportRequest { source })).await {
-            Ok(j) => text(json!({"job_id": j.id, "status": j.status})),
-            Err(e) => err(format!("{e:#}")),
-        }
+    #[tool(description = "Add a song from a local audio file, split into tracks by default. Returns a job; poll get_job.")]
+    async fn import_audio(&self, Parameters(a): Parameters<ImportArgs>) -> String {
+        let req = ImportRequest { path: PathBuf::from(a.path), split: a.split.unwrap_or(true) };
+        queued(self.state.submit(JobSpec::Import(req)).await)
     }
 
-    #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, and when done the result (generation or project) with its file paths.")]
+    #[tool(description = "Split an existing song into tracks (vocals, drums, bass, guitar, piano, other). Returns a job; poll get_job.")]
+    async fn split_tracks(&self, Parameters(a): Parameters<SongArgs>) -> String {
+        queued(self.state.submit(JobSpec::Split { song_id: a.song_id }).await)
+    }
+
+    #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, and the song (with file paths) once known.")]
     async fn get_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
         let Some(job) = self.state.job(&a.id).await else { return err("no such job") };
+        let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Split { .. } => "split" };
         let mut out = json!({
-            "job_id": job.id, "kind": match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import" },
+            "job_id": job.id, "kind": kind,
             "status": job.status, "stage": job.stage, "progress": job.progress, "error": job.error,
         });
-        if let Some(id) = &job.result {
-            if let Some(g) = self.state.generation(id).await {
-                out["generation"] = json!(g);
-            } else if let Some(p) = self.state.projects.read().await.iter().find(|p| &p.id == id) {
-                out["project"] = json!(p);
-            }
+        if let Some(id) = &job.song_id
+            && let Some(song) = self.state.song(id).await
+        {
+            out["song"] = json!(song);
         }
         text(out)
     }
 
-    #[tool(description = "List generated songs (step 1 results), newest first.")]
-    async fn list_generations(&self) -> String {
-        let g = self.state.generations.read().await;
-        text(g.iter().map(|g| json!({"id": g.id, "title": g.title, "duration_secs": g.duration_secs, "audio": g.audio, "caption": g.request.caption})).collect::<Vec<_>>())
-    }
-
-    #[tool(description = "List track projects (step 2 results), newest first, with their track file paths.")]
-    async fn list_projects(&self) -> String {
-        text(&*self.state.projects.read().await)
+    #[tool(description = "List songs, newest first: id, title, duration, whether it is split, audio and track paths.")]
+    async fn list_songs(&self) -> String {
+        let songs = self.state.songs.read().await;
+        text(songs.iter().map(|s| json!({
+            "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(),
+            "audio": s.audio, "tracks": s.tracks.iter().map(|t| json!({"name": t.name, "path": t.path})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>())
     }
 
     #[tool(description = "List the music models and which one is the default (first available).")]
@@ -163,7 +166,7 @@ impl StudioMcp {
         text(self.state.models())
     }
 
-    #[tool(description = "Copy a generation's audio, or a project's tracks, as WAV files into a folder (e.g. a game's assets/music). Returns the written paths.")]
+    #[tool(description = "Copy a song's full mix and/or tracks as WAV files into a folder (e.g. a game's assets/music). Returns the written paths.")]
     async fn export(&self, Parameters(a): Parameters<ExportArgs>) -> String {
         match self.do_export(a).await {
             Ok(paths) => text(json!({"written": paths})),
@@ -183,27 +186,22 @@ impl StudioMcp {
 
 impl StudioMcp {
     async fn do_export(&self, a: ExportArgs) -> anyhow::Result<Vec<PathBuf>> {
+        let song = self.state.song(&a.song_id).await.ok_or_else(|| anyhow::anyhow!("no such song {}", a.song_id))?;
         let dest = PathBuf::from(&a.dest_dir);
         std::fs::create_dir_all(&dest)?;
         let mut files: Vec<(PathBuf, String)> = Vec::new();
-        let title;
-        if let Some(g) = self.state.generation(&a.id).await {
-            title = g.title.clone();
-            files.push((g.audio.clone(), String::new()));
-        } else {
-            let projects = self.state.projects.read().await;
-            let p = projects.iter().find(|p| p.id == a.id).ok_or_else(|| anyhow::anyhow!("no generation or project {}", a.id))?;
-            title = p.title.clone();
-            if a.tracks.is_none() {
-                files.push((p.source.clone(), "-mix".into()));
-            }
-            for t in &p.tracks {
-                if a.tracks.as_ref().is_none_or(|w| w.iter().any(|n| n == &t.name)) {
-                    files.push((t.path.clone(), format!("-{}", t.name)));
-                }
+        if a.tracks.is_none() {
+            files.push((song.audio.clone(), if song.is_split() { "-mix".into() } else { String::new() }));
+        }
+        for t in &song.tracks {
+            if a.tracks.as_ref().is_some_and(|w| w.iter().any(|n| n == &t.name)) || a.tracks.is_none() {
+                files.push((t.path.clone(), format!("-{}", t.name)));
             }
         }
-        let base = a.name.unwrap_or_else(|| slug(&title));
+        if files.is_empty() {
+            anyhow::bail!("nothing to export: the song has no such tracks (split it first?)");
+        }
+        let base = a.name.unwrap_or_else(|| slug(&song.title));
         let mut written = Vec::new();
         for (src, suffix) in files {
             let to = dest.join(format!("{base}{suffix}.wav"));

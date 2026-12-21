@@ -18,8 +18,8 @@ import `~/Music/thedeep.flac` and get its 6 tracks.
 ### In scope
 - **studiod** (Rust server): generate, import to tracks, list, serve audio files, unload models.
   Folders on disk, an in-memory job queue, WebSocket events.
-- **MCP** on studiod (`/mcp`, streamable HTTP): `generate_music`, `import_to_tracks`,
-  `get_job`, `list_generations`, `list_projects`, `export`, `unload_models`.
+- **MCP** on studiod (`/mcp`, streamable HTTP): `generate_music`, `import_audio`,
+  `split_tracks`, `get_job`, `list_songs`, `list_models`, `export`, `unload_models`.
 - **GUI** (Rune): Generate panel (prompt → generations list, each with play + "Import to tracks"),
   Tracks panel (Import button + file drop, projects list), job status,
   track lanes (waveform, mute, solo, volume), play/pause/seek. Updates live from the server's events.

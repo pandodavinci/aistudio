@@ -39,15 +39,19 @@
          Track project (source.wav + stems/vocals, drums, bass, guitar, piano, other)
 ```
 
-- **Generate** only makes audio. It knows nothing about tracks.
-- **Import to tracks** takes *any* audio (a file path, or a generation id) and separates it.
-- "Generate and import" is just the two chained: `generate { then_import: true }` queues an
-  import job when the generation finishes.
+- **Everything is a Song** (`songs/<id>/`: `song.json`, `audio.wav` = the full mix, 48 kHz).
+  A song is *generated* (prompt) or *imported* (a file). Its **tracks** (`stems/*.wav`) are an
+  optional layer, empty until the song is **split**. (Changed after feedback round 2: two separate
+  lists "generations" and "projects" confused the user — a split result appeared elsewhere.)
+- **Generate** only makes audio. **Split** works on any song. "Generate and split" is just the two
+  chained: `generate { then_split: true }` queues a split when the song is ready. Import splits by
+  default (`split: false` only converts).
 
-| Job | Input | Output folder |
+| Job | Input | Effect |
 |---|---|---|
-| `generate` | caption, lyrics?, duration?, bpm?, key?, seed?, then_import? | `generations/<id>/` → `audio.wav`, `meta.json` |
-| `import` | `path` **or** `generation_id` | `projects/<id>/` → `source.wav`, `stems/*.wav`, `project.json` |
+| `generate` | caption, lyrics?, duration?, bpm?, key?, seed?, model?, then_split? | new song |
+| `import` | `path`, split? (default true) | new song (with tracks) |
+| `split` | `song_id` | fills the song's `tracks` (409 if already split or splitting) |
 
 The two GPU users (Flash and the separator) never run at once: one FIFO job queue.
 Before an import, studiod unloads Flash if VRAM is short. Every state change goes out on
@@ -57,11 +61,12 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 
 | Tool | Does |
 |---|---|
-| `generate_music` | queue step 1 → `job_id` (+ `then_import` to chain step 2) |
-| `import_to_tracks` | queue step 2 from a local file `path` or a `generation_id` → `job_id` |
-| `get_job` | status, progress, result ids and file paths |
-| `list_generations` / `list_projects` | library |
-| `export` | copy a generation's audio or a project's tracks (WAV) to a folder, e.g. a game's `assets/music/` |
+| `generate_music` | queue a new song → `job_id` (+ `then_split`) |
+| `import_audio` | queue a song from a local file `path` (split by default) → `job_id` |
+| `split_tracks` | queue the split of a `song_id` → `job_id` |
+| `get_job` | status, progress, and the song with its file paths |
+| `list_songs` | library |
+| `export` | copy a song's mix and/or chosen tracks (WAV) to a folder, e.g. a game's `assets/music/` |
 | `unload_models` | free the GPU now |
 
 Long jobs return at once with an id; the caller polls `get_job`. Register it from any project with:
@@ -102,7 +107,7 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
 ## Data folder
 
 `~/.local/share/studio/` (Windows: `%LOCALAPPDATA%\studio\`), via the `directories` crate:
-`generations/<id>/`, `projects/<id>/`, `engine/` (the engine's own `--out`), `logs/`.
+`songs/<id>/`, `legacy/` (old layout, migrated once), `engine/` (the engine's own `--out`), `logs/`.
 
 ## VRAM budget (RTX 3060 12 GB)
 

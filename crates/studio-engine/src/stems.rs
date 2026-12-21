@@ -43,8 +43,21 @@ fn uv() -> PathBuf {
     }
 }
 
-/// Convert `input` to `<out>/source.wav` and separate it into `<out>/stems/*.wav`.
-pub async fn separate(input: &Path, out: &Path, mut progress: ProgressFn) -> Result<Separated> {
+/// Name of the 48 kHz copy of the song inside its folder.
+pub const AUDIO_FILE: &str = "audio.wav";
+
+/// Separate `input` into `<out>/stems/*.wav`. `input` is first converted to `<out>/audio.wav`
+/// unless it already is that file.
+pub async fn separate(input: &Path, out: &Path, progress: ProgressFn) -> Result<Separated> {
+    run_worker(input, out, false, progress).await
+}
+
+/// Only convert `input` to `<out>/audio.wav` (48 kHz stereo 16-bit). `tracks` is empty.
+pub async fn convert(input: &Path, out: &Path, progress: ProgressFn) -> Result<Separated> {
+    run_worker(input, out, true, progress).await
+}
+
+async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: ProgressFn) -> Result<Separated> {
     std::fs::create_dir_all(out)?;
     let worker = worker_dir();
     let log = std::fs::File::create(out.join("separate.log"))?;
@@ -58,6 +71,9 @@ pub async fn separate(input: &Path, out: &Path, mut progress: ProgressFn) -> Res
         .arg(input)
         .arg("--out")
         .arg(out)
+        .arg("--source")
+        .arg(AUDIO_FILE)
+        .args(convert_only.then_some("--convert-only"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
@@ -66,17 +82,28 @@ pub async fn separate(input: &Path, out: &Path, mut progress: ProgressFn) -> Res
     let mut child = cmd.spawn().context("spawn uv for the stems worker")?;
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut stage = String::from("separating");
+    // The model reports 0→1 progress twice (two passes); fold them into one 0→1.
+    let (mut pass, mut last) = (0u32, 0.0f64);
     let mut result = None;
     let mut error = None;
     while let Some(line) = lines.next_line().await? {
         let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
         match ev.get("event").and_then(Value::as_str) {
             Some("stage") => {
-                stage = ev["stage"].as_str().unwrap_or("").to_string();
+                stage = match ev["stage"].as_str().unwrap_or("") {
+                    // Not the music model: say so, so clients don't confuse the two.
+                    "loading model" => "loading the splitter".to_string(),
+                    s => s.to_string(),
+                };
                 progress(&stage, None);
             }
             Some("progress") if stage == "separating" => {
-                progress(&stage, ev["fraction"].as_f64().map(|f| f as f32));
+                let Some(f) = ev["fraction"].as_f64() else { continue };
+                if f + 0.5 < last {
+                    pass += 1;
+                }
+                last = f;
+                progress(&stage, Some(((pass as f64 + f) / 2.0).min(0.99) as f32));
             }
             Some("done") => result = Some(ev),
             Some("error") => error = ev["message"].as_str().map(str::to_string),

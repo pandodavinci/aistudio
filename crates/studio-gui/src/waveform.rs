@@ -9,6 +9,8 @@ pub struct Loaded {
     pub peaks: Arc<Vec<(f32, f32)>>,
 }
 
+pub const BUCKETS: usize = 1600;
+
 pub fn load(path: &Path, buckets: usize) -> Result<Loaded, String> {
     let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = r.spec();

@@ -1,5 +1,6 @@
-//! studio-gui: Rune desktop client of `studiod`. Prototype: working, not pretty.
-//! Mock mode (no server): `STUDIO_GUI_MOCK=<dir with stems/*.wav> studio-gui`.
+//! studio-gui: Rune desktop client of `studiod`. One Songs list; a song has a full-mix waveform
+//! and an optional layer of tracks (stems) that appears once it is split.
+//! Mock mode (no server): `STUDIO_GUI_MOCK=<dir with source.wav + stems/*.wav> studio-gui`.
 mod api;
 mod audio;
 #[macro_use]
@@ -8,16 +9,19 @@ mod view;
 mod waveform;
 
 use api::{Inbox, Msg};
-use rune::{AppSpec, LiveText, Live, TextEdit, Tx};
+use rune::{AppSpec, Key, KeyEvent, LiveShape, LineCap, LiveText, Shape, TextEdit, Tx};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 use studio_core::*;
 use waveform::Loaded;
 
-pub const LANE_W: f32 = 820.0;
 pub const LANE_H: f32 = 64.0;
 pub const HEADER_W: f32 = 190.0;
 pub const HIDE_BELOW: f32 = 0.05;
+/// Width of the view box of the playhead / progress shapes (they stretch to the element).
+pub const VB_W: f32 = 1000.0;
+pub const VB_H: f32 = 10.0;
 
 pub struct Lane {
     pub name: String,
@@ -26,10 +30,16 @@ pub struct Lane {
     pub mute: bool,
     pub solo: bool,
     pub vol: f32,
+    /// Peak below HIDE_BELOW: hidden unless "show silent tracks" is on.
+    pub silent: bool,
 }
 
-#[derive(PartialEq, Clone)]
-pub enum Source { None, Project, Preview }
+/// What the mixer currently holds.
+#[derive(PartialEq, Clone, Copy, Debug)]
+pub enum Mix { None, Full, Stems }
+
+#[derive(PartialEq, Clone, Copy)]
+enum Autotest { Off, Generate, Split, Play }
 
 pub struct State {
     pub inbox: Arc<Inbox>,
@@ -38,126 +48,182 @@ pub struct State {
     pub music_models: Vec<ModelInfo>,
     pub model_sel: Option<String>,
     pub model_menu: bool,
-    pub generations: Vec<Generation>,
-    pub projects: Vec<Project>,
+    pub songs: Vec<Song>,
     pub jobs: Vec<Job>,
-    pub sel_gen: Option<String>,
-    pub project: Option<Project>,
+    pub sel: Option<String>,
+    pub full: Option<Loaded>,
     pub lanes: Vec<Lane>,
+    pub show_silent: bool,
+    /// Play the untouched song.audio instead of the stems.
+    pub original: bool,
+    pub mix: Mix,
+    pub play_when_ready: bool,
     pub load_gen: u64,
+    pub lane_gen: u64,
     pub caption: TextEdit,
     pub lyrics: TextEdit,
     pub duration: TextEdit,
     pub bpm: TextEdit,
     pub key: TextEdit,
-    pub then_import: bool,
+    pub then_split: bool,
+    pub import_path: TextEdit,
+    pub import_split: bool,
     pub audio: Option<audio::Audio>,
     pub audio_err: Option<String>,
-    pub source: Source,
     pub playing: bool,
     pub notice: String,
-    pub live_playhead: Live<[f32; 2]>,
+    pub live_playhead: LiveShape,
+    pub live_progress: LiveShape,
     pub live_time: LiveText,
     pub mock: bool,
     /// When Generate was last clicked, until the server's job shows up.
-    pub sending: Option<std::time::Instant>,
-    pub autotest_fired: bool,
+    pub sending: Option<Instant>,
+    /// Song whose Split was clicked, until the server's job shows up.
+    pub split_sending: Option<(String, Instant)>,
+    last_seek_log: Option<Instant>,
+    autotest: Autotest,
+    autotest_fired: bool,
 }
 
-fn fmt_time(a: f64, b: f64) -> String {
-    let f = |x: f64| format!("{:02}:{:02}", (x / 60.0) as u32, (x % 60.0) as u32);
-    format!("{} / {}", f(a), f(b))
+pub fn mm(secs: f64) -> String { format!("{}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32) }
+
+fn playhead_shape(frac: f32) -> Shape {
+    let x = frac.clamp(0.0, 1.0) * VB_W;
+    Shape::new().line([x, 0.0], [x, VB_H], 2.0, LineCap::Butt, rune::Color::WHITE.alpha(0.9)).view_box(VB_W, VB_H)
+}
+fn progress_shape(frac: f32) -> Shape {
+    let x = (frac.clamp(0.0, 1.0) * VB_W).max(0.5);
+    Shape::new().fill(vec![[0.0, 0.0], [x, 0.0], [x, VB_H], [0.0, VB_H]], rune::tok::accent(0, true)).view_box(VB_W, VB_H)
 }
 
 impl State {
     fn new() -> State {
+        let autotest = match std::env::var("STUDIO_GUI_AUTOTEST").ok().as_deref() {
+            None | Some("") | Some("0") => Autotest::Off,
+            Some("split") => Autotest::Split,
+            Some("play") => Autotest::Play,
+            Some(_) => Autotest::Generate,
+        };
         let mut s = State {
             inbox: Arc::new(Inbox::default()),
             online: false, model_state: None, music_models: vec![], model_sel: None, model_menu: false,
-            generations: vec![], projects: vec![], jobs: vec![], sel_gen: None, project: None, lanes: vec![],
-            load_gen: 0,
+            songs: vec![], jobs: vec![], sel: None, full: None, lanes: vec![], show_silent: false,
+            original: false, mix: Mix::None, play_when_ready: false, load_gen: 0, lane_gen: 0,
             caption: TextEdit::new(""), lyrics: TextEdit::new(""), duration: TextEdit::new(""),
             bpm: TextEdit::new(""), key: TextEdit::new(""),
-            then_import: false, audio: None, audio_err: None, source: Source::None, playing: false,
+            then_split: false, import_path: TextEdit::new(""), import_split: true,
+            audio: None, audio_err: None, playing: false,
             notice: String::new(),
-            live_playhead: Live::new([HEADER_W, 0.0]), live_time: LiveText::new("00:00 / 00:00"),
+            live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
+            live_time: LiveText::new("0:00"),
             mock: false,
-            sending: None,
-            autotest_fired: false,
+            sending: None, split_sending: None, last_seek_log: None,
+            autotest, autotest_fired: false,
         };
         if let Ok(dir) = std::env::var("STUDIO_GUI_MOCK") { s.load_mock(Path::new(&dir)); }
         s
     }
 
-    /// Fake project from `<dir>/stems/*.wav` (+ fake library entries), loaded synchronously.
+    /// Two fake songs from `<dir>/source.wav` + `<dir>/stems/*.wav` (one split, one not).
     fn load_mock(&mut self, dir: &Path) {
         self.mock = true;
         self.online = true;
         self.model_state = Some(ModelState::Ready);
+        let src = dir.join("source.wav");
+        let dur = hound::WavReader::open(&src).ok().map(|r| r.duration() as f64 / r.spec().sample_rate as f64).unwrap_or(0.0);
         let mut tracks = vec![];
         for n in STEMS {
             let p = dir.join("stems").join(format!("{n}.wav"));
-            if p.exists() { tracks.push(Track { name: n.into(), path: p, peak: 1.0 }); }
+            if let Ok(ld) = waveform::load(&p, 64) {
+                let peak = ld.data.iter().fold(0f32, |m, x| m.max(x.abs()));
+                tracks.push(Track { name: n.into(), path: p, peak });
+            }
         }
-        let dur = tracks.first().and_then(|t| hound::WavReader::open(&t.path).ok())
-            .map(|r| r.duration() as f64 / r.spec().sample_rate as f64).unwrap_or(0.0);
-        let p = Project { id: "mock".into(), title: "Mock project".into(), origin: "mock".into(),
-            source: dir.join("source.wav"), tracks, duration_secs: dur, created_at: 0 };
-        self.projects = vec![p.clone()];
+        let gen_src = |t: &str| SongSource::Generated {
+            request: GenerateRequest { caption: t.into(), ..Default::default() },
+            model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null };
+        self.songs = vec![
+            Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
+                audio: src.clone(), duration_secs: dur, tracks, created_at: 2 },
+            Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
+                audio: src, duration_secs: dur, tracks: vec![], created_at: 1 },
+        ];
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true },
             ModelInfo { id: "other".into(), name: "Other model (not installed)".into(), available: false, loaded: false },
         ];
         self.model_sel = Some("ace-flash".into());
-        self.generations = vec![Generation {
-            id: "g1".into(), title: "Dark synthwave, 120 bpm".into(),
-            request: GenerateRequest::default(), model: "ace-flash".into(), seed: None,
-            plan: serde_json::Value::Null, duration_secs: 182.0, audio: dir.join("source.wav"), created_at: 0,
-        }];
         self.jobs = vec![
             Job { id: "j1".into(), spec: JobSpec::Generate(GenerateRequest::default()), status: JobStatus::Running,
-                stage: "music tokens".into(), progress: Some(0.42), error: None, result: None, created_at: 0 },
-            Job { id: "j2".into(), spec: JobSpec::Import(ImportRequest { source: ImportSource::Generation("g1".into()) }),
-                status: JobStatus::Failed, stage: "separating".into(), progress: None,
-                error: Some("out of memory".into()), result: None, created_at: 0 },
+                stage: "music".into(), progress: Some(0.42), error: None, song_id: None, created_at: 0 },
+            Job { id: "j2".into(), spec: JobSpec::Split { song_id: "m2".into() }, status: JobStatus::Running,
+                stage: "separating".into(), progress: Some(0.3), error: None, song_id: Some("m2".into()), created_at: 0 },
         ];
         self.caption = TextEdit::new("dark synthwave with arpeggios");
-        // Long lyrics: the box must cap its height and scroll, not push the page.
-        self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light\n[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
-        self.open_project(p);
-        // synchronous load for headless snapshots
-        for i in 0..self.lanes.len() {
-            let r = waveform::load(&self.lanes[i].path, LANE_W as usize);
-            self.set_loaded(self.load_gen, i, r);
-        }
-        self.lanes.retain(|l| l.loaded.as_ref().is_some_and(|ld| {
-            ld.data.iter().fold(0f32, |m, x| m.max(x.abs())) >= HIDE_BELOW
-        }));
+        self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
+        let pick = if std::env::var("STUDIO_GUI_MOCK_SONG").as_deref() == Ok("2") { "m2" } else { "m1" };
+        self.select(pick.into());
     }
 
-    pub fn open_project(&mut self, p: Project) {
+    pub fn song(&self) -> Option<&Song> {
+        let id = self.sel.as_ref()?;
+        self.songs.iter().find(|s| &s.id == id)
+    }
+
+    /// The queued/running split job of `id`, if any.
+    pub fn split_job(&self, id: &str) -> Option<&Job> {
+        self.jobs.iter().find(|j| {
+            matches!(j.status, JobStatus::Queued | JobStatus::Running)
+                && (j.song_id.as_deref() == Some(id) || matches!(&j.spec, JobSpec::Split { song_id } if song_id == id))
+                && matches!(j.spec, JobSpec::Split { .. })
+        })
+    }
+
+    /// Select a song: stop playback, load its full mix and its tracks (if any).
+    pub fn select(&mut self, id: String) {
+        let Some(song) = self.songs.iter().find(|s| s.id == id).cloned() else { return };
+        log!("select song {} {:?} ({} tracks)", song.id, song.title, song.tracks.len());
+        self.stop();
+        self.sel = Some(id);
         self.load_gen += 1;
-        self.source = Source::None;
-        self.playing = false;
-        if let Some(a) = &self.audio { a.stop(); }
-        self.lanes = p.tracks.iter().filter(|t| t.peak >= HIDE_BELOW).map(|t| Lane {
+        self.full = None;
+        self.mix = Mix::None;
+        self.play_when_ready = false;
+        self.original = false;
+        self.show_silent = false;
+        if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
+        let (g, path, inbox) = (self.load_gen, song.audio.clone(), self.inbox.clone());
+        if self.mock {
+            let r = waveform::load(&path, waveform::BUCKETS);
+            self.handle(Msg::FullLoaded(g, r));
+        } else {
+            std::thread::spawn(move || inbox.push(Msg::FullLoaded(g, waveform::load(&path, waveform::BUCKETS))));
+        }
+        self.reload_lanes();
+        self.live_time.set("0:00");
+        self.live_playhead.set(playhead_shape(0.0));
+        self.live_progress.set(progress_shape(0.0));
+    }
+
+    /// (Re)build the lanes from the selected song's tracks and load their audio.
+    fn reload_lanes(&mut self) {
+        self.lane_gen += 1;
+        let tracks = self.song().map(|s| s.tracks.clone()).unwrap_or_default();
+        self.lanes = tracks.iter().map(|t| Lane {
             name: t.name.clone(), path: t.path.clone(), loaded: None, mute: false, solo: false, vol: 1.0,
+            silent: t.peak < HIDE_BELOW,
         }).collect();
-        if !self.mock {
-            for (i, l) in self.lanes.iter().enumerate() {
-                let (g, path, inbox) = (self.load_gen, l.path.clone(), self.inbox.clone());
-                std::thread::spawn(move || inbox.push(Msg::TrackLoaded(g, i, waveform::load(&path, LANE_W as usize))));
+        let paths: Vec<PathBuf> = self.lanes.iter().map(|l| l.path.clone()).collect();
+        for (i, path) in paths.into_iter().enumerate() {
+            let (g, inbox) = (self.lane_gen, self.inbox.clone());
+            if self.mock {
+                let r = waveform::load(&path, waveform::BUCKETS);
+                if let Ok(ld) = r { self.lanes[i].loaded = Some(ld); }
+            } else {
+                std::thread::spawn(move || inbox.push(Msg::TrackLoaded(g, i, waveform::load(&path, waveform::BUCKETS))));
             }
         }
-        self.project = Some(p);
-    }
-
-    fn set_loaded(&mut self, gen_: u64, i: usize, r: Result<Loaded, String>) {
-        if gen_ != self.load_gen { return; }
-        match r {
-            Ok(ld) => if let Some(l) = self.lanes.get_mut(i) { l.loaded = Some(ld); },
-            Err(e) => self.notice = format!("load failed: {e}"),
-        }
+        self.refresh_mix();
     }
 
     pub fn ensure_audio(&mut self) -> Option<audio::Audio> {
@@ -172,42 +238,120 @@ impl State {
 
     pub fn apply_gains(&self) {
         let Some(a) = &self.audio else { return };
-        let any_solo = self.lanes.iter().any(|l| l.solo);
-        for (i, l) in self.lanes.iter().enumerate() {
-            let audible = if any_solo { l.solo } else { !l.mute };
-            a.set_gain(i, if audible { l.vol } else { 0.0 });
+        match self.mix {
+            Mix::Full => a.set_gain(0, 1.0),
+            _ => {
+                let any_solo = self.lanes.iter().any(|l| l.solo);
+                for (i, l) in self.lanes.iter().enumerate() {
+                    let audible = if any_solo { l.solo } else { !l.mute };
+                    a.set_gain(i, if audible { l.vol } else { 0.0 });
+                }
+            }
         }
     }
 
-    fn sync_mixer(&mut self) -> bool {
-        if self.source == Source::Project { return true; }
-        if self.lanes.is_empty() || self.lanes.iter().any(|l| l.loaded.is_none()) { return false; }
-        let Some(a) = self.ensure_audio() else { return false };
-        a.set_tracks(self.lanes.iter().map(|l| l.loaded.as_ref().unwrap().data.clone()).collect());
-        self.source = Source::Project;
+    /// Load the right source into the mixer: stems when the song is split and not "Original",
+    /// else the full mix. Keeps the position when switching.
+    pub fn refresh_mix(&mut self) {
+        let stems_ready = !self.lanes.is_empty() && self.lanes.iter().all(|l| l.loaded.is_some());
+        let want = if !self.original && stems_ready { Mix::Stems } else if self.full.is_some() { Mix::Full } else { Mix::None };
+        if want == Mix::None || want == self.mix { self.apply_gains(); return; }
+        let Some(a) = self.ensure_audio() else { return };
+        let keep = self.mix != Mix::None;
+        match want {
+            Mix::Stems => a.set_tracks(self.lanes.iter().map(|l| l.loaded.as_ref().unwrap().data.clone()).collect(), keep),
+            _ => a.set_tracks(vec![self.full.as_ref().unwrap().data.clone()], keep),
+        }
+        log!("mixer now plays {:?} (keep position: {keep}, at {:.2}s)", want, a.sh.pos_secs());
+        self.mix = want;
         self.apply_gains();
-        true
+        if self.play_when_ready { self.play_when_ready = false; self.start_playback(); }
+    }
+
+    fn start_playback(&mut self) {
+        let Some(a) = self.ensure_audio() else { return };
+        a.play();
+        self.playing = true;
+        log!("play from {:.2}s ({:?})", a.sh.pos_secs(), self.mix);
+        if self.autotest == Autotest::Play {
+            let inbox = self.inbox.clone();
+            std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(3)); inbox.push(Msg::AutotestCheck); });
+        }
     }
 
     pub fn toggle_play(&mut self) {
-        if self.playing { if let Some(a) = &self.audio { a.pause(); } self.playing = false; return; }
-        if self.sync_mixer() || self.source == Source::Preview {
-            if let Some(a) = self.ensure_audio() { a.play(); self.playing = true; }
-        } else if self.lanes.is_empty() { self.notice = "open a project first".into(); }
-        else { self.notice = "tracks still loading…".into(); }
+        if self.playing {
+            if let Some(a) = &self.audio { a.pause(); log!("pause at {:.2}s", a.sh.pos_secs()); }
+            self.playing = false;
+            return;
+        }
+        if self.sel.is_none() { self.notice = "select a song first".into(); log!("play clicked without a song"); return; }
+        if self.mix == Mix::None {
+            self.play_when_ready = true;
+            log!("play clicked: audio still loading, will start when ready");
+            self.notice = "loading audio…".into();
+        } else { self.start_playback(); }
     }
 
-    pub fn stop(&mut self) { self.playing = false; if let Some(a) = &self.audio { a.stop(); } }
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.play_when_ready = false;
+        if let Some(a) = &self.audio { a.stop(); }
+    }
+
+    pub fn to_start(&mut self) {
+        log!("back to start");
+        if let Some(a) = &self.audio { a.seek_secs(0.0); }
+    }
 
     pub fn seek(&mut self, frac: f32) {
-        if self.source == Source::None { self.sync_mixer(); }
-        if let Some(a) = &self.audio { let len = a.sh.len_secs(); a.seek_secs(len * frac as f64); }
+        let Some(a) = &self.audio else { return };
+        let len = a.sh.len_secs();
+        if len <= 0.0 { return; }
+        a.seek_secs(len * frac as f64);
+        // Dragging fires many events: log at most ~3 per second.
+        if self.last_seek_log.is_none_or(|t| t.elapsed().as_millis() > 300) {
+            self.last_seek_log = Some(Instant::now());
+            log!("seek to {:.2}s", len * frac as f64);
+        }
     }
 
-    pub fn preview(&mut self, g: &Generation) {
-        let (path, inbox) = (g.audio.clone(), self.inbox.clone());
-        self.notice = format!("loading preview of {}…", g.title);
-        std::thread::spawn(move || inbox.push(Msg::Preview(waveform::load(&path, 2))));
+    pub fn set_original(&mut self, on: bool) {
+        log!("original toggle -> {on}");
+        self.original = on;
+        self.refresh_mix();
+    }
+
+    pub fn toggle_mute(&mut self, i: usize) {
+        self.lanes[i].mute = !self.lanes[i].mute;
+        log!("mute {} -> {}", self.lanes[i].name, self.lanes[i].mute);
+        self.apply_gains();
+    }
+    pub fn toggle_solo(&mut self, i: usize) {
+        self.lanes[i].solo = !self.lanes[i].solo;
+        log!("solo {} -> {}", self.lanes[i].name, self.lanes[i].solo);
+        self.apply_gains();
+    }
+
+    /// Split button: one split per song at a time.
+    pub fn split_selected(&mut self) {
+        let Some(song) = self.song() else { return };
+        let id = song.id.clone();
+        if song.is_split() { log!("split clicked on already split song {id}"); return; }
+        if self.split_job(&id).is_some() || self.split_sending.as_ref().is_some_and(|(s, _)| *s == id) {
+            log!("split clicked while already splitting {id}: ignored");
+            return;
+        }
+        log!("split clicked: {id}");
+        self.split_sending = Some((id.clone(), Instant::now()));
+        api::split_song(&self.inbox, &id);
+    }
+
+    pub fn import_now(&mut self) {
+        let p = self.import_path.text.trim().to_string();
+        if p.is_empty() { self.notice = "import failed: type a file path first".into(); log!("import clicked with empty path"); return; }
+        log!("import clicked: {p} split={}", self.import_split);
+        api::import_path(&self.inbox, Path::new(&p), self.import_split);
     }
 
     pub fn generate(&mut self) {
@@ -219,22 +363,78 @@ impl State {
             caption: t(&self.caption), lyrics: opt(&self.lyrics),
             duration: opt(&self.duration).and_then(|x| x.parse().ok()),
             bpm: opt(&self.bpm).and_then(|x| x.parse().ok()),
-            keyscale: opt(&self.key), then_import: self.then_import,
+            keyscale: opt(&self.key), then_split: self.then_split,
             model: self.model_sel.clone(), ..Default::default()
         };
-        log!("generate clicked: caption={:?} lyrics={} chars duration={:?} bpm={:?} key={:?} model={:?} then_import={}",
-            req.caption, req.lyrics.as_deref().map_or(0, str::len), req.duration, req.bpm, req.keyscale, req.model, req.then_import);
-        self.sending = Some(std::time::Instant::now());
+        log!("generate clicked: caption={:?} lyrics={} chars duration={:?} bpm={:?} key={:?} model={:?} then_split={}",
+            req.caption, req.lyrics.as_deref().map_or(0, str::len), req.duration, req.bpm, req.keyscale, req.model, req.then_split);
+        self.sending = Some(Instant::now());
         self.notice = "sending to server…".into();
         api::generate(&self.inbox, &req);
+    }
+
+    fn on_song_event(&mut self, sg: Song) {
+        match self.songs.iter().position(|x| x.id == sg.id) {
+            Some(i) => {
+                log!("song changed: {} {:?} tracks {} -> {}", sg.id, sg.title, self.songs[i].tracks.len(), sg.tracks.len());
+                let changed_tracks = self.songs[i].tracks.len() != sg.tracks.len();
+                self.songs[i] = sg.clone();
+                if self.sel.as_deref() == Some(&sg.id) && changed_tracks {
+                    log!("selected song got its tracks: showing lanes");
+                    self.reload_lanes();
+                }
+            }
+            None => {
+                log!("song added: {} {:?} tracks={}", sg.id, sg.title, sg.tracks.len());
+                let id = sg.id.clone();
+                self.songs.insert(0, sg);
+                if self.playing { log!("not selecting the new song: something is playing"); } else { self.select(id); }
+            }
+        }
+        if self.split_sending.as_ref().is_some_and(|(id, _)| self.songs.iter().any(|s| &s.id == id && s.is_split())) {
+            self.split_sending = None;
+        }
+    }
+
+    fn maybe_autotest_songs(&mut self) {
+        if self.autotest_fired { return; }
+        match self.autotest {
+            Autotest::Split => {
+                let Some(id) = self.songs.iter().find(|s| s.tracks.is_empty()).map(|s| s.id.clone()) else { return };
+                self.autotest_fired = true;
+                log!("autotest: selecting newest song without tracks ({id}) and pressing Split");
+                self.select(id);
+                self.split_selected();
+            }
+            Autotest::Play => {
+                let Some(id) = self.songs.first().map(|s| s.id.clone()) else { return };
+                self.autotest_fired = true;
+                log!("autotest: selecting newest song ({id}) and pressing play");
+                self.select(id);
+                self.toggle_play();
+            }
+            _ => {}
+        }
     }
 
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Online(o) => { if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
             Msg::Tick => {}
-            Msg::Generations(v) => { log!("loaded {} generations", v.len()); self.generations = v }
-            Msg::Projects(v) => { log!("loaded {} projects", v.len()); self.projects = v }
+            Msg::Songs(v) => {
+                log!("loaded {} songs ({} split)", v.len(), v.iter().filter(|s| s.is_split()).count());
+                self.songs = v;
+                // Keep the selection alive; refresh tracks if the selected song changed under us.
+                if let Some(id) = self.sel.clone() {
+                    let n = self.song().map(|s| s.tracks.len());
+                    match n {
+                        None => self.sel = None,
+                        Some(n) if n != self.lanes.len() => { let _ = id; self.reload_lanes(); }
+                        _ => {}
+                    }
+                }
+                self.maybe_autotest_songs();
+            }
             Msg::Jobs(v) => self.jobs = v,
             Msg::MusicModels(v) => {
                 if self.model_sel.as_ref().is_none_or(|id| !v.iter().any(|m| &m.id == id && m.available)) {
@@ -242,7 +442,7 @@ impl State {
                 }
                 self.music_models = v;
                 // Test hook: fill the form and press Generate exactly like the button does.
-                if std::env::var_os("STUDIO_GUI_AUTOTEST").is_some() && !self.autotest_fired && self.online {
+                if self.autotest == Autotest::Generate && !self.autotest_fired && self.online {
                     self.autotest_fired = true;
                     self.caption = TextEdit::new("cozy acoustic folk for a harbor village level");
                     self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
@@ -252,10 +452,15 @@ impl State {
                 }
             }
             Msg::Models(st) => self.model_state = Some(st),
-            Msg::Notice(n) => { log!("notice: {n}"); if n.contains("failed") { self.sending = None; } self.notice = n }
+            Msg::Notice(n) => {
+                log!("notice: {n}");
+                if n.contains("failed") { self.sending = None; self.split_sending = None; }
+                self.notice = n
+            }
             Msg::Event(e) => match e {
                 Event::Job(j) => {
                     self.sending = None;
+                    if j.song_id.is_some() && matches!(j.spec, JobSpec::Split { .. }) { self.split_sending = None; }
                     match self.jobs.iter_mut().find(|x| x.id == j.id) {
                         Some(x) => {
                             if x.status != j.status || x.stage != j.stage {
@@ -263,32 +468,35 @@ impl State {
                             }
                             *x = j
                         }
-                        None => { log!("job {} new {:?}", j.id, j.status); self.jobs.insert(0, j) }
+                        None => { log!("job {} new {:?} stage={} song={:?}", j.id, j.status, j.stage, j.song_id); self.jobs.insert(0, j) }
                     }
                 }
-                Event::GenerationAdded(g) => {
-                    log!("generation added: {} {:?}", g.id, g.title);
-                    if !self.generations.iter().any(|x| x.id == g.id) { self.generations.insert(0, g) }
-                }
-                Event::ProjectAdded(p) => {
-                    log!("project added: {} {:?}", p.id, p.title);
-                    if !self.projects.iter().any(|x| x.id == p.id) { self.projects.insert(0, p) }
-                }
+                Event::Song(sg) => self.on_song_event(sg),
                 Event::Models { state } => { log!("model state: {state:?}"); self.model_state = Some(state) }
             },
-            Msg::TrackLoaded(g, i, r) => self.set_loaded(g, i, r),
-            Msg::Preview(r) => match r {
-                Ok(ld) => if let Some(a) = self.ensure_audio() {
-                    a.set_tracks(vec![ld.data]);
-                    a.set_gain(0, 1.0);
-                    self.source = Source::Preview;
-                    a.play();
-                    self.playing = true;
-                    self.notice = "previewing".into();
-                },
-                Err(e) => self.notice = format!("preview failed: {e}"),
-            },
-            Msg::Ended => self.playing = false,
+            Msg::FullLoaded(g, r) => {
+                if g != self.load_gen { return; }
+                match r {
+                    Ok(ld) => { log!("full mix loaded"); self.full = Some(ld); self.refresh_mix(); }
+                    Err(e) => { log!("full mix load failed: {e}"); self.notice = format!("load failed: {e}") }
+                }
+            }
+            Msg::TrackLoaded(g, i, r) => {
+                if g != self.lane_gen { return; }
+                match r {
+                    Ok(ld) => if let Some(l) = self.lanes.get_mut(i) { l.loaded = Some(ld); },
+                    Err(e) => { log!("track load failed: {e}"); self.notice = format!("load failed: {e}") }
+                }
+                self.refresh_mix();
+            }
+            Msg::Ended => { if self.playing { log!("playback ended"); } self.playing = false }
+            Msg::AutotestCheck => {
+                let pos = self.audio.as_ref().map(|a| a.sh.pos_secs()).unwrap_or(-1.0);
+                let playing = self.audio.as_ref().is_some_and(|a| a.sh.playing.load(std::sync::atomic::Ordering::Relaxed));
+                log!("autotest: playback position after 3s = {pos:.2}s (playing={playing}, mix={:?}) -> {}", self.mix,
+                    if pos > 1.0 { "PLAYER ADVANCES" } else { "PLAYER DID NOT ADVANCE" });
+                self.stop();
+            }
         }
     }
 }
@@ -302,8 +510,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
         if !s.mock { api::spawn_net(s.inbox.clone()); }
         return;
     }
-    if s.ensure_audio().is_some() { s.apply_gains(); }
-    if std::env::var_os("STUDIO_GUI_AUTOPLAY").is_some() { s.toggle_play(); }
+    if s.ensure_audio().is_some() { s.refresh_mix(); }
     if !s.mock {
         api::spawn_net(s.inbox.clone());
         // 1 Hz redraw so elapsed times keep moving during long silent stages (model loading).
@@ -311,20 +518,23 @@ fn setup(s: &mut State, waker: rune::Waker) {
         std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(1)); inbox.push(Msg::Tick); });
     }
     // ~60 fps playhead / clock driver, reading the audio thread's atomic position.
-    let (ph, lt, inbox, sh) = (s.live_playhead.clone(), s.live_time.clone(), s.inbox.clone(), s.audio.as_ref().map(|a| a.sh.clone()));
+    let (ph, pg, lt, inbox) = (s.live_playhead.clone(), s.live_progress.clone(), s.live_time.clone(), s.inbox.clone());
+    let sh = s.audio.as_ref().map(|a| a.sh.clone());
     let Some(sh) = sh else { return };
     std::thread::spawn(move || {
-        let (mut last, mut was_playing) = (f64::NAN, false);
+        let (mut last, mut last_len, mut was_playing) = (f64::NAN, f64::NAN, false);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(16));
             let pos = sh.pos_secs();
+            let len = sh.len_secs();
             let playing = sh.playing.load(std::sync::atomic::Ordering::Relaxed);
-            if pos != last {
+            if pos != last || len != last_len {
                 last = pos;
-                let len = sh.len_secs().max(1e-6);
-                ph.set([HEADER_W + (pos / len) as f32 * LANE_W, 0.0]);
-                lt.set(fmt_time(pos, len));
-                if std::env::var_os("STUDIO_GUI_LOG").is_some() && playing { eprintln!("[playhead] {pos:.2}s"); }
+                last_len = len;
+                let frac = (pos / len.max(1e-6)) as f32;
+                ph.set(playhead_shape(frac));
+                pg.set(progress_shape(frac));
+                lt.set(mm(pos));
             }
             if was_playing && !playing { inbox.push(Msg::Ended); }
             was_playing = playing;
@@ -339,12 +549,22 @@ fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
     changed
 }
 
+/// Space = play/pause, unless a text field has the keyboard.
+fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.focused().is_some() { return false; }
+    match &e.key {
+        Key::Text(t) if t == " " => { log!("space: toggle play"); s.toggle_play(); true }
+        _ => false,
+    }
+}
+
 fn main() {
     log::init();
     std::panic::set_hook(Box::new(|p| log!("PANIC: {p}")));
     rune::run(AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
+        on_key: Some(on_key),
         min_size: Some((1000.0, 640.0)),
         ..AppSpec::new("Studio", (1400.0, 900.0), State::new, view::view)
     });

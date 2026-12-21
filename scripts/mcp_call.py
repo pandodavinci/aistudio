@@ -8,7 +8,8 @@ import json
 import sys
 import urllib.request
 
-URL = "http://127.0.0.1:7777/mcp"
+import os
+URL = f"http://127.0.0.1:{os.environ.get('STUDIO_PORT', '7777')}/mcp"
 HEADERS = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
 
 

@@ -1,6 +1,6 @@
-use crate::{api, State, HEADER_W, LANE_H, LANE_W};
+use crate::{api, mm, State, HEADER_W, LANE_H};
 use rune::tok::{self, type_};
-use rune::{Color, Cx, Drag, El, FileDialogOptions, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, memo, row, text, text_input};
+use rune::{Color, Cx, Drag, El, FileDialogOptions, LineCap, ScrollSpec, Shape, Tx, TextEdit, canvas, canvas_live, col, el, memo, row, text, text_input};
 use studio_core::*;
 
 const PALETTE: [Color; 6] = [
@@ -18,7 +18,6 @@ fn btn(key: String, label: &str) -> El {
         .child(text(label).font(type_::LABEL).color(t.text))
 }
 fn label(s: impl Into<String>) -> El { text(s.into()).font(type_::LABEL).color(tok::theme(true).text_secondary) }
-fn mm(secs: f64) -> String { format!("{}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32) }
 
 fn field(e: &rune::TextEdit, key: &str, ph: &str) -> El {
     let t = tok::theme(true);
@@ -70,25 +69,17 @@ fn generate_panel(s: &State) -> El {
             .child(field(&s.key, "key", "key (A minor)").grow(1.0).on_edit(|s: &mut State| &mut s.key).single_line()))
         .child(picker)
         .child(row().gap(8.0).items_center()
-            .child(el().key("then-import").role("switch").label("then import").checked(s.then_import).focusable(true)
+            .child(el().key("then-split").role("switch").label("then split").checked(s.then_split).focusable(true)
                 .size(18.0, 18.0).radius(4.0).border(1.0, t.card_border)
-                .fill(if s.then_import { tok::accent(0, true) } else { t.card })
-                .on_press(|s: &mut State| s.then_import = !s.then_import))
-            .child(label("then import to tracks")))
+                .fill(if s.then_split { tok::accent(0, true) } else { t.card })
+                .on_press(|s: &mut State| s.then_split = !s.then_split))
+            .child(label("split into tracks after")))
         .child(row().gap(8.0)
             .child({
                 let busy = s.sending.is_some() || active_generate(s).is_some();
                 let b = btn("generate".to_string(), if busy { "Generating…" } else { "Generate" });
                 if s.sending.is_some() { b.opacity(0.5) } else { b.on_press(|s: &mut State| s.generate()) }
-            })
-            .child(btn("import-file".to_string(), "Import audio file…").on_press(|_: &mut State, tx: &mut Tx| {
-                let o = FileDialogOptions { title: "Import audio".into(), ..Default::default() };
-                tx.open_files(o, |s: &mut State, r, _| match r {
-                    Ok(Some(files)) => for f in files { api::import_path(&s.inbox, &f) },
-                    Ok(None) => {}
-                    Err(e) => s.notice = format!("dialog: {e}"),
-                });
-            })));
+            }));
     row().gap(12.0).padding(10.0).fill(t.card).child(left).child(right)
 }
 
@@ -120,7 +111,7 @@ fn status_line(s: &State) -> El {
         (s.notice.clone(), RED)
     } else if let Some(j) = s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_))) {
         match j.status {
-            JobStatus::Done => ("✓ Last generation done: it is at the top of Generations (▶ to play)".to_string(), t.text_secondary),
+            JobStatus::Done => ("✓ Last generation done: it is at the top of Songs".to_string(), t.text_secondary),
             JobStatus::Failed => (format!("✗ Last generation failed: {}", j.error.clone().unwrap_or_default()), RED),
             JobStatus::Cancelled => ("Last generation was cancelled".to_string(), t.text_secondary),
             _ => (String::new(), t.text_secondary),
@@ -131,55 +122,81 @@ fn status_line(s: &State) -> El {
     text(msg).key("status-line").font(type_::LABEL).color(color).truncate()
 }
 
-fn sidebar(s: &State) -> El {
+
+fn check(key: &str, on: bool, lab: &str, f: impl Fn(&mut State) + 'static) -> El {
     let t = tok::theme(true);
-    let head = |k: &str| text(k.to_string()).font(type_::TITLE).color(t.text);
-    let mut gens = col().gap(4.0);
-    if s.generations.is_empty() { gens = gens.child(label("none yet")); }
-    for g in &s.generations {
-        let sel = s.sel_gen.as_deref() == Some(&g.id);
-        let (id, id2, g2) = (g.id.clone(), g.id.clone(), g.clone());
-        gens = gens.child(col().key(format!("gen/{}", g.id)).gap(4.0).padding(6.0).radius(6.0)
-            .fill(if sel { t.hover } else { t.card })
-            .on_press(move |s: &mut State| s.sel_gen = Some(id.clone()))
-            .child(text(format!("{}  ·  {}", g.title, mm(g.duration_secs))).font(type_::LABEL).color(t.text).truncate())
-            .child(row().gap(6.0)
-                .child(btn(format!("play/{}", g.id), "▶").on_press(move |s: &mut State| s.preview(&g2)))
-                .child(btn(format!("imp/{}", g.id), "Import to tracks")
-                    .on_press(move |s: &mut State| api::import_generation(&s.inbox, &id2)))));
-    }
-    let mut projs = col().gap(4.0);
-    if s.projects.is_empty() { projs = projs.child(label("none yet")); }
-    for p in &s.projects {
-        let open = s.project.as_ref().is_some_and(|x| x.id == p.id);
-        let p2 = p.clone();
-        projs = projs.child(row().key(format!("proj/{}", p.id)).padding(6.0).radius(6.0)
-            .fill(if open { t.hover } else { t.card })
-            .on_press(move |s: &mut State| s.open_project(p2.clone()))
-            .child(text(format!("{}  ·  {}", p.title, mm(p.duration_secs))).font(type_::LABEL).color(t.text).truncate()));
-    }
-    let mut jobs = col().gap(4.0);
-    let shown: Vec<&Job> = s.jobs.iter().filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running | JobStatus::Failed)).take(8).collect();
-    if shown.is_empty() { jobs = jobs.child(label("idle")); }
-    for j in shown {
-        let kind = match &j.spec { JobSpec::Generate(g) => format!("generate: {}", g.caption), JobSpec::Import(_) => "import".into() };
-        let mut c = col().key(format!("job/{}", j.id)).gap(3.0).padding(6.0).radius(6.0).fill(t.card)
-            .child(text(kind).font(type_::LABEL).color(t.text).truncate());
-        match j.status {
-            JobStatus::Failed => c = c.child(text(format!("failed: {}", j.error.clone().unwrap_or_default())).font(type_::LABEL).color(RED).wrap()),
-            JobStatus::Queued => c = c.child(label("queued")),
-            _ => c = c.child(label(j.stage.clone())).child(bar(j.progress.unwrap_or(0.0), 250.0, GREEN)),
-        }
-        jobs = jobs.child(c);
-    }
-    col().w(300.0).h_full().min_h(0.0).padding(10.0).gap(8.0).fill(t.bg)
-        .scroll(ScrollSpec { stick_bottom: false })
-        .child(head("Generations")).child(gens)
-        .child(head("Projects")).child(projs)
-        .child(head("Jobs")).child(jobs)
+    row().gap(8.0).items_center()
+        .child(el().key(key.to_string()).role("switch").label(lab.to_string()).checked(on).focusable(true)
+            .size(18.0, 18.0).radius(4.0).border(1.0, t.card_border)
+            .fill(if on { tok::accent(0, true) } else { t.card })
+            .on_press(move |s: &mut State| f(s)))
+        .child(label(lab.to_string()))
 }
 
-fn lane_view(s: &State, i: usize, pid: &str) -> El {
+fn sidebar(s: &State) -> El {
+    let t = tok::theme(true);
+    let mut list = col().gap(4.0);
+    if s.songs.is_empty() { list = list.child(label("No songs yet: generate one or import a file")); }
+    for g in &s.songs {
+        let sel = s.sel.as_deref() == Some(&g.id);
+        let id = g.id.clone();
+        let mark = if g.is_split() { "  ▤" } else { "" };
+        let mut c = col().key(format!("song/{}", g.id)).gap(2.0).padding(6.0).radius(6.0)
+            .fill(if sel { t.hover } else { t.card }).cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut State| s.select(id.clone()))
+            .child(text(format!("{} {}", if sel { "●" } else { "○" }, g.title)).font(type_::LABEL).color(t.text).truncate())
+            .child(label(format!("{}{mark}", mm(g.duration_secs))));
+        if let Some(j) = s.split_job(&g.id) {
+            c = c.child(text(format!("splitting… {}{}", j.stage, j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default()))
+                .font(type_::LABEL).color(GREEN).truncate());
+        } else if s.split_sending.as_ref().is_some_and(|(id, _)| *id == g.id) {
+            c = c.child(text("splitting… starting").font(type_::LABEL).color(GREEN));
+        }
+        list = list.child(c);
+    }
+    let import = col().gap(6.0).padding(8.0).radius(6.0).fill(t.card)
+        .child(text("Import file").font(type_::LABEL).color(t.text))
+        .child(field(&s.import_path, "import-path", "/path/to/audio.flac").on_edit(|s: &mut State| &mut s.import_path).single_line())
+        .child(check("import-split", s.import_split, "split into tracks", |s| s.import_split = !s.import_split))
+        .child(row().gap(6.0)
+            .child(btn("import-browse".to_string(), "Browse…").on_press(|_: &mut State, tx: &mut Tx| {
+                let o = FileDialogOptions { title: "Import audio".into(), ..Default::default() };
+                tx.open_files(o, |s: &mut State, r, _| match r {
+                    Ok(Some(files)) => if let Some(f) = files.first() { s.import_path = TextEdit::new(f.display().to_string()); },
+                    Ok(None) => {}
+                    Err(e) => s.notice = format!("dialog: {e}"),
+                });
+            }))
+            .child(btn("import".to_string(), "Import").on_press(|s: &mut State| s.import_now())));
+    col().w(280.0).h_full().min_h(0.0).padding(10.0).gap(8.0).fill(t.bg)
+        .child(text("Songs").font(type_::TITLE).color(t.text))
+        .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+        .child(import)
+}
+
+/// A waveform that stretches to the width of its container, with a playhead on top; drag = seek.
+fn wave_box(key: String, song_id: &str, peaks: Option<std::sync::Arc<Vec<(f32, f32)>>>, h: f32, color: Color, s: &State) -> El {
+    let t = tok::theme(true);
+    let inner = match peaks {
+        Some(peaks) => memo(format!("wf/{song_id}/{key}"), (), move || {
+            let mid = h / 2.0;
+            let n = peaks.len().max(1);
+            let w = n as f32;
+            let mut env: Vec<[f32; 2]> = Vec::with_capacity(2 * n);
+            for (x, p) in peaks.iter().enumerate() { env.push([x as f32, mid - p.1 * (mid - 1.0)]); }
+            for (x, p) in peaks.iter().enumerate().rev() { env.push([x as f32, mid - p.0 * (mid - 1.0)]); }
+            canvas(Shape::new().fill(env, color).line([0.0, mid], [w, mid], 0.5, LineCap::Butt, color.alpha(0.5))
+                .view_box(w, h)).w_full().h(h)
+        }),
+        None => el().w_full().h(h).center().child(label("loading…")),
+    };
+    el().key(key).w_full().h(h).radius(4.0).fill(t.bg).cursor(rune::Cursor::Pointer)
+        .child(inner)
+        .child(canvas_live(&s.live_playhead).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0)))
+}
+
+fn lane_view(s: &State, i: usize, sid: &str) -> El {
     let t = tok::theme(true);
     let l = &s.lanes[i];
     let color = PALETTE[i % PALETTE.len()];
@@ -191,65 +208,108 @@ fn lane_view(s: &State, i: usize, pid: &str) -> El {
     let header = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
         .child(text(l.name.clone()).font(type_::LABEL).color(color))
         .child(row().gap(4.0)
-            .child(tog(format!("m/{i}"), "M", l.mute, RED).on_press(move |s: &mut State| { s.lanes[i].mute = !s.lanes[i].mute; s.apply_gains(); }))
-            .child(tog(format!("s/{i}"), "S", l.solo, GREEN).on_press(move |s: &mut State| { s.lanes[i].solo = !s.lanes[i].solo; s.apply_gains(); })))
+            .child(tog(format!("m/{i}"), "M", l.mute, RED).on_press(move |s: &mut State| s.toggle_mute(i)))
+            .child(tog(format!("s/{i}"), "S", l.solo, GREEN).on_press(move |s: &mut State| s.toggle_solo(i))))
         .child(slider(format!("vol/{i}"), l.vol / 1.5, move |s, v| { s.lanes[i].vol = v * 1.5; s.apply_gains(); }));
-    let wave = match &l.loaded {
-        Some(ld) => {
-            let peaks = ld.peaks.clone();
-            memo(format!("wf/{pid}/{}", l.name), (), move || {
-                let mid = LANE_H / 2.0;
-                let n = peaks.len();
-                let mut env: Vec<[f32; 2]> = Vec::with_capacity(2 * n);
-                for (x, p) in peaks.iter().enumerate() { env.push([x as f32 * LANE_W / n as f32, mid - p.1 * (mid - 1.0)]); }
-                for (x, p) in peaks.iter().enumerate().rev() { env.push([x as f32 * LANE_W / n as f32, mid - p.0 * (mid - 1.0)]); }
-                canvas(Shape::new().fill(env, color).line([0.0, mid], [LANE_W, mid], 0.5, LineCap::Butt, color.alpha(0.5))
-                    .view_box(LANE_W, LANE_H)).size(LANE_W, LANE_H)
-            })
-        }
-        None => el().size(LANE_W, LANE_H).center().child(label("loading…")),
-    };
-    row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0).child(header)
-        .child(el().key(format!("wf/{i}")).w(LANE_W).h(LANE_H + 12.0).fill(t.bg).items_center().justify_center().child(wave)
-            .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0))))
+    row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
+        .child(header)
+        .child(wave_box(format!("lane-wf/{}", l.name), sid, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color, s).grow(1.0).w(0.0))
 }
 
-fn track_view(s: &State) -> El {
+fn song_view(s: &State) -> El {
     let t = tok::theme(true);
-    let Some(p) = &s.project else {
-        return col().grow(1.0).center().child(label("Open a project (or import an audio file / drop one on the window)"));
+    let Some(song) = s.song() else {
+        return col().grow(1.0).center().child(label("Select a song, or generate / import one"));
     };
-    let transport = row().gap(8.0).items_center()
-        .child(btn("play".to_string(), if s.playing { "Pause" } else { "Play" }).on_press(|s: &mut State| s.toggle_play()))
-        .child(btn("stop".to_string(), "Stop").on_press(|s: &mut State| s.stop()))
-        .child(text("00:00 / 00:00").key("clock").w(120.0).font(type_::BODY).color(t.text).live_text(&s.live_time))
-        .child(label(format!("{} · {}", p.title, p.origin)));
-    let mut lanes = col().gap(6.0);
-    for i in 0..s.lanes.len() { lanes = lanes.child(lane_view(s, i, &p.id)); }
-    let lanes = col().gap(0.0).child(lanes)
-        .child(el().key("playhead").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(Color { r: 1.0, g: 1.0, b: 1.0, a: 0.9 })
-            .live_offset(&s.live_playhead));
-    col().grow(1.0).gap(10.0).padding(10.0).child(transport).child(lanes)
+    let origin = match &song.source {
+        SongSource::Generated { .. } => "generated".to_string(),
+        SongSource::Imported { file_name } => format!("imported: {file_name}"),
+    };
+    let title = row().gap(12.0).items_center()
+        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate())
+        .child(label(format!("{} · {origin}", mm(song.duration_secs))));
+
+    // Same left column as the track lanes, so every waveform starts at the same x and the
+    // playhead lines up across rows.
+    let mut full_head = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
+        .child(text("Full mix").font(type_::LABEL).color(tok::accent(0, true)));
+    if song.is_split() {
+        let b = btn("original".to_string(), if s.original { "Original ✓" } else { "Original" }).px(8.0).on_press(|s: &mut State| { let v = !s.original; s.set_original(v) });
+        full_head = full_head.child(if s.original { b.fill(tok::accent(0, true)) } else { b });
+    }
+    let full = row().key("full-row").gap(4.0).h(96.0)
+        .child(full_head)
+        .child(wave_box("full-wf".to_string(), &song.id, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true), s).grow(1.0).w(0.0));
+
+    let mut tracks = col().gap(6.0).child(text("TRACKS").font(type_::LABEL).color(t.text_secondary));
+    if !song.is_split() {
+        let busy = s.split_job(&song.id).cloned();
+        let starting = s.split_sending.as_ref().is_some_and(|(id, _)| *id == song.id);
+        if let Some(j) = busy {
+            let pct = j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+            let stage = if j.status == JobStatus::Queued { "queued".to_string() } else { j.stage.clone() };
+            tracks = tracks.child(text(format!("Splitting… {stage}{pct}")).key("split-status").font(type_::BODY).color(GREEN))
+                .child(bar(j.progress.unwrap_or(0.0), 300.0, GREEN));
+        } else if starting {
+            tracks = tracks.child(text("Splitting… starting").key("split-status").font(type_::BODY).color(GREEN));
+        } else {
+            tracks = tracks.child(label("No tracks yet"));
+            // The newest split job of this song, if it failed, says why.
+            if let Some(j) = s.jobs.iter().find(|j| matches!(&j.spec, JobSpec::Split { song_id } if *song_id == song.id)) {
+                if j.status == JobStatus::Failed {
+                    tracks = tracks.child(text(format!("Last split failed: {}", j.error.clone().unwrap_or_default())).font(type_::LABEL).color(RED).wrap());
+                }
+            }
+            tracks = tracks.child(row().child(btn("split".to_string(), "Split into tracks").on_press(|s: &mut State| s.split_selected())));
+        }
+    } else {
+        if s.original { tracks = tracks.child(label("Original is playing: the tracks below are not heard (mute/solo/volume apply when Original is off)")); }
+        let silent = s.lanes.iter().filter(|l| l.silent).count();
+        for i in 0..s.lanes.len() {
+            if s.lanes[i].silent && !s.show_silent { continue; }
+            tracks = tracks.child(lane_view(s, i, &song.id));
+        }
+        if silent > 0 {
+            let lab = if s.show_silent { format!("hide {silent} silent tracks") } else { format!("show {silent} silent tracks") };
+            tracks = tracks.child(row().child(btn("silent".to_string(), &lab).on_press(|s: &mut State| s.show_silent = !s.show_silent)));
+        }
+    }
+    col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(title).child(full).child(tracks)
 }
 
-fn status_bar(s: &State) -> El {
+/// Bottom player: transport, seek bar, selected song, model state.
+fn player_bar(s: &State) -> El {
     let t = tok::theme(true);
     let ms = match s.model_state { Some(ModelState::Ready) => "model: loaded in GPU", Some(ModelState::Loading) => "model: loading…",
         Some(ModelState::Unloaded) => "model: unloaded", None => "model: ?" };
-    row().gap(14.0).px(10.0).py(6.0).items_center().fill(t.card)
+    let (title, dur) = s.song().map(|x| (x.title.clone(), mm(x.duration_secs))).unwrap_or(("no song selected".into(), "0:00".into()));
+    let seek = el().key("seekbar").grow(1.0).h(14.0).radius(4.0).fill(t.control_off).cursor(rune::Cursor::Pointer)
+        .child(canvas_live(&s.live_progress).w_full().h_full())
+        .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0)));
+    row().gap(10.0).px(10.0).py(8.0).items_center().fill(t.card)
+        .child(btn("play".to_string(), if s.playing { "❚❚" } else { "▶" }).w(44.0).on_press(|s: &mut State| s.toggle_play()))
+        .child(btn("to-start".to_string(), "⏮").w(40.0).on_press(|s: &mut State| s.to_start()))
+        .child(text("0:00").key("clock").w(40.0).font(type_::BODY).color(t.text).live_text(&s.live_time))
+        .child(seek)
+        .child(text(dur).w(40.0).font(type_::BODY).color(t.text_secondary))
+        .child(text(title).w(220.0).font(type_::BODY).color(t.text).truncate())
         .child(el().size(10.0, 10.0).radius(5.0).fill(if s.online { GREEN } else { RED }))
-        .child(label(if s.online { "server online" } else { "server offline" }))
+        .child(label(if s.online { "online" } else { "offline" }))
         .child(label(ms))
-        .child(btn("unload".to_string(), "Unload model").on_press(|s: &mut State| api::unload(&s.inbox)))
+        .child(btn("unload".to_string(), "Unload").on_press(|s: &mut State| api::unload(&s.inbox)))
         .child(label(s.audio_err.as_ref().map(|e| format!("audio: {e}")).unwrap_or_default()))
-        .child(text(s.notice.clone()).font(type_::LABEL).color(t.text_secondary).grow(1.0).truncate())
 }
 
 pub fn view(s: &State, _: &mut Cx<State>) -> El {
     let t = tok::theme(true);
     col().w_full().h_full().fill(t.bg)
         .child(generate_panel(s))
-        .child(row().grow(1.0).min_h(0.0).child(sidebar(s)).child(track_view(s)))
-        .child(status_bar(s))
-        .on_drop_files(|s: &mut State, files, _| for f in files { api::import_path(&s.inbox, f) })
+        .child(row().grow(1.0).min_h(0.0).child(sidebar(s)).child(song_view(s)))
+        .child(player_bar(s))
+        .on_drop_files(|s: &mut State, files, _| for f in files {
+            log!("file dropped: {}", f.display());
+            api::import_path(&s.inbox, f, true)
+        })
 }

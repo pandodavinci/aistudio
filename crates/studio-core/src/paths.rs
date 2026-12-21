@@ -12,12 +12,14 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("studio-data"))
 }
 
-pub fn generations_dir() -> PathBuf {
-    data_dir().join("generations")
+/// One folder per song: `song.json`, `audio.wav`, `stems/*.wav`.
+pub fn songs_dir() -> PathBuf {
+    data_dir().join("songs")
 }
 
-pub fn projects_dir() -> PathBuf {
-    data_dir().join("projects")
+/// Folders of the old layout (generations/, projects/) are moved here after migration.
+pub fn legacy_dir() -> PathBuf {
+    data_dir().join("legacy")
 }
 
 /// The Flash engine's own `--out` directory (it locks `engine.lock` inside).

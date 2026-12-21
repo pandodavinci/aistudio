@@ -66,18 +66,27 @@ def main():
     ap.add_argument("--model-dir")
     ap.add_argument("--model", default="htdemucs_6s.yaml")
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--source", default="source.wav",
+                    help="file name of the 48 kHz copy written in --out (skipped if --input is that file)")
+    ap.add_argument("--convert-only", action="store_true", help="only write the 48 kHz copy")
     a = ap.parse_args()
 
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    stems_dir = out / "stems"
-    stems_dir.mkdir(exist_ok=True)
     model_dir = Path(a.model_dir) if a.model_dir else default_model_dir()
     model_dir.mkdir(parents=True, exist_ok=True)
 
-    emit(event="stage", stage="converting")
-    source = out / "source.wav"
-    convert(Path(a.input), source)
+    source = out / a.source
+    if Path(a.input).resolve() != source:
+        emit(event="stage", stage="converting")
+        convert(Path(a.input), source)
+    if a.convert_only:
+        import soundfile as sf
+        info = sf.info(str(source))
+        emit(event="done", source=str(source), duration_secs=round(info.frames / info.samplerate, 2), stems=[])
+        return
+    stems_dir = out / "stems"
+    stems_dir.mkdir(exist_ok=True)
 
     emit(event="stage", stage="loading model")
     if a.cpu:

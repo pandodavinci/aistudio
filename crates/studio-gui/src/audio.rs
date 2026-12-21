@@ -47,11 +47,12 @@ impl Audio {
     }
 
     /// Replace the mixed tracks (interleaved stereo f32 @ 48 kHz). Keeps the position clamped.
-    pub fn set_tracks(&self, tracks: Vec<Arc<Vec<f32>>>) {
+    /// With `keep_pos` the position survives (switching between the mix and the stems).
+    pub fn set_tracks(&self, tracks: Vec<Arc<Vec<f32>>>, keep_pos: bool) {
         let len = tracks.iter().map(|t| t.len() / 2).max().unwrap_or(0) as u64;
         *self.sh.tracks.lock().unwrap() = tracks.into_iter().take(MAX_TRACKS).collect();
         self.sh.len.store(len, Relaxed);
-        self.seek_secs(0.0);
+        if keep_pos { self.seek_secs(self.sh.pos_secs()); } else { self.seek_secs(0.0); }
     }
     pub fn set_gain(&self, i: usize, g: f32) { if i < MAX_TRACKS { self.sh.gains[i].store(g.to_bits(), Relaxed); } }
     pub fn seek_secs(&self, s: f64) {

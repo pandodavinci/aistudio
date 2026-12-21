@@ -10,13 +10,14 @@ use axum::{
 use serde_json::json;
 use studio_core::*;
 
-use crate::state::Shared;
+use crate::state::{Conflict, Shared};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
-        .route("/api/generations", get(generations))
-        .route("/api/projects", get(projects))
+        .route("/api/songs", get(songs))
+        .route("/api/songs/{id}", get(song))
+        .route("/api/songs/{id}/split", post(split))
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(job))
         .route("/api/jobs/{id}/cancel", post(cancel))
@@ -37,15 +38,20 @@ impl IntoResponse for ApiError {
 }
 
 fn bad(e: anyhow::Error) -> ApiError {
-    ApiError(StatusCode::BAD_REQUEST, format!("{e:#}"))
+    let code = if e.downcast_ref::<Conflict>().is_some() { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+    ApiError(code, format!("{e:#}"))
 }
 
-async fn generations(State(s): State<Shared>) -> Json<Vec<Generation>> {
-    Json(s.generations.read().await.clone())
+async fn songs(State(s): State<Shared>) -> Json<Vec<Song>> {
+    Json(s.songs.read().await.clone())
 }
 
-async fn projects(State(s): State<Shared>) -> Json<Vec<Project>> {
-    Json(s.projects.read().await.clone())
+async fn song(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Song>, ApiError> {
+    s.song(&id).await.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such song".into()))
+}
+
+async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
+    s.submit(JobSpec::Split { song_id: id }).await.map(Json).map_err(bad)
 }
 
 async fn jobs(State(s): State<Shared>) -> Json<Vec<Job>> {
