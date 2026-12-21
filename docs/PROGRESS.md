@@ -43,6 +43,14 @@ Read this first when resuming. Update it and commit after every finished piece.
   (auto-select, then lanes); MCP list_songs / split_tracks (409) / export. GPU back to baseline.
 - Not seen on screen: the layout itself (headless --snap hangs on this machine).
 
+## Export (2026-12-21)
+- Export… button in the song view → panel: format (FLAC / MP3 320 / WAV), Full mix + per-track
+  chips, folder (default ~/Music/Studio, Browse… = native folder picker), Export N files, result
+  line + Open folder. Server `POST /api/songs/{id}/export`; MCP `export` has `format`.
+- Verified: thedeep (248 s) mix+6 tracks: FLAC 3.3 s (decoded PCM md5 == source WAV), MP3 4.9 s
+  (320 kbps, ID3 title, decodes), WAV 0.06 s; bad track → 400; MCP mp3 subset + bad format error;
+  GUI autotest `export` (STUDIO_GUI_EXPORT_DIR) wrote 7 MP3s. Panel not seen on screen yet.
+
 ## Not verified yet
 - GUI clicks (Generate, Import, drop, M/S/volume, seek), and hearing playback: needs a human.
 - Exit test 3 with a real second Claude Code session: the `claude` CLI sign-in on this machine

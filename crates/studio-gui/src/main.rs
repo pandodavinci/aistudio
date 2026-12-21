@@ -39,7 +39,7 @@ pub struct Lane {
 pub enum Mix { None, Full, Stems }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Autotest { Off, Generate, Split, Play }
+enum Autotest { Off, Generate, Split, Play, Export }
 
 pub struct State {
     pub inbox: Arc<Inbox>,
@@ -80,9 +80,34 @@ pub struct State {
     pub sending: Option<Instant>,
     /// Song whose Split was clicked, until the server's job shows up.
     pub split_sending: Option<(String, Instant)>,
+    pub export_open: bool,
+    pub export_format: ExportFormat,
+    pub export_mix: bool,
+    /// Track names left out of the export (default: every track is in).
+    pub export_skip: Vec<String>,
+    pub export_dir: TextEdit,
+    pub export_busy: bool,
+    /// Last export outcome: Ok((file count, folder)) or the error.
+    pub export_msg: Option<Result<(usize, PathBuf), String>>,
     last_seek_log: Option<Instant>,
     autotest: Autotest,
     autotest_fired: bool,
+}
+
+/// `~/Music/Studio` (Windows: the user's Music folder\Studio).
+fn default_export_dir() -> PathBuf {
+    let base = directories::UserDirs::new()
+        .and_then(|u| u.audio_dir().map(Path::to_path_buf).or_else(|| Some(u.home_dir().join("Music"))))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Studio")
+}
+
+/// A typed `~/x` means the home folder.
+fn expand_home(p: &str) -> String {
+    match (p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")), directories::UserDirs::new()) {
+        (Some(rest), Some(u)) => u.home_dir().join(rest).display().to_string(),
+        _ => p.to_string(),
+    }
 }
 
 pub fn mm(secs: f64) -> String { format!("{}:{:02}", (secs / 60.0) as u32, (secs % 60.0) as u32) }
@@ -102,6 +127,7 @@ impl State {
             None | Some("") | Some("0") => Autotest::Off,
             Some("split") => Autotest::Split,
             Some("play") => Autotest::Play,
+            Some("export") => Autotest::Export,
             Some(_) => Autotest::Generate,
         };
         let mut s = State {
@@ -118,6 +144,8 @@ impl State {
             live_time: LiveText::new("0:00"),
             mock: false,
             sending: None, split_sending: None, last_seek_log: None,
+            export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
         if let Ok(dir) = std::env::var("STUDIO_GUI_MOCK") { s.load_mock(Path::new(&dir)); }
@@ -347,6 +375,25 @@ impl State {
         api::split_song(&self.inbox, &id);
     }
 
+    pub fn export_now(&mut self) {
+        let Some(song) = self.song().cloned() else { return };
+        if self.export_busy { log!("export clicked while exporting: ignored"); return; }
+        let dir = self.export_dir.text.trim().to_string();
+        if dir.is_empty() { self.export_msg = Some(Err("choose a destination folder".into())); return; }
+        let tracks: Vec<String> = song.tracks.iter().map(|t| t.name.clone()).filter(|n| !self.export_skip.contains(n)).collect();
+        let req = ExportRequest {
+            dest_dir: PathBuf::from(expand_home(&dir)),
+            format: self.export_format,
+            mix: self.export_mix,
+            tracks: Some(tracks),
+            name: None,
+        };
+        log!("export clicked: song {} as {:?}, mix={}, tracks={:?} -> {}", song.id, req.format, req.mix, req.tracks, req.dest_dir.display());
+        self.export_busy = true;
+        self.export_msg = None;
+        api::export(&self.inbox, &song.id, &req);
+    }
+
     pub fn import_now(&mut self) {
         let p = self.import_path.text.trim().to_string();
         if p.is_empty() { self.notice = "import failed: type a file path first".into(); log!("import clicked with empty path"); return; }
@@ -399,6 +446,17 @@ impl State {
     fn maybe_autotest_songs(&mut self) {
         if self.autotest_fired { return; }
         match self.autotest {
+            Autotest::Export => {
+                // Newest split song, as MP3, full mix + every track, into STUDIO_GUI_EXPORT_DIR.
+                let Some(id) = self.songs.iter().find(|s| s.is_split()).map(|s| s.id.clone()) else { return };
+                self.autotest_fired = true;
+                log!("autotest: selecting newest split song ({id}) and pressing Export (mp3)");
+                self.select(id);
+                self.export_open = true;
+                self.export_format = ExportFormat::Mp3;
+                if let Ok(d) = std::env::var("STUDIO_GUI_EXPORT_DIR") { self.export_dir = TextEdit::new(d); }
+                self.export_now();
+            }
             Autotest::Split => {
                 let Some(id) = self.songs.iter().find(|s| s.tracks.is_empty()).map(|s| s.id.clone()) else { return };
                 self.autotest_fired = true;
@@ -490,6 +548,17 @@ impl State {
                 self.refresh_mix();
             }
             Msg::Ended => { if self.playing { log!("playback ended"); } self.playing = false }
+            Msg::Exported(r) => {
+                self.export_busy = false;
+                self.export_msg = Some(match r {
+                    Ok(r) => {
+                        log!("exported {} files: {:?}", r.written.len(), r.written);
+                        let dir = r.written.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+                        Ok((r.written.len(), dir))
+                    }
+                    Err(e) => { log!("export failed: {e}"); Err(e) }
+                });
+            }
             Msg::AutotestCheck => {
                 let pos = self.audio.as_ref().map(|a| a.sh.pos_secs()).unwrap_or(-1.0);
                 let playing = self.audio.as_ref().is_some_and(|a| a.sh.playing.load(std::sync::atomic::Ordering::Relaxed));

@@ -66,7 +66,7 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `split_tracks` | queue the split of a `song_id` → `job_id` |
 | `get_job` | status, progress, and the song with its file paths |
 | `list_songs` | library |
-| `export` | copy a song's mix and/or chosen tracks (WAV) to a folder, e.g. a game's `assets/music/` |
+| `export` | write a song's mix and/or chosen tracks as FLAC (default), MP3 or WAV into a folder, e.g. a game's `assets/music/` |
 | `unload_models` | free the GPU now |
 
 Long jobs return at once with an id; the caller polls `get_job`. Register it from any project with:
@@ -103,6 +103,15 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
    Job Object with `KILL_ON_JOB_CLOSE`.
 4. It takes an exclusive lock on `<out>/engine.lock`, so use our own `--out` dir.
 5. Messages ≤ 4 MiB; audio goes through files, not the pipe.
+
+## Export
+
+`studio_engine::encode`: reads our 48 kHz s16 WAVs and writes WAV (copy), FLAC (`flacenc`, pure
+Rust, bit-exact) or MP3 (320 kbps CBR, LAME via `mp3lame-encoder`, built from bundled C source, ID3
+title). No ffmpeg, same code on Windows. A new format = an `ExportFormat` variant + one encoder fn.
+Files are encoded in parallel (one thread each): a 4-min song, mix + 6 tracks ≈ 3 s FLAC, 5 s MP3.
+Licence note: LAME is LGPL and statically linked; fine for personal use, revisit before distributing
+binaries (dynamic link or make MP3 an optional feature).
 
 ## Data folder
 

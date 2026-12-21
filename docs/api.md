@@ -15,6 +15,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued). `then_split: true` chains a split |
 | POST | `/api/import` | `{"path": "/abs/file.flac", "split": true}` → `Job` (queued) |
 | POST | `/api/songs/{id}/split` | → `Job` (queued). 409 if a split of that song is already queued/running |
+| POST | `/api/songs/{id}/export` | `ExportRequest` `{"dest_dir", "format": "flac"\|"mp3"\|"wav", "mix": true, "tracks": [..]\|null, "name"?}` → `{"written": [paths]}`. Runs at once (CPU, not queued), a few seconds |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |
 | POST | `/api/jobs/{id}/cancel` | → `Job` |

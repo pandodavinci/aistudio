@@ -133,6 +133,67 @@ impl Song {
     }
 }
 
+/// Audio file format for export. Adding one = a variant here + an encoder in
+/// `studio_engine::encode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    Wav,
+    #[default]
+    Flac,
+    Mp3,
+}
+
+impl ExportFormat {
+    pub const ALL: [ExportFormat; 3] = [ExportFormat::Flac, ExportFormat::Mp3, ExportFormat::Wav];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            ExportFormat::Wav => "wav",
+            ExportFormat::Flac => "flac",
+            ExportFormat::Mp3 => "mp3",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Wav => "WAV (16-bit)",
+            ExportFormat::Flac => "FLAC (lossless)",
+            ExportFormat::Mp3 => "MP3 (320 kbps)",
+        }
+    }
+}
+
+/// Write a song's full mix and/or tracks as audio files into a folder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportRequest {
+    /// Destination folder (absolute). Created if missing.
+    pub dest_dir: PathBuf,
+    #[serde(default)]
+    pub format: ExportFormat,
+    /// Include the full mix (default true).
+    #[serde(default = "yes")]
+    pub mix: bool,
+    /// Tracks to include by name. None = every track (if the song is split); empty = none.
+    #[serde(default)]
+    pub tracks: Option<Vec<String>>,
+    /// Base file name without extension. None = a slug of the song title.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportResult {
+    pub written: Vec<PathBuf>,
+}
+
+/// `"Dark synthwave, 100 bpm!"` → `"dark-synthwave-100-bpm"` (file-name safe, max 40 chars).
+pub fn slug(s: &str) -> String {
+    let s: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    if s.is_empty() { "music".into() } else { s.chars().take(40).collect::<String>().trim_end_matches('-').to_string() }
+}
+
 /// A music model the server can run. The first available one is the default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {

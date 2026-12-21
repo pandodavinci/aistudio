@@ -342,6 +342,56 @@ impl AppState {
         Ok(song_id.to_string())
     }
 
+    /// Encode a song's mix and/or tracks into `req.dest_dir`. CPU only, so it runs at once
+    /// (not in the GPU queue), one thread per file.
+    pub async fn export(&self, song_id: &str, req: ExportRequest) -> Result<ExportResult> {
+        let song = self.song(song_id).await.with_context(|| format!("no such song: {song_id}"))?;
+        let ext = req.format.ext();
+        let base = req.name.clone().filter(|n| !n.trim().is_empty()).map(|n| slug(&n)).unwrap_or_else(|| slug(&song.title));
+        let tracks: Vec<&Track> = song
+            .tracks
+            .iter()
+            .filter(|t| req.tracks.as_ref().is_none_or(|w| w.iter().any(|n| n == &t.name)))
+            .collect();
+        if let Some(want) = &req.tracks
+            && let Some(bad) = want.iter().find(|n| !song.tracks.iter().any(|t| &t.name == *n))
+        {
+            bail!("the song has no track {bad:?}{}", if song.is_split() { "" } else { " (split it first)" });
+        }
+        let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+        if req.mix {
+            let suffix = if tracks.is_empty() { String::new() } else { "-mix".into() };
+            jobs.push((song.audio.clone(), req.dest_dir.join(format!("{base}{suffix}.{ext}")), "full mix".into()));
+        }
+        for t in tracks {
+            jobs.push((t.path.clone(), req.dest_dir.join(format!("{base}-{}.{ext}", t.name)), t.name.clone()));
+        }
+        if jobs.is_empty() {
+            bail!("nothing to export: choose the full mix or at least one track");
+        }
+        std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
+        tracing::info!("export {} as {ext}: {} files -> {}", song.id, jobs.len(), req.dest_dir.display());
+        let (format, title, started) = (req.format, song.title.clone(), std::time::Instant::now());
+        let written = tokio::task::spawn_blocking(move || {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = jobs
+                    .iter()
+                    .map(|(src, dst, part)| {
+                        let title = if part == "full mix" { title.clone() } else { format!("{title} ({part})") };
+                        scope.spawn(move || {
+                            studio_engine::encode::encode(src, dst, format, &studio_engine::encode::Tags { title: &title, comment: "made with studio" })
+                                .map(|_| dst.clone())
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().map_err(|_| anyhow::anyhow!("encoder thread panicked"))?).collect::<Result<Vec<_>>>()
+            })
+        })
+        .await??;
+        tracing::info!("export {} done in {:.1}s", song.id, started.elapsed().as_secs_f32());
+        Ok(ExportResult { written })
+    }
+
     /// The music engine sizes itself to the whole GPU; separation needs ~1.5 GB.
     async fn free_vram_for_split(&self) {
         if self.backends.iter().any(|b| b.is_loaded()) && gpu_free_mib().is_none_or(|f| f < 2500) {

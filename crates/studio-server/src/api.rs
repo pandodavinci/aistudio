@@ -18,6 +18,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/songs", get(songs))
         .route("/api/songs/{id}", get(song))
         .route("/api/songs/{id}/split", post(split))
+        .route("/api/songs/{id}/export", post(export))
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(job))
         .route("/api/jobs/{id}/cancel", post(cancel))
@@ -52,6 +53,10 @@ async fn song(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<So
 
 async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
     s.submit(JobSpec::Split { song_id: id }).await.map(Json).map_err(bad)
+}
+
+async fn export(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<ExportRequest>) -> Result<Json<ExportResult>, ApiError> {
+    s.export(&id, req).await.map(Json).map_err(bad)
 }
 
 async fn jobs(State(s): State<Shared>) -> Json<Vec<Job>> {

@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod backend;
+pub mod encode;
 pub mod flash;
 pub mod process;
 pub mod stems;

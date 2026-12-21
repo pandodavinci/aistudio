@@ -31,6 +31,8 @@ pub enum Msg {
     Ended,
     /// Autotest: check that the playback position advanced.
     AutotestCheck,
+    /// Export finished: written files, or the error.
+    Exported(Result<ExportResult, String>),
 }
 
 #[derive(Default)]
@@ -93,6 +95,44 @@ pub fn split_song(inbox: &Arc<Inbox>, id: &str) {
 pub fn generate(inbox: &Arc<Inbox>, req: &GenerateRequest) {
     post(inbox, "/api/generate".into(), serde_json::to_value(req).unwrap(), "generate");
 }
+/// Export runs synchronously on the server (a few seconds per minute of audio): own thread,
+/// long timeout, result as `Msg::Exported`.
+pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: &ExportRequest) {
+    let (inbox, path, body) = (inbox.clone(), format!("/api/songs/{song_id}/export"), serde_json::to_value(req).unwrap());
+    std::thread::spawn(move || {
+        crate::log!("POST {path} {body}");
+        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(600))).http_status_as_error(false).build().into();
+        let res = match agent.post(format!("{}{path}", base())).send_json(&body) {
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                let text = r.body_mut().read_to_string().unwrap_or_default();
+                crate::log!("POST {path} -> {status} {text}");
+                if status < 300 {
+                    serde_json::from_str::<ExportResult>(&text).map_err(|e| e.to_string())
+                } else {
+                    Err(serde_json::from_str::<serde_json::Value>(&text).ok()
+                        .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text))
+                }
+            }
+            Err(e) => { crate::log!("POST {path} -> error {e}"); Err(e.to_string()) }
+        };
+        inbox.push(Msg::Exported(res));
+    });
+}
+
+/// Show a folder in the system file manager.
+pub fn open_folder(dir: &std::path::Path) {
+    #[cfg(windows)]
+    let cmd = "explorer";
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmd = "xdg-open";
+    if let Err(e) = std::process::Command::new(cmd).arg(dir).spawn() {
+        crate::log!("open folder {}: {e}", dir.display());
+    }
+}
+
 pub fn unload(inbox: &Arc<Inbox>) { post(inbox, "/api/models/unload".into(), serde_json::json!({}), "unload"); }
 
 fn refresh(inbox: &Inbox) {

@@ -16,6 +16,8 @@ hound.workspace = true
 directories.workspace = true
 
 async-trait = "0.1"
+flacenc = "0.5"
+mp3lame-encoder = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

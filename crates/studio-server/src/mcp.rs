@@ -74,10 +74,15 @@ pub struct ExportArgs {
     pub song_id: String,
     /// Destination folder (absolute path). Created if missing.
     pub dest_dir: String,
-    /// Which tracks to copy (e.g. ["drums","bass"]), if the song is split. Omit to copy the full
-    /// mix (plus every track when the song is split).
+    /// "flac" (default, lossless), "mp3" (320 kbps) or "wav" (16-bit).
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Which tracks to write (e.g. ["drums","bass"]), if the song is split. Omit for every track.
     #[serde(default)]
     pub tracks: Option<Vec<String>>,
+    /// Include the full mix. Default: true when `tracks` is omitted, false when it is given.
+    #[serde(default)]
+    pub mix: Option<bool>,
     /// Base file name without extension. Defaults to a slug of the title.
     #[serde(default)]
     pub name: Option<String>,
@@ -166,10 +171,23 @@ impl StudioMcp {
         text(self.state.models())
     }
 
-    #[tool(description = "Copy a song's full mix and/or tracks as WAV files into a folder (e.g. a game's assets/music). Returns the written paths.")]
+    #[tool(description = "Write a song's full mix and/or tracks as FLAC, MP3 or WAV files into a folder (e.g. a game's assets/music). Takes a few seconds. Returns the written paths.")]
     async fn export(&self, Parameters(a): Parameters<ExportArgs>) -> String {
-        match self.do_export(a).await {
-            Ok(paths) => text(json!({"written": paths})),
+        let format = match a.format.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("flac") => ExportFormat::Flac,
+            Some("mp3") => ExportFormat::Mp3,
+            Some("wav") => ExportFormat::Wav,
+            Some(f) => return err(format!("unknown format {f:?}: use flac, mp3 or wav")),
+        };
+        let req = ExportRequest {
+            dest_dir: PathBuf::from(a.dest_dir),
+            format,
+            mix: a.mix.unwrap_or(a.tracks.is_none()),
+            tracks: a.tracks,
+            name: a.name,
+        };
+        match self.state.export(&a.song_id, req).await {
+            Ok(r) => text(r),
             Err(e) => err(format!("{e:#}")),
         }
     }
@@ -182,40 +200,6 @@ impl StudioMcp {
         self.state.unload().await;
         text(json!({"state": "unloaded"}))
     }
-}
-
-impl StudioMcp {
-    async fn do_export(&self, a: ExportArgs) -> anyhow::Result<Vec<PathBuf>> {
-        let song = self.state.song(&a.song_id).await.ok_or_else(|| anyhow::anyhow!("no such song {}", a.song_id))?;
-        let dest = PathBuf::from(&a.dest_dir);
-        std::fs::create_dir_all(&dest)?;
-        let mut files: Vec<(PathBuf, String)> = Vec::new();
-        if a.tracks.is_none() {
-            files.push((song.audio.clone(), if song.is_split() { "-mix".into() } else { String::new() }));
-        }
-        for t in &song.tracks {
-            if a.tracks.as_ref().is_some_and(|w| w.iter().any(|n| n == &t.name)) || a.tracks.is_none() {
-                files.push((t.path.clone(), format!("-{}", t.name)));
-            }
-        }
-        if files.is_empty() {
-            anyhow::bail!("nothing to export: the song has no such tracks (split it first?)");
-        }
-        let base = a.name.unwrap_or_else(|| slug(&song.title));
-        let mut written = Vec::new();
-        for (src, suffix) in files {
-            let to = dest.join(format!("{base}{suffix}.wav"));
-            std::fs::copy(&src, &to)?;
-            written.push(to);
-        }
-        Ok(written)
-    }
-}
-
-fn slug(s: &str) -> String {
-    let s: String = s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
-    if s.is_empty() { "music".into() } else { s.chars().take(40).collect() }
 }
 
 #[tool_handler(router = self.tool_router)]

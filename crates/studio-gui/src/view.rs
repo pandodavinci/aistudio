@@ -225,9 +225,12 @@ fn song_view(s: &State) -> El {
         SongSource::Generated { .. } => "generated".to_string(),
         SongSource::Imported { file_name } => format!("imported: {file_name}"),
     };
+    let export_btn = btn("export-open".to_string(), if s.export_open { "Export ✕" } else { "Export…" })
+        .on_press(|s: &mut State| { s.export_open = !s.export_open; crate::log!("export panel {}", if s.export_open { "opened" } else { "closed" }); });
     let title = row().gap(12.0).items_center()
-        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate())
-        .child(label(format!("{} · {origin}", mm(song.duration_secs))));
+        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate().grow(1.0).w(0.0))
+        .child(label(format!("{} · {origin}", mm(song.duration_secs))))
+        .child(export_btn);
 
     // Same left column as the track lanes, so every waveform starts at the same x and the
     // playhead lines up across rows.
@@ -274,9 +277,69 @@ fn song_view(s: &State) -> El {
             tracks = tracks.child(row().child(btn("silent".to_string(), &lab).on_press(|s: &mut State| s.show_silent = !s.show_silent)));
         }
     }
-    col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
+    let mut view = col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(title).child(full).child(tracks)
+        .child(title);
+    if s.export_open { view = view.child(export_panel(s, song)); }
+    view.child(full).child(tracks)
+}
+
+/// A toggle chip: highlighted when on.
+fn chip(key: String, lab: &str, on: bool) -> El {
+    let b = btn(key, lab).px(8.0);
+    if on { b.fill(tok::accent(0, true)) } else { b }
+}
+
+/// Format, what to include, destination folder, Export; then the result.
+fn export_panel(s: &State, song: &Song) -> El {
+    let t = tok::theme(true);
+    let mut formats = row().gap(6.0).items_center().child(label("Format").w(70.0));
+    for f in ExportFormat::ALL {
+        formats = formats.child(chip(format!("fmt/{}", f.ext()), f.label(), s.export_format == f)
+            .on_press(move |s: &mut State| { s.export_format = f; crate::log!("export format {f:?}"); }));
+    }
+    let mut what = row().gap(6.0).items_center().child(label("Include").w(70.0))
+        .child(chip("exp-mix".to_string(), "Full mix", s.export_mix).on_press(|s: &mut State| s.export_mix = !s.export_mix));
+    if song.is_split() {
+        for tr in &song.tracks {
+            let name = tr.name.clone();
+            let on = !s.export_skip.contains(&name);
+            let lab = if tr.peak < crate::HIDE_BELOW { format!("{name} (silent)") } else { name.clone() };
+            what = what.child(chip(format!("exp-tr/{name}"), &lab, on).on_press(move |s: &mut State| {
+                if let Some(i) = s.export_skip.iter().position(|n| *n == name) { s.export_skip.remove(i); } else { s.export_skip.push(name.clone()); }
+            }));
+        }
+    } else {
+        what = what.child(label("(split the song to export its tracks)"));
+    }
+    let dest = row().gap(6.0).items_center().child(label("Folder").w(70.0))
+        .child(field(&s.export_dir, "export-dir", "/path/to/folder").on_edit(|s: &mut State| &mut s.export_dir).single_line().grow(1.0).w(0.0))
+        .child(btn("export-browse".to_string(), "Browse…").on_press(|s: &mut State, tx: &mut Tx| {
+            let dir = std::path::PathBuf::from(s.export_dir.text.trim());
+            let o = FileDialogOptions { title: "Export to folder".into(), directory: dir.is_dir().then_some(dir), ..Default::default() };
+            tx.open_folder(o, |s: &mut State, r, _| match r {
+                Ok(Some(d)) => s.export_dir = TextEdit::new(d.display().to_string()),
+                Ok(None) => {}
+                Err(e) => s.export_msg = Some(Err(format!("folder dialog: {e}"))),
+            });
+        }));
+    let n = usize::from(s.export_mix) + song.tracks.iter().filter(|t| !s.export_skip.contains(&t.name)).count();
+    let go_label = if s.export_busy { "Exporting…".to_string() } else { format!("Export {n} file{}", if n == 1 { "" } else { "s" }) };
+    let mut go = btn("export-go".to_string(), &go_label);
+    if !s.export_busy && n > 0 { go = go.fill(tok::accent(0, true)).on_press(|s: &mut State| s.export_now()); }
+    let mut actions = row().gap(10.0).items_center().child(go);
+    match &s.export_msg {
+        Some(Ok((count, dir))) => {
+            let d = dir.clone();
+            actions = actions
+                .child(text(format!("✓ wrote {count} file{} to {}", if *count == 1 { "" } else { "s" }, dir.display())).font(type_::BODY).color(GREEN).truncate().grow(1.0).w(0.0))
+                .child(btn("export-show".to_string(), "Open folder").on_press(move |_: &mut State| api::open_folder(&d)));
+        }
+        Some(Err(e)) => actions = actions.child(text(format!("export failed: {e}")).font(type_::BODY).color(RED).truncate().grow(1.0).w(0.0)),
+        None => {}
+    }
+    col().key("export-panel").gap(8.0).padding(10.0).radius(6.0).fill(t.card).border(1.0, t.card_border)
+        .child(formats).child(what).child(dest).child(actions)
 }
 
 /// Bottom player: transport, seek bar, selected song, model state.
