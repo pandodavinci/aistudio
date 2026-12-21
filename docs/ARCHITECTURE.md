@@ -1,4 +1,4 @@
-# Architecture
+# spacebench aistudio: architecture
 
 ```
 ┌────────────────────┐  HTTP + WebSocket  ┌──────────────────────────────────────┐
@@ -81,10 +81,10 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
   Pre-release: **pin a `dev` rev** and bump on purpose.
 - **Audio playback: our own mixer on `cpal`**, not Rune's `Player`. We need sample-accurate
   sync of 6 stems with per-track gain/mute/solo. WAVs are read with `hound`.
-- **We only use the model, not their app.** Inference is their Apache-2.0 Python package
-  (`acemusic`): weights alone can't run without it. The prototype uses the copy and the weights
-  already on disk (`~/.local/share/acemusic/runtime/<hash>/venv`, `~/.local/share/acemusic/models`),
-  read-only. The polish phase builds our own env with `uv` and downloads the weights itself.
+- **Models are backends.** The default backend (ACE Music V1 Flash) runs in upstream's Apache-2.0
+  Python package (`acemusic`): weights alone can't run without it. Studio uses an existing
+  install, read-only (`~/.local/share/acemusic/runtime/<hash>/venv` and `models/`, or the
+  `STUDIO_FLASH_*` overrides). Another model = another `MusicBackend` implementation.
 - **Separation:** `audio-separator` (MIT) with `htdemucs_6s`, in its own uv env and process.
   ffmpeg decodes imports.
 - **Tracks come from separation** (Flash outputs one stereo mix). `htdemucs_6s` gives

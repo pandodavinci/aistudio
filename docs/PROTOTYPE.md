@@ -1,4 +1,4 @@
-# Prototype: features, verification, known gaps
+# spacebench aistudio prototype: features, verification, known gaps
 
 This is the reference for reviewing the prototype (as of commit `a1123f3`, pushed to `spacebench/aistudio`). Each
 feature lists **where it lives**, **how it was verified**, and **what is not verified**. Design
@@ -14,9 +14,9 @@ A local music studio on top of the open **ACE Music V1 Flash** model:
 - **`studio`**, a dev CLI.
 - **`worker/stems.py`**, a Python stem-separation worker run with uv.
 
-The music model runs in upstream's open-source **`acemusic` engine** with the Hugging Face weights,
-installed by upstream's installer (or from source) in `~/.local/share/acemusic/`; no ACE Music app
-needed. Studio drives it over its JSON-Lines stdio protocol and never modifies it.
+Models are pluggable backends (`MusicBackend`). The default one is **ACE Music V1 Flash**: the
+open-source `acemusic` engine with the Hugging Face weights, installed by upstream's installer or
+from source. Studio drives it over its JSON-Lines stdio protocol and never modifies it.
 
 Size: about 4,000 lines (Rust + Python + scripts), 17 commits.
 
@@ -122,10 +122,10 @@ Where: `mcp.rs`.
 - Headless snapshots need the **debug** build: `target/debug/studio-gui --snap out.png --size 1400x900 --settle`, or `--script s.json` to click by key first.
 - `STUDIO_DATA_DIR` and `STUDIO_PORT` give an isolated test instance. Every risky test above ran on a copy of the library on port 7799.
 
-### 10. Install without the ACE Music app
+### 10. Finding the default model's engine and weights
 - Discovery: `~/.local/share/acemusic/{runtime,models}` (upstream installer = `acemusic setup` + `acemusic download`), `%LOCALAPPDATA%\acemusic` on Windows; overrides `STUDIO_FLASH_PYTHON` / `ACEMUSIC_PYTHON`, `STUDIO_FLASH_MODELS`, `STUDIO_FLASH_BITS`. LM precision follows the downloaded folders (`flash.rs` `lm_bits`).
 - Missing engine → `studio models`, `studiod` and `list_models` say what is missing and how to install it. ✅ (empty HOME)
-- ✅ No-app route: empty HOME, only `ACEMUSIC_PYTHON` + `STUDIO_FLASH_MODELS` set → 10 s song generated, model unloaded, GPU back to baseline.
+- ✅ Clean-machine check: empty HOME, only `ACEMUSIC_PYTHON` + `STUDIO_FLASH_MODELS` set → 10 s song generated, model unloaded, GPU back to baseline.
 - ⬜ Upstream's installer itself was not run here (it would download ~18 GB); its layout (`runtime/`, `models/` under `~/.local/share/acemusic`) is what this machine already has.
 
 ### 11. Platforms

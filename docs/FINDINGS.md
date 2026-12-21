@@ -1,28 +1,23 @@
-# Findings: ACE Music V1 Flash (investigated 2026-12-21)
+# Findings: ACE Music V1 Flash, the default model (investigated 2026-12-21)
 
-## 1. The GPU leak in the official app
+## 1. The engine's process tree keeps VRAM after a plain SIGTERM
 
-After closing the official AppImage, ~5.2 GB of VRAM was still held:
+The engine runs as a tree: `python -m acemusic.engine` → LM worker + DiT worker → vLLM
+EngineCore. Sending SIGTERM to the tree stops everything **except the vLLM EngineCore**
+(a grandchild), which is orphaned and keeps ~4.7 GB of VRAM until SIGKILL. Measured:
 
-| PID | Process | VRAM |
-|---|---|---|
-| 47253 | `VLLM::EngineCore` | 4714 MiB |
-| 46942 | `acemusic.backend.pytorch.worker` (DiT + decoder) | 534 MiB |
+| Process | VRAM left after SIGTERM |
+|---|---|
+| `VLLM::EngineCore` | 4714 MiB |
+| `acemusic.backend.pytorch.worker` (DiT + decoder) | 534 MiB |
 
-The whole tree was still alive: AppImage (`acemusic serve --port 23765`) →
-`python -m acemusic.engine` → LM worker + DiT worker → vLLM EngineCore.
-Sending SIGTERM to the tree stopped everything **except the vLLM EngineCore**,
-which was orphaned and kept its 4.7 GB until SIGKILL.
-
-**Root cause:** the vLLM engine core is a grandchild process that does not die
-with its parent. **Our fix:** run each worker in its own process group
-(Linux: `setsid` + `PR_SET_PDEATHSIG`; Windows: a Job Object with
-`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). When we unload, we kill the whole group,
-then confirm with NVML that the VRAM is free.
+**Our handling:** the engine runs in its own process group (Windows: its own process group, killed
+with `taskkill /T`); unloading sends `shutdown`, then SIGTERM to the group, then SIGKILL, and the
+VRAM is checked back at baseline after every test.
 
 ## 2. What is on disk
 
-`~/.local/share/acemusic/` (installed by the official app):
+`~/.local/share/acemusic/` (an `acemusic` install: upstream's installer or setup):
 
 ```
 models/
@@ -68,8 +63,7 @@ Measured on this machine (RTX 3060 12 GB): a 248 s song took ~190 s, faster than
 ### Engine protocol
 `python -m acemusic.engine` speaks **JSON Lines v1 over stdio** (ops: `hello`,
 `normalize`, `start`, `cancel`, `retake`, `import`, `pcm`, `export`, `profile`, …).
-The official app's host is already written in Rust. We can drive the same engine
-from our own Rust supervisor without patching it.
+We drive it from our own Rust supervisor without patching it.
 
 ### Other backends in the same package
 `backend/cpp` (native `acemusic-lm` / `acemusic-audio` programs, also an `audio.cpp`

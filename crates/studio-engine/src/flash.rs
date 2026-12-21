@@ -39,8 +39,8 @@ pub struct FlashConfig {
 
 impl FlashConfig {
     /// Find the `acemusic` runtime and the weights. Default: what upstream's installer
-    /// (`install.sh` / `install.ps1`, i.e. `acemusic setup` + `acemusic download`) or the official
-    /// app put in `~/.local/share/acemusic/{runtime,models}`. Overrides: STUDIO_FLASH_PYTHON (or
+    /// (`install.sh` / `install.ps1`, i.e. `acemusic setup` + `acemusic download`) puts in
+    /// `~/.local/share/acemusic/{runtime,models}`. Overrides: STUDIO_FLASH_PYTHON (or
     /// upstream's ACEMUSIC_PYTHON) for a from-source venv, STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS.
     pub fn discover() -> Result<Self> {
         const HOW: &str = "install the ACE Music engine + weights with upstream's installer \

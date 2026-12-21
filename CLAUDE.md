@@ -1,4 +1,4 @@
-# Studio: notes for Claude
+# spacebench aistudio: notes for Claude
 
 - Read `docs/ARCHITECTURE.md` (decisions + engine gotchas) and `docs/ROADMAP.md` before coding.
 - Priority: a **working end-to-end prototype (server + MCP + GUI) fast**; polish later. Must stay portable to Linux **and** Windows

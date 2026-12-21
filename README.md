@@ -1,19 +1,43 @@
-# Studio (working name)
+# spacebench aistudio
 
-A local music studio built on the open **ACE Music V1 Flash** model:
-- Generate songs from a prompt, with optional lyrics, or import your own audio.
-- Split any song into six tracks: vocals, drums, bass, guitar, piano, other.
-- Play it back with mute/solo and export it as FLAC, MP3 or WAV.
-- Other agents can use it through **MCP**. For example, a game project can ask for a level theme.
+A local music studio for open music-generation models: generate songs, split them into tracks,
+play and export them, from a desktop app or from other agents over MCP. The default model is
+**ACE Music V1 Flash**; any other model plugs in as a backend (`MusicBackend` in
+`crates/studio-engine`).
 
 It has three parts:
 - **`studiod`**, a Rust server that owns the GPU and runs one job at a time.
 - **`studio-gui`**, a desktop app built with [Rune](https://github.com/anomalyco/rune).
 - **an MCP endpoint**, served by `studiod`.
 
+## What works today
+
+1. **Generate:** a song from a prompt, with optional lyrics, duration, bpm, key and seed. The model
+   loads into the GPU on first use and shows live progress.
+2. **Swappable models:** each model is a backend; the app lists which ones can run on the machine.
+3. **Song library:** generated and imported songs in one list. Import any audio file.
+4. **Split into tracks:** vocals, drums, bass, guitar, piano, other. It can be chained after a
+   generation, and a song can't be split twice.
+5. **Export:** FLAC, MP3 (320 kbps) or WAV, for the full mix and/or chosen tracks. No ffmpeg
+   needed; more formats can be added.
+6. **MCP for agents:** generate, import, split, poll jobs, list songs and models, export, unload.
+7. **Server modes:** app (server + GUI), server only (MCP), or GUI only. The GPU is freed after
+   10 idle minutes and on exit.
+8. **GUI:**
+   - full-mix waveform with the track lanes aligned under it;
+   - mute, solo and volume per track;
+   - player bar with seek, and an "Original" A/B toggle;
+   - split progress shown in place;
+   - export panel;
+   - new songs select themselves.
+9. **Logs and test hooks:** GUI, server and engine logs; GUI autotests; offline mock mode; headless
+   screenshots.
+10. **CLI and REST API** for development.
+
+Details, code pointers and how each feature was verified: [docs/PROTOTYPE.md](docs/PROTOTYPE.md).
+
 **Status: prototype.** It works end to end on Linux with an NVIDIA GPU. Windows and macOS have
-code paths but have never been run. Every feature and how it was verified is in
-[docs/PROTOTYPE.md](docs/PROTOTYPE.md).
+code paths but have never been run.
 
 ```
 studio-gui ──HTTP/WebSocket──┐
@@ -42,11 +66,12 @@ other agents ──MCP (/mcp)────┤
 - **Linux only**: ALSA headers. That's `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora.
 - **The music engine and weights.** See the next section. Plan for about 20 GB of disk.
 
-### The music engine (`acemusic`) and the weights
+### The default model: ACE Music V1 Flash
 
-Studio does not bundle the model. It drives upstream's open-source `acemusic` Python engine and
-the weights from Hugging Face ([`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)).
-No ACE Music desktop app is needed. Pick one of two routes.
+aistudio does not bundle models. Its default backend drives the open-source `acemusic` Python
+engine with the weights from Hugging Face
+([`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)).
+Install them one of two ways.
 
 **A. Upstream's installer (simplest).** It installs the `acemusic` command, prepares its Python
 environment for your GPU (`acemusic setup`) and downloads the weights it needs
@@ -55,19 +80,19 @@ environment for your GPU (`acemusic setup`) and downloads the weights it needs
 curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh     # Linux, macOS
 irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.ps1 | iex          # Windows
 ```
-Studio then finds everything in `~/.local/share/acemusic/` (`runtime/` and `models/`) with no
+aistudio then finds everything in `~/.local/share/acemusic/` (`runtime/` and `models/`) with no
 configuration. On Windows it also looks in `%LOCALAPPDATA%\acemusic`.
 
 **B. From source.** Clone [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash)
 and follow its [install guide](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/INSTALL.md)
 (`uv sync` with the extra for your platform). Download the weights with
-`hf download ACE-Music/ACE-Music-V1-Flash --local-dir <models>`. Then tell Studio where both are:
+`hf download ACE-Music/ACE-Music-V1-Flash --local-dir <models>`. Then tell aistudio where both are:
 ```sh
 export STUDIO_FLASH_PYTHON=/path/to/ACE-Music-V1-Flash/.venv/bin/python   # or upstream's ACEMUSIC_PYTHON
 export STUDIO_FLASH_MODELS=/path/to/models                                # contains dit/, decoder/, lm-int8/ …
 ```
 
-Studio picks the language-model precision from what is in the models folder:
+aistudio picks the language-model precision from what is in the models folder:
 - `lm-int8` → 8-bit, `lm-int4` → 4-bit, `lm` → 16-bit.
 - On macOS, the MLX weights.
 - `STUDIO_FLASH_BITS` overrides the choice.
@@ -179,7 +204,7 @@ Read the logs first when something goes wrong.
 
 ## License
 
-Studio's own code has no license yet. Third-party pieces:
+aistudio's own code has no license yet. Third-party pieces:
 - `acemusic` engine: Apache-2.0.
 - ACE Music weights: Community License.
 - LAME: LGPL, statically linked.
