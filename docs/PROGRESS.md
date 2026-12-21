@@ -76,5 +76,12 @@ Read this first when resuming. Update it and commit after every finished piece.
 - Headless `--snap` only works with the debug build (see CLAUDE.md); it never hung, release just ignored it.
 - Unload takes ~13 s (shutdown → SIGTERM → SIGKILL: the vLLM child ignores SIGTERM).
 
+## Session end (2026-12-21)
+- Pushed to github.com/spacebench/aistudio (main). Name: **SpaceBench AI Studio**.
+- README for developers (any OS); `docs/PROTOTYPE.md` lists every feature + verification.
+- Engine discovery works without any vendor app (upstream installer or from-source + HF weights);
+  verified with an empty HOME. LM precision picked from the weights on disk.
+
 ## Next action
-- User evaluates with `scripts/run.sh`. Then pick polish phase (ROADMAP "After a go").
+- The user is getting an external code review of the prototype. Resume from the review findings,
+  then pick the polish phase (ROADMAP "After a go"). Friends will try Windows/macOS from the README.
