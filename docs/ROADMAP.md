@@ -39,6 +39,8 @@ model download (we use the weights and Python env already on disk), settings, id
 
 Then **you evaluate → go / no-go** on polishing.
 
+**Status 2026-12-21:** P1–P5 built. Exit tests 4 and 5 pass; 3 passes over raw MCP (real Claude session pending a CLI re-login); 1 and 2 need your clicks. See docs/PROGRESS.md.
+
 ### Build order (each step runs on its own before the next)
 
 | Step | What | Check |

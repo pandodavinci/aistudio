@@ -218,8 +218,8 @@ impl State {
     fn handle(&mut self, m: Msg) {
         match m {
             Msg::Online(o) => { self.online = o; }
-            Msg::Generations(v) => self.generations = v,
-            Msg::Projects(v) => self.projects = v,
+            Msg::Generations(v) => { debug_log(&format!("{} generations", v.len())); self.generations = v }
+            Msg::Projects(v) => { debug_log(&format!("{} projects", v.len())); self.projects = v }
             Msg::Jobs(v) => self.jobs = v,
             Msg::MusicModels(v) => {
                 if self.model_sel.as_ref().is_none_or(|id| !v.iter().any(|m| &m.id == id && m.available)) {
@@ -253,6 +253,10 @@ impl State {
             Msg::Ended => self.playing = false,
         }
     }
+}
+
+fn debug_log(msg: &str) {
+    if std::env::var_os("STUDIO_GUI_LOG").is_some() { eprintln!("[gui] {msg}"); }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {

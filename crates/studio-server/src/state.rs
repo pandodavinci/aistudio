@@ -165,7 +165,7 @@ impl AppState {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     tracing::warn!("job {id} failed: {msg}");
-                    let cancelled = msg.contains("cancel");
+                    let cancelled = msg.contains("cancel") || msg.contains("paused");
                     self.update(&id, |j| {
                         j.status = if cancelled { JobStatus::Cancelled } else { JobStatus::Failed };
                         j.stage = if cancelled { "cancelled".into() } else { "failed".into() };
