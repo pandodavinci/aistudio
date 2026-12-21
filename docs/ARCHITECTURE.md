@@ -1,66 +1,73 @@
-# Architecture (proposal: not built yet)
+# Architecture
 
 ```
-┌──────────────┐   HTTP + WebSocket    ┌─────────────────────────────────────┐
-│  GUI (Rust)  │ ────────────────────▶ │  studio-server (Rust, axum, tokio)  │
-└──────────────┘                       │                                     │
-┌──────────────┐   MCP (stdio / HTTP)  │  • job queue + library (SQLite)     │
-│ Claude / any │ ────────────────────▶ │  • model manager (download, verify) │
-│  MCP client  │                       │  • GPU residency (load/idle-unload) │
-└──────────────┘                       │  • worker supervisor                │
-                                       └───────────────┬─────────────────────┘
-                                                       │ JSON Lines over stdio
-                                                       │ (own process group / Job Object)
-                                       ┌───────────────▼─────────────────────┐
-                                       │  Python engine (acemusic, via uv)   │
-                                       │  LM → ABC → tokens → DiT → decoder  │
-                                       └─────────────────────────────────────┘
+┌────────────────────┐  HTTP + WebSocket  ┌──────────────────────────────────────┐
+│ studio-gui (Rune)  │ ─────────────────▶ │ studiod (Rust: axum, tokio)          │
+│ tracks, transport, │                    │ • job queue, song folders            │
+│ cpal mixer         │                    │ • GPU residency, idle-unload         │
+└────────────────────┘                    │ • supervises the two Python workers  │
+┌────────────────────┐  MCP (M2)          │                                      │
+│ Claude / any agent │ ─────────────────▶ │                                      │
+└────────────────────┘                    └─────────┬──────────────────┬─────────┘
+                                   JSON Lines/stdio │                  │ one process per job
+                                   own proc group   ▼                  ▼
+                              ┌──────────────────────────┐  ┌───────────────────────────┐
+                              │ acemusic.engine (Flash)  │  │ worker/stems.py           │
+                              │ plan→ABC→tokens→DiT→wav  │  │ audio-separator htdemucs_6s│
+                              └──────────────────────────┘  └───────────────────────────┘
 ```
 
 ## Cargo workspace
 
 | Crate | Role |
 |---|---|
-| `crates/studio-core` | Shared types: `GenerationRequest`, `Job`, `Song`, events. Serde. No I/O. |
-| `crates/studio-engine` | Spawns and supervises the Python engine, speaks its JSON Lines protocol, kills the whole process group on unload, checks VRAM with NVML. |
-| `crates/studio-server` | `studiod` binary: axum REST + WebSocket (progress, streamed PCM), job queue, SQLite library, model downloads (hf-hub), idle-unload timer. Also serves MCP over streamable HTTP at `/mcp`. |
-| `crates/studio-mcp` | `studio-mcp` binary: stdio MCP shim for Claude Code (`claude mcp add studio -- studio-mcp`). Starts `studiod` if needed and forwards to it. |
-| `crates/studio-gui` | Desktop GUI. A client of the server only, so it never touches the GPU. |
+| `crates/studio-core` | Shared types (`SongRequest`, `Song`, `Track`, `Event`). Serde only. |
+| `crates/studio-engine` | Spawns and supervises the Flash engine and the stems worker; JSON Lines protocol; process-group / Job Object kill. |
+| `crates/studio-server` | `studiod` binary: HTTP + WS API, queue, song storage, idle-unload. |
+| `crates/studio-gui` | Rune desktop app. Only talks to `studiod`, and starts it if it isn't running. |
+| `crates/studio-mcp` (M2) | stdio MCP shim forwarding to `studiod`. |
+| `worker/` | Python: `stems.py` + its `pyproject.toml` (uv). |
 
-## Key design rules
+## Decisions
 
-1. **The GPU belongs to the server, not to the GUI.** Closing the GUI never leaves
-   VRAM behind: the server unloads after N minutes idle (configurable), on
-   `POST /models/unload`, and on shutdown.
-2. **Lazy everything.** Weights download on first use (only the variant the GPU
-   needs). They load into VRAM on the first generation, not at startup.
-3. **One server, many clients.** The GUI, the MCP shim and scripts all use the
-   same API, so a Claude session in a game project can queue music while the
-   GUI shows it.
-4. **Python is an implementation detail.** The server installs a pinned engine env
-   with `uv` (Linux and Windows) on first run. Later we can swap in the
-   C++ backend behind the same `studio-engine` trait.
+- **GUI: [Rune](https://github.com/anomalyco/rune)** (MIT, by Anomaly, the opencode team). Native GPU
+  rendering on Windows and Linux. It has `canvas`/`Path` for waveforms, `Live<f32>` for a
+  60 fps playhead driven from the audio thread, drag for seek and volume, virtual lists, and
+  **headless rendering to PNG**, so Claude can check the UI without a screen.
+  Pre-release: **pin a `dev` rev** and bump on purpose.
+- **Audio playback: our own mixer on `cpal`**, not Rune's `Player`. We need sample-accurate
+  sync of 6 stems with per-track gain/mute/solo. WAVs are read with `hound`.
+- **Inference stays in Python.** In M1 it reuses the runtime the official app installed
+  (`~/.local/share/acemusic/runtime/<hash>/venv`) and its weights (`~/.local/share/acemusic/models`).
+  M3 builds our own env with `uv` from the Apache-2.0 `acemusic` project.
+- **Tracks come from separation** (Flash outputs one stereo mix). `htdemucs_6s` gives
+  vocals, drums, bass, guitar, piano and other. Instrumentals simply get an empty vocal lane, which we hide.
+- **The GPU belongs to the server.** Lazy load on first generate, idle-unload, explicit unload,
+  unload on shutdown. The GUI never holds models.
 
-## MCP tools (draft)
+## Engine gotchas (from reading `acemusic/engine.py`)
 
-| Tool | Purpose |
-|---|---|
-| `generate_music` | caption, lyrics?, instrumental?, duration, bpm, key, seed → `job_id` |
-| `get_job` | status, progress, plan, ABC score, output path |
-| `list_songs` / `get_song` | browse the library |
-| `export_song` | write WAV/OGG/FLAC (+ optional MIDI from ABC) to a target folder, e.g. a game's `assets/music/` |
-| `retake` | regenerate from T seconds, or from an edited score |
-| `separate_stems` | (phase 4) vocals/drums/bass/other |
-| `unload_models` | free the GPU now |
+1. On parent death the engine calls `os.killpg(os.getpgrp(), SIGTERM)`. **Spawn it with
+   `process_group(0)`**, or it kills studiod's own group.
+2. The vLLM `EngineCore` grandchild **ignores SIGTERM** (that's the official app's leak).
+   Unload = `{"op":"shutdown"}` → wait → SIGTERM the group → SIGKILL the group → check VRAM.
+3. Windows: the engine reads one `{"op":"supervised"}` line before starting. Put it in a
+   Job Object with `KILL_ON_JOB_CLOSE`.
+4. It takes an exclusive lock on `<out>/engine.lock`, so use our own `--out` dir. That also
+   lets the official app and ours coexist on disk.
+5. Messages ≤ 4 MiB; audio goes through files, not the pipe.
 
-From MCP, the calling Claude writes the lyrics itself, so no lyrics model is needed there.
+## Song folder
 
-## Lyrics
+```
+~/.local/share/studio/songs/<id>/     (Windows: %LOCALAPPDATA%\studio\songs\<id>\)
+  song.json      request, plan, ABC, seed, status, durations
+  mix.wav        48 kHz stereo
+  stems/vocals.wav drums.wav bass.wav guitar.wav piano.wav other.wav
+```
 
-Flash does not write lyrics. A pluggable `LyricsProvider`:
-- **Local**: a small instruct LLM through llama.cpp / Ollama (loaded only while writing, then unloaded).
-- **Cloud (optional)**: an LLM API key, if you want better lyrics.
-- **MCP**: the calling agent writes them.
+## VRAM budget (RTX 3060 12 GB)
 
-Experiment: try prompting Flash's own Qwen3.5 LM for lyrics. It is fine-tuned,
-so the result is probably poor, but it would need no extra model.
+Flash measured at ~5.2 GB resident (int8 LM + vLLM KV cache, DiT swapped to host when idle).
+Stem separation runs after generation in its own process (~2–3 GB, to be measured in the
+spike). If both don't fit, studiod unloads Flash before separating.

@@ -1,45 +1,51 @@
-# Roadmap
+# Roadmap: prototype first, polish later
 
-Each phase ends with something usable. Check off as we go.
+Goal of M1: **type a prompt → a song generates → you see and hear it as separate tracks.**
+Linux first (this machine). The code stays cross-platform from day one; Windows is checked in M3.
 
-## Phase 0: Spike (de-risk the engine)
-- [ ] Drive `python -m acemusic.engine` from a tiny Rust program over JSON Lines, using the already installed runtime
-- [ ] Generate one song end to end; capture the real message schema in `docs/protocol.md`
-- [ ] Prove clean unload: kill the process group, NVML shows VRAM back to baseline
-- [ ] Measure VRAM per stage on the RTX 3060 (LM int8 vs int4, vLLM vs native LM loop)
+## M1: Working prototype (evaluate this)
 
-## Phase 1: Headless server (`studiod`)
-- [ ] Cargo workspace + `studio-core` types
-- [ ] `studio-engine`: supervisor, protocol client, process-group kill (Linux) / Job Object (Windows)
-- [ ] Job queue, cancel, progress events over WebSocket
-- [ ] SQLite library: song, options, plan, ABC, audio files
-- [ ] Idle-unload timer + `/models/unload`
-- [ ] CLI smoke test: `studiod generate --caption "…"`
+**Engine bridge (`studio-engine`)**
+- [ ] Spawn `python -m acemusic.engine` from the **already installed** official runtime
+      (path configurable), in its **own process group** (it `killpg`s its own group when the parent dies)
+- [ ] JSON Lines v1 client: `hello` → `wake` → `normalize` → `start` → facts (`started`, `progress`, `finished`, `idle`) → `export`
+- [ ] Unload = `shutdown`, then SIGTERM the group, then SIGKILL the group after 5 s; confirm the VRAM drop
+- [ ] Record the real message shapes in `docs/protocol.md` while doing it
 
-## Phase 2: MCP
-- [ ] `/mcp` streamable HTTP endpoint + `studio-mcp` stdio shim
-- [ ] Tools: `generate_music`, `get_job`, `list_songs`, `export_song`, `unload_models`
-- [ ] Try it from another Claude Code session (the video-game use case)
+**Stems worker (`worker/stems.py`)**
+- [ ] Own small `uv` env with `audio-separator` (MIT)
+- [ ] `htdemucs_6s` → **vocals, drums, bass, guitar, piano, other** as WAVs next to the mix
+- [ ] Runs after generation, in its own process, so it frees its VRAM when done
 
-## Phase 3: GUI v1
-- [ ] Prompt panel: caption, lyrics, style tags, duration/bpm/key, instrumental toggle, seed
-- [ ] Generation queue with live progress, streamed playback while it renders
-- [ ] Library: play, waveform, rename, delete, export
-- [ ] Model manager: download progress, variant (int4/int8/fp8), GPU status, "Unload" button
-- [ ] Lyrics writer (local LLM provider first)
+**Server (`studiod`)**
+- [ ] axum: `POST /songs`, `GET /songs`, `GET /songs/{id}`, `GET /songs/{id}/tracks/{name}.wav`, `POST /models/unload`, `WS /events`
+- [ ] One folder per song (`song.json` + `mix.wav` + `stems/*.wav`); no database yet
+- [ ] Unload after idle time (default 10 min)
 
-## Phase 4: Editing and the "sequencer"
-- [ ] Show the plan + ABC score; **export MIDI from ABC**
-- [ ] Timeline: retake from T, edit the score from bar N and re-render, cover/transpose
-- [ ] Stem separation (Demucs / BS-RoFormer) → per-track mute/solo/volume, stem export
-- [ ] Seamless-loop export for games (loop-point search + crossfade)
+**GUI (`studio-gui`, Rune)**
+- [ ] Prompt panel: caption, lyrics, instrumental toggle, duration, bpm, key, seed, Generate
+- [ ] Progress: plan → score → music tokens → rendering → separating stems
+- [ ] **Track view**: one lane per stem with its waveform, mute / solo / volume, shared playhead, click to seek
+- [ ] Transport: play / pause / stop, time readout
+- [ ] Song list (library) on the side
+- [ ] GPU badge + "Unload model" button
+- [ ] Playback: our own mixer on `cpal` (WASAPI on Windows, ALSA/PipeWire on Linux), so the stems stay in sync
 
-## Phase 5: Packaging
-- [ ] First-run installer: uv + pinned engine env, Linux (AppImage/tarball) + Windows (MSI/zip)
-- [ ] CUDA on both; ROCm/Vulkan/CPU later
-- [ ] Auto-detect GPU memory, pick the weight variant
+## M2: Make it useful
+- [ ] MCP: `/mcp` on the server + `studio-mcp` stdio shim; tools `generate_music`, `get_job`, `list_songs`, `export_song`, `unload_models`
+- [ ] Lyrics writer (local small LLM, loaded only while writing; from MCP, the caller writes them)
+- [ ] Show the model's plan + ABC score; export MIDI from ABC
+- [ ] Retake from T seconds (select a region in the timeline and regenerate)
+- [ ] Export: mix and stems as WAV/FLAC/OGG; loop export for games
 
-## Later / research
-- [ ] ACE-Step 1.5 backend for real multitrack ("add a layer", track extraction)
-- [ ] Native backend (the package's C++ `acemusic-lm`/`acemusic-audio`, or a candle port) to drop Python
-- [ ] LoRA support (the package has `lora.py`)
+## M3: Windows + standalone install
+- [ ] Our own engine env: `uv sync` from the Apache-2.0 `acemusic` project (CUDA 13 torch on Windows per its pyproject)
+- [ ] Weights download from Hugging Face on first use; pick `lm-int4`/`int8`/`fp8` from the VRAM size
+- [ ] Windows: Job Object kill-on-close, `{"op":"supervised"}` handshake the engine expects
+- [ ] Bundles via `rune bundle` (Linux + Windows)
+
+## M4: Real sequencer
+- [ ] Edit the score from bar N and re-render; cover/transpose
+- [ ] Better separation (BS-RoFormer for vocals) and per-stem regenerate
+- [ ] Research: ACE-Step 1.5 "add a layer" for generated (not separated) tracks
+- [ ] Research: native C++ backend to drop Python
