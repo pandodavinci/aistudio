@@ -29,8 +29,8 @@ def default_model_dir() -> Path:
         return Path(base) / "models" / "separator"
     if os.name == "nt":
         root = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(root) / "studio" / "models" / "separator"
-    return Path.home() / ".local" / "share" / "studio" / "models" / "separator"
+        return Path(root) / "spacebench" / "aistudio" / "models" / "separator"
+    return Path.home() / ".local" / "share" / "spacebench" / "aistudio" / "models" / "separator"
 
 
 def convert(src: Path, dst: Path):

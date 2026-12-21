@@ -8,7 +8,7 @@
 #   scripts/run.sh gui        GUI only, connects to a running server.
 #
 # Options go to studiod: --port N (or STUDIO_PORT), --idle-unload MIN (default 10, 0 = never).
-# Logs: ~/.local/share/studio/logs/{studiod.log,gui.log,flash-engine.log}
+# Logs: ~/.local/share/spacebench/aistudio/logs/{studiod.log,gui.log,flash-engine.log}
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MODE="${1:-app}"

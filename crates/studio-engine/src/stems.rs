@@ -30,7 +30,12 @@ pub fn worker_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker")
 }
 
-fn uv() -> PathBuf {
+/// `worker/music/` folder for the self-contained music generation runtime.
+pub(crate) fn music_worker_dir() -> PathBuf {
+    worker_dir().join("music")
+}
+
+pub(crate) fn uv() -> PathBuf {
     if let Ok(uv) = std::env::var("STUDIO_UV") {
         return uv.into();
     }
@@ -71,6 +76,8 @@ async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: 
         .arg(input)
         .arg("--out")
         .arg(out)
+        .arg("--model-dir")
+        .arg(studio_core::paths::separator_models_dir())
         .arg("--source")
         .arg(AUDIO_FILE)
         .args(convert_only.then_some("--convert-only"))

@@ -64,38 +64,19 @@ other agents ──MCP (/mcp)────┤
 - **[uv](https://docs.astral.sh/uv/)**: the stem-separation worker's Python environment.
 - **ffmpeg** on `PATH`: needed to import audio files.
 - **Linux only**: ALSA headers. That's `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora.
-- **The music engine and weights.** See the next section. Plan for about 20 GB of disk.
+- **The music engine and weights:** downloaded automatically on first generation into Studio's data folder (plan for ~10 GB for the 8-bit weights + Python runtime).
 
 ### The default model: ACE Music V1 Flash
 
-AI Studio does not bundle models. Its default backend drives the open-source `acemusic` Python
-engine with the weights from Hugging Face
-([`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)).
-Install them one of two ways.
-
-**A. Upstream's installer (simplest).** It installs the `acemusic` command, prepares its Python
-environment for your GPU (`acemusic setup`) and downloads the weights it needs
-(`acemusic download`):
-```sh
-curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh     # Linux, macOS
-irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.ps1 | iex          # Windows
-```
-AI Studio then finds everything in `~/.local/share/acemusic/` (`runtime/` and `models/`) with no
-configuration. On Windows it also looks in `%LOCALAPPDATA%\acemusic`.
-
-**B. From source.** Clone [ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash)
-and follow its [install guide](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/INSTALL.md)
-(`uv sync` with the extra for your platform). Download the weights with
-`hf download ACE-Music/ACE-Music-V1-Flash --local-dir <models>`. Then tell AI Studio where both are:
-```sh
-export STUDIO_FLASH_PYTHON=/path/to/ACE-Music-V1-Flash/.venv/bin/python   # or upstream's ACEMUSIC_PYTHON
-export STUDIO_FLASH_MODELS=/path/to/models                                # contains dit/, decoder/, lm-int8/ …
-```
-
-AI Studio picks the language-model precision from what is in the models folder:
-- `lm-int8` → 8-bit, `lm-int4` → 4-bit, `lm` → 16-bit.
-- On macOS, the MLX weights.
-- `STUDIO_FLASH_BITS` overrides the choice.
+AI Studio does not bundle weights in the repository. On the first generation, Studio automatically:
+1. Prepares its own `uv`-managed Python environment in `worker/music/` (pulling the open-source `acemusic` engine package — no external installer or separate repo clone needed).
+2. Downloads only the weights needed for your GPU from Hugging Face
+   ([`ACE-Music/ACE-Music-V1-Flash`](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)) into
+   `<data>/models/ace-music-flash/`:
+   - Linux/Windows NVIDIA: `dit/`, `decoder/`, `lm-int8/` (~8.6 GiB).
+   - macOS (Apple Silicon): MLX weights.
+   - `STUDIO_FLASH_BITS` overrides the LM precision (`4`, `8`, or `16`).
+   - `STUDIO_FLASH_PYTHON` and `STUDIO_FLASH_MODELS` can still override the runtime and models folder if you want to point at a custom install.
 
 The weights are under the *ACE Music v1 Flash Community License*: read it before using
 generated music commercially.
@@ -104,12 +85,13 @@ generated music commercially.
 
 ```sh
 git clone git@github.com:spacebench/aistudio.git && cd aistudio
-uv sync --project worker        # stem worker env: CUDA PyTorch on Linux/Windows, regular on macOS
 cargo build --release           # studiod, studio-gui, studio (CLI)
-target/release/studio models    # expect "ace-music-flash  available"; otherwise it says what is missing
+target/release/studio models    # expect "ace-music-flash  available"
 ```
 
-The first split downloads the separation model, about 55 MB.
+Both Python workers (`worker/` for stem separation and `worker/music/` for ACE Music V1 Flash) are
+installed lazily by `uv` on first use and share the same pinned `torch` + CUDA build via `uv`'s
+hardlink cache. The first split also downloads the separation model (~55 MB).
 
 ## Run
 
@@ -166,16 +148,17 @@ target/release/studio import song.flac --out stems/
 | `crates/studio-server` | `studiod`: job queue, song library, REST/WebSocket ([docs/api.md](docs/api.md)), MCP |
 | `crates/studio-gui` | Desktop app (Rune + cpal) |
 | `crates/studio-cli` | `studio` dev CLI |
-| `worker/` | `stems.py`: stem separation (audio-separator, htdemucs_6s) |
+| `worker/` | `stems.py` (stem separation via `audio-separator`, `htdemucs_6s`) and `music/` (self-contained ACE Music V1 Flash runtime + Hugging Face weight downloader) |
 | `scripts/` | `run.sh`, `run.ps1`, `mcp_call.py` |
 
 **Data folder.** `studiod` prints its location at startup. Override it with `STUDIO_DATA_DIR`.
 Defaults:
-- Linux: `~/.local/share/studio`
-- Windows: `%LOCALAPPDATA%\studio`
-- macOS: `~/Library/Application Support/studio`
+- Linux: `~/.local/share/spacebench/aistudio`
+- Windows: `%LOCALAPPDATA%\spacebench\aistudio`
+- macOS: `~/Library/Application Support/spacebench/aistudio`
 
 Inside it:
+- `models/` holds downloaded weights (`ace-music-flash/`, `separator/`).
 - `songs/<id>/` holds `song.json`, `audio.wav` and `stems/*.wav`.
 - `logs/` holds:
   - `studiod.log`: requests, jobs, model load/unload.

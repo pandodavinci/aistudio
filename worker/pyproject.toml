@@ -7,7 +7,8 @@ dependencies = [
     # CUDA build of onnxruntime on Linux/Windows; plain on macOS (torch uses Metal/MPS there).
     "audio-separator[gpu]>=0.30; sys_platform != 'darwin'",
     "audio-separator>=0.30; sys_platform == 'darwin'",
-    "torch",
+    # Match worker/music's exact PyPI torch+CUDA build so uv hardlinks the multi-GB CUDA wheels once on disk.
+    "torch==2.14.0",
     "numpy",
     "soundfile",
     "audioread",
@@ -17,10 +18,9 @@ dependencies = [
 package = false
 
 [tool.uv.sources]
-# CUDA wheels on Linux/Windows (NVIDIA); macOS gets the regular PyPI build (Metal/MPS).
-torch = [{ index = "pytorch-cu128", marker = "sys_platform != 'darwin'" }]
+torch = { index = "pytorch-cu130", marker = "sys_platform == 'win32'" }
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true

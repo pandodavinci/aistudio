@@ -23,76 +23,163 @@ const PROTOCOL: u64 = 1;
 
 #[derive(Debug, Clone)]
 pub struct FlashConfig {
-    /// Python of a venv that has the `acemusic` package (with its pytorch extras).
+    /// Python of the venv that has the `acemusic` package.
     pub python: PathBuf,
     /// Directory holding lm-int8/ (or lm-int4/...), dit/, decoder/.
     pub models: PathBuf,
     /// The engine's own output dir (it writes versions/<id>/audio.f32 there).
     pub out: PathBuf,
-    /// LM weight bits (4, 8 or 16). 8 matches what is on disk here.
+    /// LM weight bits (4, 8 or 16).
     pub bits: u8,
     /// Where the engine's stderr goes.
     pub log_file: PathBuf,
     /// Model-family launch flags, e.g. `--step-dit turbo`.
     pub extra_args: Vec<String>,
+    /// True when the user explicitly overrode STUDIO_FLASH_PYTHON / ACEMUSIC_PYTHON.
+    pub custom_python: bool,
+    /// True when the user explicitly overrode STUDIO_FLASH_MODELS.
+    pub custom_models: bool,
 }
 
 impl FlashConfig {
-    /// Find the `acemusic` runtime and the weights. Default: what upstream's installer
-    /// (`install.sh` / `install.ps1`, i.e. `acemusic setup` + `acemusic download`) puts in
-    /// `~/.local/share/acemusic/{runtime,models}`. Overrides: STUDIO_FLASH_PYTHON (or
-    /// upstream's ACEMUSIC_PYTHON) for a from-source venv, STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS.
+    /// Locate Studio's self-contained music worker (`worker/music/.venv`) and weights folder
+    /// (`<data>/models/ace-music-flash`). Neither needs to exist yet: `ensure_ready` sets up the
+    /// venv via `uv` and downloads the Hugging Face weights automatically on first use.
+    /// Overrides: STUDIO_FLASH_PYTHON (or ACEMUSIC_PYTHON), STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS.
     pub fn discover() -> Result<Self> {
-        const HOW: &str = "install the ACE Music engine + weights with upstream's installer \
-            (https://github.com/ACE-Music/ACE-Music-V1-Flash#install), or point STUDIO_FLASH_PYTHON \
-            and STUDIO_FLASH_MODELS at a from-source install";
-        let ace = acemusic_data_dir();
-        let python = match std::env::var("STUDIO_FLASH_PYTHON").or_else(|_| std::env::var("ACEMUSIC_PYTHON")) {
-            Ok(p) => PathBuf::from(p),
-            Err(_) => find_runtime_python(&ace.join("runtime"))
-                .with_context(|| format!("no acemusic Python runtime in {}: {HOW}", ace.join("runtime").display()))?,
+        let music_dir = crate::stems::music_worker_dir();
+        let (python, custom_python) = match std::env::var("STUDIO_FLASH_PYTHON").or_else(|_| std::env::var("ACEMUSIC_PYTHON")) {
+            Ok(p) => (PathBuf::from(p), true),
+            Err(_) => {
+                if !music_dir.join("pyproject.toml").is_file() {
+                    bail!("music worker not found at {}", music_dir.display());
+                }
+                let rel = if cfg!(windows) { ".venv/Scripts/python.exe" } else { ".venv/bin/python" };
+                (music_dir.join(rel), false)
+            }
         };
-        let models = std::env::var("STUDIO_FLASH_MODELS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| ace.join("models"));
-        if !models.join("dit").join("config.json").is_file() {
-            bail!("Flash weights not found in {}: {HOW}", models.display());
-        }
+        let (models, custom_models) = match std::env::var("STUDIO_FLASH_MODELS") {
+            Ok(m) => (PathBuf::from(m), true),
+            Err(_) => (studio_core::paths::music_models_dir("ace-music-flash"), false),
+        };
         let bits = match std::env::var("STUDIO_FLASH_BITS").ok().and_then(|b| b.parse().ok()) {
             Some(b) => b,
             None => lm_bits(&models),
-        };        Ok(Self {
+        };
+        Ok(Self {
             python,
             models,
             out: studio_core::paths::engine_dir(),
             bits,
             log_file: studio_core::paths::logs_dir().join("flash-engine.log"),
             extra_args: Vec::new(),
+            custom_python,
+            custom_models,
         })
     }
+
+    pub fn runtime_ready(&self) -> bool {
+        self.python.is_file()
+    }
+
+    pub fn weights_ready(&self) -> bool {
+        let has_dit = self.models.join("dit").join("config.json").is_file();
+        if self.custom_models {
+            return has_dit;
+        }
+        has_dit && self.models.join(".studio-complete").is_file()
+    }
+
+    /// Ensure the managed Python venv and Hugging Face weights are installed.
+    pub async fn ensure_ready(&mut self, progress: &mut crate::backend::ProgressFn) -> Result<()> {
+        let logs = studio_core::paths::logs_dir();
+        std::fs::create_dir_all(&logs)?;
+
+        if !self.runtime_ready() {
+            if self.custom_python {
+                bail!("configured Python runtime not found: {}", self.python.display());
+            }
+            let music_dir = crate::stems::music_worker_dir();
+            progress("setting up music runtime", None);
+            tracing::info!("setting up music worker environment in {}", music_dir.display());
+            let log_path = logs.join("music-setup.log");
+            let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+            let log_err = log.try_clone()?;
+            let mut cmd = Command::new(crate::stems::uv());
+            cmd.args(["sync", "--managed-python", "--project"])
+                .arg(&music_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(log_err))
+                .kill_on_drop(true);
+            process::isolate(&mut cmd);
+            let status = cmd.status().await.context("run uv sync for music worker")?;
+            if !status.success() {
+                bail!("music runtime setup failed ({status}); see {}", log_path.display());
+            }
+            if !self.runtime_ready() {
+                bail!("uv sync finished but {} is still missing", self.python.display());
+            }
+            tracing::info!("music worker environment ready: {}", self.python.display());
+        }
+
+        if !self.weights_ready() {
+            if self.custom_models {
+                bail!("Flash weights not found in {}", self.models.display());
+            }
+            let music_dir = crate::stems::music_worker_dir();
+            let script = music_dir.join("download.py");
+            progress("downloading model", Some(0.0));
+            tracing::info!("downloading ACE Music V1 Flash weights ({}-bit) into {}", self.bits, self.models.display());
+            let log_path = logs.join("music-download.log");
+            let log = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+            let mut cmd = Command::new(&self.python);
+            cmd.arg(&script)
+                .arg("--out")
+                .arg(&self.models)
+                .args(["--bits", &self.bits.to_string()])
+                .args(cfg!(target_os = "macos").then_some("--mlx"))
+                .env("PYTHONUNBUFFERED", "1")
+                .env("PYTHONIOENCODING", "utf-8")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(log))
+                .kill_on_drop(true);
+            process::isolate(&mut cmd);
+            let mut child = cmd.spawn().context("spawn model downloader")?;
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let mut error = None;
+            let mut done = false;
+            while let Some(line) = lines.next_line().await? {
+                let Ok(ev) = serde_json::from_str::<Value>(&line) else { continue };
+                match ev.get("event").and_then(Value::as_str) {
+                    Some("progress") => {
+                        if let Some(f) = ev.get("fraction").and_then(Value::as_f64) {
+                            progress("downloading model", Some(f as f32));
+                        }
+                    }
+                    Some("done") => done = true,
+                    Some("error") => error = ev.get("message").and_then(Value::as_str).map(str::to_string),
+                    _ => {}
+                }
+            }
+            let status = child.wait().await?;
+            if let Some(e) = error {
+                bail!("model download failed: {e}");
+            }
+            if !status.success() || !done {
+                bail!("model download failed ({status}); see {}", log_path.display());
+            }
+            if std::env::var("STUDIO_FLASH_BITS").is_err() {
+                self.bits = lm_bits(&self.models);
+            }
+            tracing::info!("ACE Music V1 Flash weights downloaded to {}", self.models.display());
+        }
+        Ok(())
+    }
 }
 
-/// The acemusic data folder: `$XDG_DATA_HOME` or `~/.local/share/acemusic` on Linux **and macOS**
-/// (the engine's own docs install there on Apple silicon too), `%LOCALAPPDATA%\acemusic` on Windows.
-/// On macOS `~/Library/Application Support/acemusic` is also tried.
-fn acemusic_data_dir() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if !cfg!(windows)
-        && let Some(x) = std::env::var_os("XDG_DATA_HOME")
-    {
-        candidates.push(PathBuf::from(x).join("acemusic"));
-    }
-    // acemusic's package install uses ~/.local/share/acemusic on every OS (also %USERPROFILE% on Windows).
-    if let Some(b) = directories::BaseDirs::new() {
-        candidates.push(b.home_dir().join(".local").join("share").join("acemusic"));
-    }
-    if let Some(d) = directories::ProjectDirs::from("", "", "acemusic") {
-        candidates.push(d.data_local_dir().to_path_buf());
-    }
-    candidates.iter().find(|d| d.join("runtime").is_dir()).or(candidates.first()).cloned().unwrap_or_else(|| PathBuf::from("acemusic"))
-}
-
-/// LM precision matching the weights `acemusic download` fetched for this machine.
+/// LM precision matching the weights on disk (or the default for this platform before download).
 fn lm_bits(models: &Path) -> u8 {
     let has = |d: &str| models.join(d).is_dir();
     if cfg!(target_os = "macos") {
@@ -108,18 +195,6 @@ fn lm_bits(models: &Path) -> u8 {
     } else {
         8
     }
-}
-
-fn find_runtime_python(runtime: &Path) -> Option<PathBuf> {
-    let rel = if cfg!(windows) { "venv/Scripts/python.exe" } else { "venv/bin/python" };
-    let mut found: Vec<PathBuf> = std::fs::read_dir(runtime)
-        .ok()?
-        .flatten()
-        .map(|e| e.path().join(rel))
-        .filter(|p| p.is_file())
-        .collect();
-    found.sort();
-    found.pop()
 }
 
 /// A progress fact from the engine, already reduced to what the UI needs.

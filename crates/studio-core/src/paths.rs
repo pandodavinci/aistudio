@@ -1,4 +1,7 @@
-//! Data folder layout. Linux: ~/.local/share/studio, Windows: %LOCALAPPDATA%\studio.
+//! Data folder layout.
+//! Linux: ~/.local/share/spacebench/aistudio
+//! Windows: %LOCALAPPDATA%\spacebench\aistudio
+//! macOS: ~/Library/Application Support/spacebench/aistudio
 //! Override with STUDIO_DATA_DIR.
 
 use std::path::PathBuf;
@@ -7,9 +10,9 @@ pub fn data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("STUDIO_DATA_DIR") {
         return PathBuf::from(dir);
     }
-    directories::ProjectDirs::from("", "", "studio")
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("studio-data"))
+    directories::BaseDirs::new()
+        .map(|d| d.data_local_dir().join("spacebench").join("aistudio"))
+        .unwrap_or_else(|| PathBuf::from("spacebench-aistudio-data"))
 }
 
 /// One folder per song: `song.json`, `audio.wav`, `stems/*.wav`.
@@ -34,4 +37,9 @@ pub fn logs_dir() -> PathBuf {
 /// Weights of the separation model.
 pub fn separator_models_dir() -> PathBuf {
     data_dir().join("models").join("separator")
+}
+
+/// Weights of a music generation model (e.g. `models/ace-music-flash`).
+pub fn music_models_dir(model_id: &str) -> PathBuf {
+    data_dir().join("models").join(model_id)
 }

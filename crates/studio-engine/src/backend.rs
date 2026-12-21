@@ -80,10 +80,14 @@ impl AceVariant {
             Self::Step15Turbo => vec!["--step-dit".into(), "turbo".into()],
         }
     }
-    /// Whether the weights this variant needs are on disk.
-    fn weights_present(self, models: &Path) -> bool {
+    /// Whether this variant can run (either already on disk or auto-provisioned on first use).
+    fn is_available(self, cfg: &FlashConfig) -> bool {
         match self {
-            Self::Flash => models.join("dit/config.json").is_file(),
+            Self::Flash => {
+                // Auto-provisioned via worker/music + Hugging Face unless user explicitly overrode
+                // paths to something missing.
+                (!cfg.custom_python || cfg.runtime_ready()) && (!cfg.custom_models || cfg.weights_ready())
+            }
             // Not wired yet: needs its weights downloaded and an end-to-end test.
             Self::Step15Turbo => false,
         }
@@ -117,12 +121,13 @@ impl AceEngineBackend {
         if let Some(e) = slot.as_ref() {
             return Ok(e.clone());
         }
-        let Some(cfg) = self.cfg.clone() else {
-            bail!("no acemusic runtime found (set STUDIO_FLASH_PYTHON and STUDIO_FLASH_MODELS)");
+        let Some(mut cfg) = self.cfg.clone() else {
+            bail!("music worker not found (expected worker/music/pyproject.toml or STUDIO_FLASH_PYTHON)");
         };
-        if !self.variant.weights_present(&cfg.models) {
+        if !self.variant.is_available(&cfg) {
             bail!("{} is not installed", self.variant.name());
         }
+        cfg.ensure_ready(progress).await?;
         let mut extra_args = self.variant.extra_args();
         // The engine budgets the card as if it were alone (12 GB card: 1 GiB LM cache). When the
         // desktop already holds a lot of VRAM that ran out of memory at warm-up, so step down to
@@ -181,7 +186,7 @@ fn engine_input(req: &GenerateRequest) -> Value {
 #[async_trait]
 impl MusicBackend for AceEngineBackend {
     fn info(&self) -> ModelInfo {
-        let available = self.cfg.as_ref().is_some_and(|c| self.variant.weights_present(&c.models));
+        let available = self.cfg.as_ref().is_some_and(|c| self.variant.is_available(c));
         ModelInfo {
             id: self.variant.id().into(),
             name: self.variant.name().into(),
