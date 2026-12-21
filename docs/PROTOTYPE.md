@@ -1,6 +1,6 @@
 # Prototype: features, verification, known gaps
 
-This is the reference for reviewing the prototype (as of commit `c12ef21` plus this file). Each
+This is the reference for reviewing the prototype (as of commit `a1123f3`, pushed to `spacebench/aistudio`). Each
 feature lists **where it lives**, **how it was verified**, and **what is not verified**. Design
 background: [ARCHITECTURE.md](ARCHITECTURE.md). Session history: [PROGRESS.md](PROGRESS.md).
 HTTP contract: [api.md](api.md).
@@ -18,7 +18,7 @@ The music model runs in upstream's open-source **`acemusic` engine** with the Hu
 installed by upstream's installer (or from source) in `~/.local/share/acemusic/`; no ACE Music app
 needed. Studio drives it over its JSON-Lines stdio protocol and never modifies it.
 
-Size: about 3,900 lines (Rust + Python + scripts), 14 commits.
+Size: about 4,000 lines (Rust + Python + scripts), 17 commits.
 
 ## Code map
 
@@ -69,6 +69,8 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 | One FIFO queue, one GPU job at a time (generate / import / split) | `state.rs` `run_queue` | ✅ |
 | Live events over WebSocket: `job`, `song` (added or changed, full song), `models` | `api.rs` `events`; `Event` | ✅ GUI updates live, including for jobs started over MCP |
 | Jobs carry `song_id` (from the start for splits) | `state.rs` `submit` | ✅ |
+| REST API: songs, split, export, generate, import, jobs (+ cancel), music models, model state, unload; JSON errors (400/404/409) — contract in [api.md](api.md) | `api.rs` | ✅ via curl, GUI and scripts |
+| Dev CLI without the server: `studio models` (with the reason when missing), `studio generate … --out x.wav` (unloads after, Ctrl-C safe), `studio import file --out dir` | `crates/studio-cli` | ✅ |
 
 ### 5. Export
 | Feature | Where | Status |
@@ -122,7 +124,9 @@ Where: `mcp.rs`.
 
 ### 10. Install without the ACE Music app
 - Discovery: `~/.local/share/acemusic/{runtime,models}` (upstream installer = `acemusic setup` + `acemusic download`), `%LOCALAPPDATA%\acemusic` on Windows; overrides `STUDIO_FLASH_PYTHON` / `ACEMUSIC_PYTHON`, `STUDIO_FLASH_MODELS`, `STUDIO_FLASH_BITS`. LM precision follows the downloaded folders (`flash.rs` `lm_bits`).
-- Missing engine → `studio models`, `studiod` and `list_models` say what is missing and how to install it.
+- Missing engine → `studio models`, `studiod` and `list_models` say what is missing and how to install it. ✅ (empty HOME)
+- ✅ No-app route: empty HOME, only `ACEMUSIC_PYTHON` + `STUDIO_FLASH_MODELS` set → 10 s song generated, model unloaded, GPU back to baseline.
+- ⬜ Upstream's installer itself was not run here (it would download ~18 GB); its layout (`runtime/`, `models/` under `~/.local/share/acemusic`) is what this machine already has.
 
 ### 11. Platforms
 - **Linux:** everything above.
