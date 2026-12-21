@@ -1,0 +1,17 @@
+# Progress log (resume point)
+
+Read this first when resuming. Update it and commit after every finished piece.
+
+## Done
+- Planning docs (FINDINGS, ARCHITECTURE, ROADMAP); two-step model: generate → import to tracks.
+
+## In progress
+- Scaffolding the Cargo workspace (`crates/studio-core`, `studio-engine`, `studio-cli`, `studio-server`, `studio-gui`).
+
+## Next action
+- P1: probe the engine protocol (hello / wake / normalize / start) and write `docs/protocol.md`.
+- P2 (parallel, Sonnet subagent): `worker/stems.py` + uv env, test on `~/Music/thedeep.flac`.
+
+## Facts learned while building
+- Engine output: `<out>/versions/<id>/audio.f32` = interleaved stereo f32, 48 kHz.
+- The first model load in the official app took ~4 min (13:02:49 → 13:06:59). Expect slow cold starts.

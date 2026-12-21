@@ -3,7 +3,7 @@
 ```
 ┌────────────────────┐  HTTP + WebSocket  ┌──────────────────────────────────────┐
 │ studio-gui (Rune)  │ ─────────────────▶ │ studiod (Rust: axum, tokio)          │
-│ tracks, transport, │                    │ • job queue, song folders            │
+│ tracks, transport, │                    │ • job queue, generations, projects   │
 │ cpal mixer         │                    │ • GPU residency, idle-unload         │
 └────────────────────┘                    │ • supervises the two Python workers  │
 ┌────────────────────┐  MCP /mcp (HTTP)   │ • MCP tools (rmcp, same process)     │
@@ -21,40 +21,50 @@
 
 | Crate | Role |
 |---|---|
-| `crates/studio-core` | Shared types (`SongRequest`, `Song`, `Track`, `Event`). Serde only. |
+| `crates/studio-core` | Shared types (`GenerateRequest`, `ImportRequest`, `Generation`, `Project`, `Job`, `Event`). Serde only. |
 | `crates/studio-engine` | Spawns and supervises the Flash engine and the stems worker; JSON Lines protocol; process-group / Job Object kill. |
-| `crates/studio-server` | `studiod` binary on `127.0.0.1:7777`: HTTP + WS API, job queue, song storage, and the **MCP endpoint `/mcp`** (official Rust SDK `rmcp`, streamable HTTP). REST and MCP call the same internal functions. |
+| `crates/studio-server` | `studiod` binary on `127.0.0.1:7777`: HTTP + WS API, job queue, storage, and the **MCP endpoint `/mcp`** (official Rust SDK `rmcp`, streamable HTTP). REST and MCP call the same internal functions. |
 | `crates/studio-cli` | `studio generate` / `studio separate`: thin dev CLI used for steps P1–P2. |
 | `crates/studio-gui` | Rune desktop app. Only talks to `studiod` (REST + WS), never touches the GPU. |
 | `worker/` | Python: `stems.py` + its `pyproject.toml` (uv). |
 
-## Songs and jobs
+## Two decoupled steps
 
-A **Song** has a `source`: `generated` (with its request, plan and score) or `imported` (with the
-original file name). Both end with a `mix.wav`. **Separate** is a job that runs on any song:
+```
+ Step 1  generate (prompt) ──▶ Generation (audio.wav + plan/meta)
+                                     │ any audio file
+ Step 2  import to tracks  ◀─────────┴──────────── (your FLAC/WAV/MP3/OGG)
+              │
+              ▼
+         Track project (source.wav + stems/vocals, drums, bass, guitar, piano, other)
+```
 
-| Job | Input | Output |
+- **Generate** only makes audio. It knows nothing about tracks.
+- **Import to tracks** takes *any* audio (a file path, or a generation id) and separates it.
+- "Generate and import" is just the two chained: `generate { then_import: true }` queues an
+  import job when the generation finishes.
+
+| Job | Input | Output folder |
 |---|---|---|
-| `generate` | caption, lyrics?, duration?, bpm?, key?, seed?, `separate` (default true) | `mix.wav`, then a `separate` job |
-| `import` | path to FLAC/WAV/MP3/OGG (or upload from the GUI), `separate` (default true) | `mix.wav` via ffmpeg (48 kHz stereo), then a `separate` job |
-| `separate` | song id | `stems/*.wav` |
+| `generate` | caption, lyrics?, duration?, bpm?, key?, seed?, then_import? | `generations/<id>/` → `audio.wav`, `meta.json` |
+| `import` | `path` **or** `generation_id` | `projects/<id>/` → `source.wav`, `stems/*.wav`, `project.json` |
 
-One GPU job at a time (FIFO). Every state change is broadcast on `WS /events`, which is how a
-song requested over MCP shows up live in the GUI.
+The two GPU users (Flash and the separator) never run at once: one FIFO job queue.
+Before an import, studiod unloads Flash if VRAM is short. Every state change goes out on
+`WS /events`, which is how a job queued over MCP shows up live in the GUI.
 
 ## MCP tools (prototype)
 
 | Tool | Does |
 |---|---|
-| `generate_music` | queue a song → `song_id` |
-| `import_audio` | queue import (+ separation) of a local file → `song_id` |
-| `separate` | (re)separate an existing song |
-| `get_song` | status, progress, file paths of the mix and each track |
-| `list_songs` | library |
-| `export_song` | copy mix and/or chosen tracks as WAV to a folder (e.g. a game's `assets/music/`) |
+| `generate_music` | queue step 1 → `job_id` (+ `then_import` to chain step 2) |
+| `import_to_tracks` | queue step 2 from a local file `path` or a `generation_id` → `job_id` |
+| `get_job` | status, progress, result ids and file paths |
+| `list_generations` / `list_projects` | library |
+| `export` | copy a generation's audio or a project's tracks (WAV) to a folder, e.g. a game's `assets/music/` |
 | `unload_models` | free the GPU now |
 
-Long jobs return at once with an id; the caller polls `get_song`. Register it from any project with:
+Long jobs return at once with an id; the caller polls `get_job`. Register it from any project with:
 `claude mcp add --transport http studio http://127.0.0.1:7777/mcp`
 
 ## Decisions
@@ -89,14 +99,10 @@ Long jobs return at once with an id; the caller polls `get_song`. Register it fr
 4. It takes an exclusive lock on `<out>/engine.lock`, so use our own `--out` dir.
 5. Messages ≤ 4 MiB; audio goes through files, not the pipe.
 
-## Song folder
+## Data folder
 
-```
-~/.local/share/studio/songs/<id>/     (Windows: %LOCALAPPDATA%\studio\songs\<id>\)
-  song.json      request, plan, ABC, seed, status, durations
-  mix.wav        48 kHz stereo
-  stems/vocals.wav drums.wav bass.wav guitar.wav piano.wav other.wav
-```
+`~/.local/share/studio/` (Windows: `%LOCALAPPDATA%\studio\`), via the `directories` crate:
+`generations/<id>/`, `projects/<id>/`, `engine/` (the engine's own `--out`), `logs/`.
 
 ## VRAM budget (RTX 3060 12 GB)
 

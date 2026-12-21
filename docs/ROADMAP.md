@@ -5,23 +5,23 @@
 **Question it answers:** do *server + MCP + GUI on top of the Flash model + track separation*
 work together well enough to be worth polishing?
 
-### Two features, one pipeline
+### Two decoupled steps
 
 ```
- generate (prompt) ──┐
-                     ├──▶ Song (mix.wav) ──▶ separate ──▶ tracks: vocals, drums, bass, guitar, piano, other
- import (FLAC/WAV/…) ┘
+ 1. generate (prompt) ──▶ audio
+ 2. import to tracks: any audio (a generation, or your own FLAC/WAV/…) ──▶ vocals, drums, bass, guitar, piano, other
 ```
 
-Separation is its own step and works on **any** song, generated or imported.
-Example: drop `~/Music/thedeep.flac` in and get its 6 tracks.
+"Generate and import" is just step 1 chained into step 2. Example for step 2 alone:
+import `~/Music/thedeep.flac` and get its 6 tracks.
 
 ### In scope
-- **studiod** (Rust server): generate, import, separate, list songs, serve track files, unload models.
-  Song folders on disk, an in-memory job queue, WebSocket events.
-- **MCP** on studiod (`/mcp`, streamable HTTP): `generate_music`, `import_audio`,
-  `separate`, `get_song`, `list_songs`, `export_song`, `unload_models`.
-- **GUI** (Rune): prompt box + Generate, Import button + file drop, song list with job status,
+- **studiod** (Rust server): generate, import to tracks, list, serve audio files, unload models.
+  Folders on disk, an in-memory job queue, WebSocket events.
+- **MCP** on studiod (`/mcp`, streamable HTTP): `generate_music`, `import_to_tracks`,
+  `get_job`, `list_generations`, `list_projects`, `export`, `unload_models`.
+- **GUI** (Rune): Generate panel (prompt → generations list, each with play + "Import to tracks"),
+  Tracks panel (Import button + file drop, projects list), job status,
   track lanes (waveform, mute, solo, volume), play/pause/seek. Updates live from the server's events.
 - Models load on the first job; "Unload" and server exit free the GPU completely.
 
@@ -30,10 +30,10 @@ Lyrics writer, retake/editing, MIDI, export formats other than WAV, Windows test
 model download (we use the weights and Python env already on disk), settings, idle timer, visual design.
 
 ### Exit test: the prototype is done when all 5 pass
-1. **GUI generate:** type a prompt → progress → song plays → 6 tracks show, mute/solo works.
+1. **GUI generate:** type a prompt → progress → generation plays → "Import to tracks" → 6 tracks show, mute/solo works.
 2. **GUI import:** drop `~/Music/thedeep.flac` → 6 tracks show and play in sync.
 3. **MCP from another project:** a Claude Code session in another folder runs `generate_music`,
-   then `export_song` into its `assets/music/`. The song **appears live in the open GUI**.
+   then `export` into its `assets/music/`. The job **appears live in the open GUI**.
 4. **GUI closed:** the same MCP calls work with only `studiod` running.
 5. **GPU:** after "Unload" (or stopping studiod), `nvidia-smi` shows the VRAM back to baseline.
 
@@ -43,9 +43,9 @@ Then **you evaluate → go / no-go** on polishing.
 
 | Step | What | Check |
 |---|---|---|
-| P1 | `studio-engine`: Rust drives the Flash engine, `studio generate "…"` CLI writes `mix.wav` | song plays; VRAM freed on exit |
-| P2 | `worker/stems.py` (uv + audio-separator, `htdemucs_6s`); `studio separate file.flac` CLI | 6 WAVs from thedeep.flac |
-| P3 | `studiod`: HTTP + WS around P1/P2, job queue, song folders, import | curl through the whole flow |
+| P1 | `studio-engine`: Rust drives the Flash engine, `studio generate "…"` CLI writes `audio.wav` | song plays; VRAM freed on exit |
+| P2 | `worker/stems.py` (uv + audio-separator, `htdemucs_6s`); `studio import file.flac` CLI | 6 WAVs from thedeep.flac |
+| P3 | `studiod`: HTTP + WS around P1/P2, job queue, folders, generate→import chain | curl through the whole flow |
 | P4 | MCP on studiod; `claude mcp add --transport http studio http://127.0.0.1:7777/mcp` | exit tests 3 + 4 |
 | P5 | Rune GUI: songs, prompt, import/drop, track lanes, cpal mixer | exit tests 1 + 2 |
 
