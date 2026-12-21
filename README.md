@@ -42,3 +42,4 @@ Dev tools: `target/release/studio generate "…" --duration 30` / `studio import
 - [docs/FINDINGS.md](docs/FINDINGS.md): what the model can and can't do
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): server / engine / GUI / MCP design
 - [docs/ROADMAP.md](docs/ROADMAP.md): phased plan
+- [docs/PROTOTYPE.md](docs/PROTOTYPE.md): every implemented feature, how it was verified, known gaps (for review)
