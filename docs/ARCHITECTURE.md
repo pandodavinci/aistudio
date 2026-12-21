@@ -127,7 +127,7 @@ LM cache instead of its 1 GiB default (it budgets as if alone and ran out of mem
 |---|---|---|---|
 | Rust server / CLI / MCP | tested | builds untested | should build (Unix code paths) |
 | GUI (Rune, cpal) | tested | untested | Rune supports macOS; untested |
-| Music engine (official runtime) | vLLM + PyTorch CUDA | official runtime (C++/CUDA) | **MLX** (engine default on Apple silicon), same weights |
+| Music engine (`acemusic`) | vLLM + PyTorch CUDA | vLLM / PyTorch CUDA (per upstream INSTALL.md) | **MLX** (engine default on Apple silicon), same weights |
 | Stem worker | torch cu128 | torch cu128 | torch from PyPI (MPS), locked |
 | Import conversion | ffmpeg | ffmpeg (must be installed) | ffmpeg (brew) |
 | GPU memory checks | nvidia-smi | nvidia-smi | none → always unload before a split |

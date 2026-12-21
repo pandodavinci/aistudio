@@ -203,6 +203,9 @@ pub struct ModelInfo {
     pub available: bool,
     /// Currently in GPU memory.
     pub loaded: bool,
+    /// Why it is not available, and what to do about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// State of the *music* model in GPU memory (the splitter is a short-lived process).

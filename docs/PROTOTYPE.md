@@ -14,9 +14,9 @@ A local music studio on top of the open **ACE Music V1 Flash** model:
 - **`studio`**, a dev CLI.
 - **`worker/stems.py`**, a Python stem-separation worker run with uv.
 
-The music model runs in the **official ACE Music runtime** already installed on the machine
-(`~/.local/share/acemusic/`), driven over its JSON-Lines stdio protocol. That runtime is reused
-and never modified.
+The music model runs in upstream's open-source **`acemusic` engine** with the Hugging Face weights,
+installed by upstream's installer (or from source) in `~/.local/share/acemusic/`; no ACE Music app
+needed. Studio drives it over its JSON-Lines stdio protocol and never modifies it.
 
 Size: about 3,900 lines (Rust + Python + scripts), 14 commits.
 
@@ -120,7 +120,11 @@ Where: `mcp.rs`.
 - Headless snapshots need the **debug** build: `target/debug/studio-gui --snap out.png --size 1400x900 --settle`, or `--script s.json` to click by key first.
 - `STUDIO_DATA_DIR` and `STUDIO_PORT` give an isolated test instance. Every risky test above ran on a copy of the library on port 7799.
 
-### 10. Platforms
+### 10. Install without the ACE Music app
+- Discovery: `~/.local/share/acemusic/{runtime,models}` (upstream installer = `acemusic setup` + `acemusic download`), `%LOCALAPPDATA%\acemusic` on Windows; overrides `STUDIO_FLASH_PYTHON` / `ACEMUSIC_PYTHON`, `STUDIO_FLASH_MODELS`, `STUDIO_FLASH_BITS`. LM precision follows the downloaded folders (`flash.rs` `lm_bits`).
+- Missing engine → `studio models`, `studiod` and `list_models` say what is missing and how to install it.
+
+### 11. Platforms
 - **Linux:** everything above.
 - **Windows:** the code has `cfg(windows)` twins (process groups, taskkill, console close, `Scripts\python.exe`, `%LOCALAPPDATA%`), but nothing has been built or run there. Import conversion needs ffmpeg on PATH.
 - **macOS (Apple silicon):** the engine's default backend there is MLX, using the same weights.
@@ -148,7 +152,7 @@ All of this is recorded in PROGRESS.md.
   dies with the server.
 - **Export runs inside the HTTP request.** It isn't queued; the GUI uses a 600 s timeout.
 - **The engine is used as a black box** through its stdio protocol (protocol v1). A runtime
-  update from the official app could change it.
+  `acemusic` update could change it.
 - **Licensing:**
   - The ACE Flash weights are under their community licence.
   - LAME is LGPL and statically linked. Revisit before distributing binaries.

@@ -82,6 +82,9 @@ async fn main() -> Result<()> {
     tracing::info!("studiod on http://127.0.0.1:{port} (data: {}, log: {})", studio_core::paths::data_dir().display(), log_path.display());
     for m in state.models() {
         tracing::info!("music model {:<20} {}", m.id, if m.available { "available" } else { "not installed" });
+        if let (false, Some(n), true) = (m.available, &m.note, m.id == "ace-music-flash") {
+            tracing::warn!("{n}");
+        }
     }
     tracing::info!("MCP: claude mcp add --transport http studio http://127.0.0.1:{port}/mcp");
     if args.idle_unload > 0 {

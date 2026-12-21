@@ -65,6 +65,9 @@ async fn main() -> Result<()> {
             for m in catalog() {
                 let i = m.info();
                 println!("{:<22} {:<24} {}", i.id, i.name, if i.available { "available" } else { "not installed" });
+                if let Some(n) = i.note.as_ref().filter(|_| i.id == "ace-music-flash") {
+                    println!("    {n}");
+                }
             }
         }
         Cmd::Generate { caption, lyrics_file, duration, seed, model, out } => {
@@ -73,7 +76,10 @@ async fn main() -> Result<()> {
             let models = catalog();
             let backend = match &model {
                 Some(id) => models.iter().find(|m| m.info().id == *id).context("unknown model")?,
-                None => models.iter().find(|m| m.info().available).context("no model available")?,
+                None => models.iter().find(|m| m.info().available).with_context(|| {
+                    let why = models.first().and_then(|m| m.info().note).unwrap_or_default();
+                    format!("no music model available: {why}")
+                })?,
             }
             .clone();
             let out = std::path::absolute(out)?;

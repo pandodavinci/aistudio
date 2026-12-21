@@ -38,23 +38,30 @@ pub struct FlashConfig {
 }
 
 impl FlashConfig {
-    /// Find the runtime + weights the official installer put on disk. Overridable with
-    /// STUDIO_FLASH_PYTHON and STUDIO_FLASH_MODELS.
+    /// Find the `acemusic` runtime and the weights. Default: what upstream's installer
+    /// (`install.sh` / `install.ps1`, i.e. `acemusic setup` + `acemusic download`) or the official
+    /// app put in `~/.local/share/acemusic/{runtime,models}`. Overrides: STUDIO_FLASH_PYTHON (or
+    /// upstream's ACEMUSIC_PYTHON) for a from-source venv, STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS.
     pub fn discover() -> Result<Self> {
+        const HOW: &str = "install the ACE Music engine + weights with upstream's installer \
+            (https://github.com/ACE-Music/ACE-Music-V1-Flash#install), or point STUDIO_FLASH_PYTHON \
+            and STUDIO_FLASH_MODELS at a from-source install";
         let ace = acemusic_data_dir();
-        let python = match std::env::var("STUDIO_FLASH_PYTHON") {
+        let python = match std::env::var("STUDIO_FLASH_PYTHON").or_else(|_| std::env::var("ACEMUSIC_PYTHON")) {
             Ok(p) => PathBuf::from(p),
             Err(_) => find_runtime_python(&ace.join("runtime"))
-                .context("no acemusic runtime venv found; set STUDIO_FLASH_PYTHON")?,
+                .with_context(|| format!("no acemusic Python runtime in {}: {HOW}", ace.join("runtime").display()))?,
         };
         let models = std::env::var("STUDIO_FLASH_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| ace.join("models"));
         if !models.join("dit").join("config.json").is_file() {
-            bail!("Flash weights not found in {}; set STUDIO_FLASH_MODELS", models.display());
+            bail!("Flash weights not found in {}: {HOW}", models.display());
         }
-        let bits = if models.join("lm-int8").is_dir() { 8 } else { 4 };
-        Ok(Self {
+        let bits = match std::env::var("STUDIO_FLASH_BITS").ok().and_then(|b| b.parse().ok()) {
+            Some(b) => b,
+            None => lm_bits(&models),
+        };        Ok(Self {
             python,
             models,
             out: studio_core::paths::engine_dir(),
@@ -70,18 +77,37 @@ impl FlashConfig {
 /// On macOS `~/Library/Application Support/acemusic` is also tried.
 fn acemusic_data_dir() -> PathBuf {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if !cfg!(windows) {
-        if let Some(x) = std::env::var_os("XDG_DATA_HOME") {
-            candidates.push(PathBuf::from(x).join("acemusic"));
-        }
-        if let Some(b) = directories::BaseDirs::new() {
-            candidates.push(b.home_dir().join(".local/share/acemusic"));
-        }
+    if !cfg!(windows)
+        && let Some(x) = std::env::var_os("XDG_DATA_HOME")
+    {
+        candidates.push(PathBuf::from(x).join("acemusic"));
+    }
+    // acemusic's package install uses ~/.local/share/acemusic on every OS (also %USERPROFILE% on Windows).
+    if let Some(b) = directories::BaseDirs::new() {
+        candidates.push(b.home_dir().join(".local").join("share").join("acemusic"));
     }
     if let Some(d) = directories::ProjectDirs::from("", "", "acemusic") {
         candidates.push(d.data_local_dir().to_path_buf());
     }
     candidates.iter().find(|d| d.join("runtime").is_dir()).or(candidates.first()).cloned().unwrap_or_else(|| PathBuf::from("acemusic"))
+}
+
+/// LM precision matching the weights `acemusic download` fetched for this machine.
+fn lm_bits(models: &Path) -> u8 {
+    let has = |d: &str| models.join(d).is_dir();
+    if cfg!(target_os = "macos") {
+        // MLX quantises in memory from its own folders or the original checkpoint; 4 is its default.
+        return if has("lm-mlx-8bit") { 8 } else { 4 };
+    }
+    if has("lm-int8") {
+        8
+    } else if has("lm-int4") {
+        4
+    } else if has("lm") {
+        16
+    } else {
+        8
+    }
 }
 
 fn find_runtime_python(runtime: &Path) -> Option<PathBuf> {

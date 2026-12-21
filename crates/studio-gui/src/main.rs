@@ -177,8 +177,8 @@ impl State {
                 audio: src, duration_secs: dur, tracks: vec![], created_at: 1 },
         ];
         self.music_models = vec![
-            ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true },
-            ModelInfo { id: "other".into(), name: "Other model (not installed)".into(), available: false, loaded: false },
+            ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
+            ModelInfo { id: "other".into(), name: "Other model (not installed)".into(), available: false, loaded: false, note: None },
         ];
         self.model_sel = Some("ace-flash".into());
         self.jobs = vec![

@@ -39,10 +39,15 @@ pub trait MusicBackend: Send + Sync {
 
 /// Every model we know about, in picker order. The first available one is the default.
 pub fn catalog() -> Vec<Arc<dyn MusicBackend>> {
-    let base = FlashConfig::discover().ok();
+    let (base, why) = match FlashConfig::discover() {
+        Ok(c) => (Some(c), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
     let mut out: Vec<Arc<dyn MusicBackend>> = Vec::new();
     for variant in [AceVariant::Flash, AceVariant::Step15Turbo] {
-        out.push(Arc::new(AceEngineBackend::new(variant, base.clone())));
+        let mut b = AceEngineBackend::new(variant, base.clone());
+        b.missing = why.clone();
+        out.push(Arc::new(b));
     }
     out
 }
@@ -91,6 +96,8 @@ pub struct AceEngineBackend {
     engine: Mutex<Option<Arc<FlashEngine>>>,
     running: Mutex<Option<String>>,
     loaded: std::sync::atomic::AtomicBool,
+    /// Why the engine/weights were not found (shown to the user).
+    missing: Option<String>,
 }
 
 impl AceEngineBackend {
@@ -101,6 +108,7 @@ impl AceEngineBackend {
             engine: Mutex::new(None),
             running: Mutex::new(None),
             loaded: false.into(),
+            missing: None,
         }
     }
 
@@ -179,6 +187,11 @@ impl MusicBackend for AceEngineBackend {
             name: self.variant.name().into(),
             available,
             loaded: self.is_loaded(),
+            note: (!available).then(|| match (&self.missing, self.variant) {
+                (_, AceVariant::Step15Turbo) => "not wired up yet".to_string(),
+                (Some(why), _) => why.clone(),
+                (None, _) => "weights not found".to_string(),
+            }),
         }
     }
 

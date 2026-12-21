@@ -7,7 +7,8 @@
   Check UI changes headlessly (`--snap out.png`) before saying they work.
 - Never leave models on the GPU: after any test run that started the engine, check `nvidia-smi`
   and stop only the processes we started.
-- Dev engine: the official app's runtime venv and weights under `~/.local/share/acemusic/`. Don't modify them.
+- Dev engine: the `acemusic` runtime venv and weights under `~/.local/share/acemusic/` (upstream installer or app;
+  override with STUDIO_FLASH_PYTHON / ACEMUSIC_PYTHON, STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS). Don't modify them.
 - Never commit weights or audio (see `.gitignore`).
 - **When the user reports a problem, read the logs first** (each launch starts with a
   `===== … session start =====` line): `~/.local/share/studio/logs/gui.log` (every click, request,
