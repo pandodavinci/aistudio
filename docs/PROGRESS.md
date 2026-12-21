@@ -3,6 +3,7 @@
 Read this first when resuming. Update it and commit after every finished piece.
 
 ## Done
+- P5 GUI skeleton: crates/studio-gui (Rune): generate panel + model picker, sidebar (generations/projects/jobs), track lanes with waveforms/mute/solo/volume/seek, cpal mixer, status bar; `STUDIO_GUI_MOCK=<dir>` mock mode; snapshot-verified, server integration untested.
 - P2 separation worker: worker/stems.py (thedeep.flac 248 s -> 6 stems in 29 s wall incl. cold model download; peak VRAM +~1.0 GB; VRAM back to baseline)
 - Planning docs (FINDINGS, ARCHITECTURE, ROADMAP); two-step model: generate → import to tracks.
 

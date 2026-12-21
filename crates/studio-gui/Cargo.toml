@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+studio-core = { workspace = true }
+rune = { workspace = true, features = ["native-file-dialog"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hound = { workspace = true }
+cpal = "0.18"
+ureq = { version = "3", features = ["json"] }
+tungstenite = "0.30"
