@@ -41,7 +41,7 @@ It has three parts:
    screenshots.
 12. **CLI and REST API** for development.
 
-Details, code pointers and how each feature was verified: [docs/PROTOTYPE.md](docs/PROTOTYPE.md).
+Details, code pointers and how each feature was verified: [docs/FEATURES.md](docs/FEATURES.md).
 
 **Status: prototype.** It works end to end on Linux with an NVIDIA GPU. Windows and macOS have
 code paths but have never been run.
@@ -183,7 +183,7 @@ Read the logs first when something goes wrong.
   - Keep Unix and Windows code paths in sync.
   - Never commit audio or weights.
 - **Docs**:
-  - [docs/PROTOTYPE.md](docs/PROTOTYPE.md): features, verification, known gaps.
+  - [docs/FEATURES.md](docs/FEATURES.md): features, verification, known gaps.
   - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): design and platforms.
   - [docs/FINDINGS.md](docs/FINDINGS.md): what the model can do.
   - [docs/ROADMAP.md](docs/ROADMAP.md): the plan.

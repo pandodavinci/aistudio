@@ -78,7 +78,7 @@ Read this first when resuming. Update it and commit after every finished piece.
 
 ## Session end (2026-12-21)
 - Pushed to github.com/spacebench/aistudio (main). Name: **SpaceBench AI Studio**.
-- README for developers (any OS); `docs/PROTOTYPE.md` lists every feature + verification.
+- README for developers (any OS); `docs/FEATURES.md` lists every feature + verification.
 - Engine discovery works without any vendor app (upstream installer or from-source + HF weights);
   verified with an empty HOME. LM precision picked from the weights on disk.
 

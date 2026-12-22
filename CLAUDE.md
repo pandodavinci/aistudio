@@ -1,5 +1,7 @@
 # SpaceBench AI Studio: notes for Claude
 
+- **Keep `docs/FEATURES.md` current**: every feature added, changed or removed is updated there in the same commit
+  (what, where, how verified, what is not). Reviewers, including other models, rely on it. Plans go in ROADMAP.md only.
 - Read `docs/ARCHITECTURE.md` (decisions + engine gotchas) and `docs/ROADMAP.md` before coding.
 - Priority: a **working end-to-end prototype (server + MCP + GUI) fast**; polish later. Must stay portable to Linux **and** Windows
   (no Unix-only APIs outside `cfg(unix)` blocks; every process-kill path has a `cfg(windows)` twin).
