@@ -288,7 +288,9 @@ impl AppState {
                 if edit.name.is_none() || edit.notes.is_none() {
                     bail!("a new MIDI track needs a name and notes");
                 }
-                MidiTrack { id: new_id(), name: String::new(), program: 0, drums: false, notes: vec![], path: PathBuf::new(), mix: Default::default() }
+                // The built-in sounds unless a program is asked for: the same on every machine.
+                let (synth, kit) = if edit.program.is_some() { (None, None) } else { (Patch::preset("keys"), Some(DrumKit::default())) };
+                MidiTrack { id: new_id(), name: String::new(), program: 0, drums: false, synth, kit, notes: vec![], path: PathBuf::new(), mix: Default::default() }
             }
         };
         let mut taken: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| *n != new.name).collect();
@@ -667,11 +669,10 @@ impl AppState {
         let note = |n: studio_engine::transcribe::HeardNote| {
             Note { start: grid.at(n.start), duration: (n.end - n.start) * grid.bpm / 60.0, pitch: n.pitch, velocity: n.velocity }
         };
-        // General MIDI: fingered bass, voice, steel guitar, piano, strings.
-        let program = match track { "bass" => 33, "vocals" => 54, "guitar" => 25, "piano" => 0, _ => 48 };
+        let sound = match track { "bass" => "sub bass", "vocals" => "soft lead", "guitar" => "pluck", "piano" => "keys", _ => "strings" };
         let edit = MidiEdit {
             name: Some(format!("{track} notes")),
-            program: Some(program),
+            synth: Patch::preset(sound),
             notes: Some(heard.into_iter().map(note).collect()),
             ..Default::default()
         };
@@ -859,8 +860,16 @@ fn apply_midi_edit(track: &mut MidiTrack, edit: MidiEdit, taken: &[String]) -> R
             bail!("program must be 0-127 (General MIDI)");
         }
         track.program = p;
+        track.synth = None;
+        track.kit = None;
     }
     track.drums = edit.drums.unwrap_or(track.drums);
+    if let Some(p) = edit.synth {
+        track.synth = Some(p.clamped());
+    }
+    if let Some(k) = edit.kit {
+        track.kit = Some(k.checked().map_err(|e| anyhow::anyhow!(e))?);
+    }
     if let Some(new) = edit.notes {
         for n in &new {
             if !(n.start.is_finite() && n.duration.is_finite() && n.duration > 0.0 && n.pitch < 128 && (1..128).contains(&n.velocity)) {

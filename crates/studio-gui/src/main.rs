@@ -198,7 +198,7 @@ impl State {
             model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null, retake_of: None };
         // Notes to look at; their sound is the bass stem.
         let notes = (0..200).map(|i| Note { start: i as f64 * 2.0, duration: 1.5, pitch: 48 + (i * 7 % 24) as u8, velocity: 60 + (i % 60) as u8 }).collect();
-        let mock_midi = vec![MidiTrack { id: "mm".into(), name: "synth lead".into(), program: 80, drums: false, notes, path: dir.join("stems").join("bass.wav"), mix: Default::default() }];
+        let mock_midi = vec![MidiTrack { id: "mm".into(), name: "synth lead".into(), program: 80, drums: false, synth: None, kit: None, notes, path: dir.join("stems").join("bass.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
                 audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
@@ -1022,7 +1022,7 @@ mod tests {
             w.finalize().unwrap();
             dir.join(name)
         };
-        let midi = |path: &str| MidiTrack { id: "m".into(), name: "lead".into(), program: 80, drums: false,
+        let midi = |path: &str| MidiTrack { id: "m".into(), name: "lead".into(), program: 80, drums: false, synth: None, kit: None,
             notes: vec![Note { start: 0.0, duration: 1.0, pitch: 60, velocity: 100 }], path: wav(path), mix: Default::default() };
         let mut s = State::new();
         s.audio = Some(audio::Audio::silent());

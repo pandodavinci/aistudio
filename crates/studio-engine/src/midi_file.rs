@@ -72,6 +72,8 @@ mod tests {
             name: "Lead".into(),
             program: 80,
             drums: false,
+            synth: None,
+            kit: None,
             notes: vec![note(0.0, 60), note(1.0, 60)],
             path: Default::default(),
             mix: Default::default(),

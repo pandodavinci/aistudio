@@ -534,31 +534,19 @@ async fn beat_grids_are_measured_and_can_be_corrected() {
     assert_eq!(http(&state, "PATCH", &url, r#"{"beats": {"bpm": 0, "first": 0, "per_bar": 4}}"#).await.0, StatusCode::BAD_REQUEST);
 }
 
-/// The synth needs a SoundFont; machines without one skip these.
-fn no_soundfont() -> bool {
-    let none = studio_engine::synth::soundfont().is_none();
-    if none {
-        eprintln!("skipped: no SoundFont on this machine");
-    }
-    none
-}
-
 fn midi_files(id: &str) -> usize {
     std::fs::read_dir(data_dir().join("songs").join(id).join("midi")).map_or(0, |d| d.count())
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn midi_tracks_are_played_mixed_and_exported() {
-    if no_soundfont() {
-        return;
-    }
     let _one = ONE_AT_A_TIME.lock().await;
     let (state, _fake, id) = with_split_song().await;
     let url = format!("/api/songs/{id}");
     http(&state, "PATCH", &url, r#"{"beats": {"bpm": 240, "first": 0, "per_bar": 4}}"#).await;
 
     // A note from 0.25 s on (4 beats a second), named like a stem.
-    let new = r#"{"name": "drums", "program": 80, "notes": [{"start": 1, "duration": 0.5, "pitch": 69, "velocity": 110}]}"#;
+    let new = r#"{"name": "drums", "notes": [{"start": 1, "duration": 0.5, "pitch": 69, "velocity": 110}]}"#;
     let (code, song) = http(&state, "POST", &format!("{url}/midi"), new).await;
     assert_eq!(code, StatusCode::OK, "{song}");
     let track = &song["midi"][0];
@@ -611,9 +599,6 @@ async fn midi_tracks_are_played_mixed_and_exported() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unsplit_song_can_have_midi_tracks() {
-    if no_soundfont() {
-        return;
-    }
     let (state, fake) = server();
     fake.finish.store(true, SeqCst);
     let id = finished(&state, &state.submit(generate("x")).await.unwrap().id).await.song_id.unwrap();
@@ -627,4 +612,30 @@ async fn an_unsplit_song_can_have_midi_tracks() {
     let bad = MidiEdit { name: Some("bad".into()), notes: Some(vec![Note { duration: f64::NAN, ..note(0.0) }]), ..Default::default() };
     assert!(state.write_midi(&id, None, bad, None).await.is_err());
     assert_eq!(midi_files(&id), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sounds_are_editable() {
+    let (state, fake) = server();
+    fake.finish.store(true, SeqCst);
+    let id = finished(&state, &state.submit(generate("x")).await.unwrap().id).await.song_id.unwrap();
+    let url = format!("/api/songs/{id}/midi");
+    let song = |r: (StatusCode, serde_json::Value)| { assert_eq!(r.0, StatusCode::OK, "{}", r.1); r.1 };
+    let audio = |s: &serde_json::Value, i: usize| samples(Path::new(s["midi"][i]["path"].as_str().unwrap()));
+
+    let new = r#"{"name": "a", "synth": {"wave1": "square", "cutoff": 99999}, "notes": [{"start": 0, "duration": 0.5, "pitch": 60, "velocity": 100}]}"#;
+    let s = song(http(&state, "POST", &url, new).await);
+    assert_eq!((&s["midi"][0]["synth"]["wave1"], &s["midi"][0]["synth"]["cutoff"]), (&"square".into(), &16000.0.into()), "limited to what makes sense");
+    let bright = audio(&s, 0);
+    let s = song(http(&state, "PATCH", &format!("{url}/a"), r#"{"synth": {"wave1": "square", "cutoff": 200}}"#).await);
+    assert!(bright != audio(&s, 0));
+
+    let beat = r#"{"name": "beat", "drums": true, "notes": [{"start": 0, "duration": 0.1, "pitch": 36, "velocity": 100}]}"#;
+    let s = song(http(&state, "POST", &url, beat).await);
+    let plain = audio(&s, 1);
+    let s = song(http(&state, "PATCH", &format!("{url}/beat"), r#"{"kit": {"pieces": {"kick": {"tune": 7}}}}"#).await);
+    assert!(plain != audio(&s, 1));
+    for bad in [r#"{"kit": {"pieces": {"gong": {}}}}"#, r#"{"synth": {"cutof": 5}}"#] {
+        assert!(http(&state, "PATCH", &format!("{url}/beat"), bad).await.0.is_client_error(), "{bad}");
+    }
 }

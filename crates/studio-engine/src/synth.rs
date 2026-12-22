@@ -1,10 +1,12 @@
-//! The built-in synth: notes -> WAV, with a General MIDI SoundFont found on this machine.
+//! Plays a MIDI track into its WAV: with the built-in synth and drum machine (`studio-synth`), or
+//! with a General MIDI SoundFont if the track asks for one and this machine has it.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use studio_core::{Beats, MidiTrack, SAMPLE_RATE, paths};
+use studio_core::{Beats, MidiTrack, Patch, SAMPLE_RATE, paths};
+use studio_synth::Played;
 
 /// STUDIO_SOUNDFONT, else the largest `.sf2` in the data folder, else in the system's folders.
 pub fn soundfont() -> Option<PathBuf> {
@@ -25,12 +27,7 @@ pub fn soundfont() -> Option<PathBuf> {
 
 fn load() -> Result<Arc<SoundFont>> {
     static LOADED: Mutex<Option<(PathBuf, Arc<SoundFont>)>> = Mutex::new(None);
-    let Some(path) = soundfont() else {
-        bail!(
-            "no SoundFont to play notes with: put a General MIDI .sf2 file in {} (e.g. GeneralUser GS from schristiancollins.com; on Debian/Ubuntu: sudo apt install timgm6mb-soundfont)",
-            paths::soundfonts_dir().display()
-        );
-    };
+    let path = soundfont().context("no SoundFont")?;
     let mut loaded = LOADED.lock().unwrap();
     if let Some((from, font)) = &*loaded
         && *from == path
@@ -46,6 +43,31 @@ fn load() -> Result<Arc<SoundFont>> {
 
 /// Play `track` into a WAV of `secs` seconds, placed on the song's grid.
 pub fn render(track: &MidiTrack, grid: &Beats, secs: f64, wav: &Path) -> Result<()> {
+    let sampled = if track.drums { track.kit.is_none() } else { track.synth.is_none() } && soundfont().is_some();
+    let audio = if sampled { sampled_audio(track, grid, secs)? } else { built_in(track, grid, secs) };
+    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut out = hound::WavWriter::create(wav, spec).with_context(|| wav.display().to_string())?;
+    for s in audio.iter().flatten() {
+        out.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
+    }
+    Ok(out.finalize()?)
+}
+
+fn built_in(track: &MidiTrack, grid: &Beats, secs: f64) -> Vec<[f32; 2]> {
+    let notes: Vec<Played> = track
+        .notes
+        .iter()
+        .map(|n| Played { start: grid.secs(n.start), end: grid.secs(n.start + n.duration), pitch: n.pitch, velocity: n.velocity })
+        .collect();
+    if track.drums {
+        studio_synth::drums(&notes, &track.kit.clone().unwrap_or_default(), secs)
+    } else {
+        let patch = track.synth.clone().unwrap_or_else(|| Patch::for_program(track.program));
+        studio_synth::synth(&notes, &patch, 60.0 / grid.bpm, secs)
+    }
+}
+
+fn sampled_audio(track: &MidiTrack, grid: &Beats, secs: f64) -> Result<Vec<[f32; 2]>> {
     let mut synth = Synthesizer::new(&load()?, &SynthesizerSettings::new(SAMPLE_RATE as i32)).context("synth")?;
     // About as loud as a separated stem.
     synth.set_master_volume(1.0);
@@ -73,12 +95,5 @@ pub fn render(track: &MidiTrack, grid: &Beats, secs: f64, wav: &Path) -> Result<
     }
     synth.render(&mut left[done..], &mut right[done..]);
 
-    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut out = hound::WavWriter::create(wav, spec).with_context(|| wav.display().to_string())?;
-    for (l, r) in left.iter().zip(&right) {
-        for s in [l, r] {
-            out.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
-        }
-    }
-    Ok(out.finalize()?)
+    Ok(left.into_iter().zip(right).map(|(l, r)| [l, r]).collect())
 }

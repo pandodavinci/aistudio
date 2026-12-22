@@ -125,10 +125,10 @@ pub struct CreateMidiArgs {
     pub song_id: String,
     /// e.g. "synth lead".
     pub name: String,
-    /// General MIDI program 0-127 (0 piano, 25 steel guitar, 33 bass, 48 strings, 80 square lead, 89 warm pad…).
+    /// A preset of the built-in synth, or of the drum machine for drums (names in list_sounds). Refine it with set_sound.
     #[serde(default)]
-    pub program: Option<u8>,
-    /// true: a drum kit; pitches are 36 kick, 38 snare, 42 closed hat, 46 open hat, 49 crash…
+    pub sound: Option<String>,
+    /// true: a drum part; pitches are 36 kick, 38 snare, 39 clap, 42 closed hat, 46 open hat, 45/47/50 toms, 49 crash, 51 ride.
     #[serde(default)]
     pub drums: Option<bool>,
     /// Each [start_beat, duration_beats, pitch, velocity]. Beat 0 is the first bar line; pitch 60 is middle C; velocity 1-127 may be left out (100).
@@ -151,9 +151,23 @@ pub struct EditMidiArgs {
     #[serde(default)]
     pub transpose: Option<i32>,
     #[serde(default)]
-    pub program: Option<u8>,
-    #[serde(default)]
     pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SoundArgs {
+    pub song_id: String,
+    /// Name or id of the MIDI track.
+    pub track: String,
+    /// Start from this preset (see list_sounds). Without it, from the current sound.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Parameters to change, e.g. {"cutoff": 800, "wave1": "square"}; for drums {"punch": 0.8, "pieces": {"kick": {"tune": -2}}}.
+    #[serde(default)]
+    pub change: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Instead: a General MIDI program (0-127) from a SoundFont, if the machine has one.
+    #[serde(default)]
+    pub program: Option<u8>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -201,10 +215,43 @@ fn notes(rows: Vec<Vec<f64>>) -> Result<Vec<Note>, String> {
     rows.into_iter().map(note).collect()
 }
 
+fn preset(edit: &mut MidiEdit, drums: bool, name: &str) -> Result<(), String> {
+    let known = if drums {
+        edit.kit = DrumKit::preset(name);
+        edit.kit.is_some()
+    } else {
+        edit.synth = Patch::preset(name);
+        edit.synth.is_some()
+    };
+    if known { Ok(()) } else { Err(format!("no {} preset {name:?}: see list_sounds", if drums { "drum" } else { "synth" })) }
+}
+
+/// Merge parameters into the edit's sound; drum pieces are merged one by one.
+fn change_sound(edit: &mut MidiEdit, change: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    fn merge(into: &mut serde_json::Value, from: serde_json::Value) {
+        match (into, from) {
+            (serde_json::Value::Object(into), serde_json::Value::Object(from)) => {
+                for (k, v) in from {
+                    merge(into.entry(k).or_insert(serde_json::Value::Null), v);
+                }
+            }
+            (into, from) => *into = from,
+        }
+    }
+    let mut sound = match &edit.kit { Some(k) => json!(k), None => json!(edit.synth) };
+    merge(&mut sound, change.into());
+    if edit.kit.is_some() {
+        edit.kit = Some(serde_json::from_value(sound).map_err(|e| e.to_string())?);
+    } else {
+        edit.synth = Some(serde_json::from_value(sound).map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
 /// A MIDI track without its notes.
 fn midi_summary(song: &Song, id: &str) -> serde_json::Value {
     let Some(m) = song.midi.iter().find(|m| m.id == id) else { return json!(null) };
-    json!({"song_id": song.id, "id": m.id, "track": m.name, "program": m.program, "drums": m.drums, "note_count": m.notes.len(), "grid": song.grid()})
+    json!({"song_id": song.id, "id": m.id, "track": m.name, "drums": m.drums, "sound": if m.drums { json!(m.kit) } else { json!(m.synth) }, "note_count": m.notes.len(), "grid": song.grid()})
 }
 
 #[derive(Clone)]
@@ -280,22 +327,73 @@ impl StudioMcp {
         out.to_string()
     }
 
-    #[tool(description = "Compose a new MIDI track for a song: a bassline, counter-melody, pad, arpeggio, drum part… It plays in time with the song through a General MIDI synth, and the user sees and hears it live. Look at the grid and key first (list_songs, or get_midi_track of an extracted stem).")]
+    #[tool(description = "Compose a new MIDI track for a song: a bassline, counter-melody, pad, arpeggio, drum part… It plays in time with the song through the built-in synth or drum machine, and the user sees and hears it live. Look at the grid and key first (list_songs, or get_midi_track of an extracted stem).")]
     async fn create_midi_track(&self, Parameters(a): Parameters<CreateMidiArgs>) -> String {
         let notes = match notes(a.notes) { Ok(n) => n, Err(e) => return err(e) };
-        let edit = MidiEdit { name: Some(a.name), program: a.program, drums: a.drums, notes: Some(notes), ..Default::default() };
+        let mut edit = MidiEdit { name: Some(a.name), drums: a.drums, notes: Some(notes), ..Default::default() };
+        if let Some(sound) = &a.sound
+            && let Err(e) = preset(&mut edit, a.drums == Some(true), sound)
+        {
+            return err(e);
+        }
         match self.state.write_midi(&a.song_id, None, edit, None).await {
             Ok((song, id)) => text(midi_summary(&song, &id)),
             Err(e) => err(format!("{e:#}")),
         }
     }
 
-    #[tool(description = "Change a MIDI track: rewrite all or some bars, transpose, change the instrument or name. Use set_mix for its volume.")]
+    #[tool(description = "Change a MIDI track: rewrite all or some bars, transpose, rename. Use set_sound for its sound and set_mix for its volume.")]
     async fn edit_midi_track(&self, Parameters(a): Parameters<EditMidiArgs>) -> String {
         let notes = match a.notes.map(notes).transpose() { Ok(n) => n, Err(e) => return err(e) };
         let range = (a.from_beat.is_some() || a.to_beat.is_some()).then(|| [a.from_beat.unwrap_or(f64::MIN), a.to_beat.unwrap_or(f64::MAX)]);
-        let edit = MidiEdit { name: a.name, program: a.program, notes, range, transpose: a.transpose, ..Default::default() };
+        let edit = MidiEdit { name: a.name, notes, range, transpose: a.transpose, ..Default::default() };
         match self.state.write_midi(&a.song_id, Some(&a.track), edit, None).await {
+            Ok((song, id)) => text(midi_summary(&song, &id)),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "The built-in synth and drum machine: every parameter with its range and meaning, and the presets.")]
+    async fn list_sounds(&self) -> String {
+        fn table<T>(params: &[sound::Param<T>]) -> Vec<serde_json::Value> {
+            params.iter().map(|p| json!([p.key, p.min, p.max, p.help])).collect()
+        }
+        let names = |v: Vec<&str>| v.join(", ");
+        json!({
+            "synth": {
+                "presets": names(Patch::presets().iter().map(|p| p.0).collect()),
+                "wave1, wave2": names(Wave::ALL.map(Wave::name).to_vec()),
+                "params [name, min, max, meaning]": table(Patch::PARAMS),
+            },
+            "drums": {
+                "presets": names(DrumKit::presets().iter().map(|p| p.0).collect()),
+                "params [name, min, max, meaning]": table(DrumKit::PARAMS),
+                "pieces [pitch, name]": sound::DRUM_PIECES,
+                "params of each piece": table(DrumPiece::PARAMS),
+            },
+        })
+        .to_string()
+    }
+
+    #[tool(description = "Design the sound of a MIDI track: pick a preset and/or change parameters of the built-in synth or drum machine (see list_sounds). The user hears it at once. Returns the full sound.")]
+    async fn set_sound(&self, Parameters(a): Parameters<SoundArgs>) -> String {
+        let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
+        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else { return err("no such MIDI track") };
+        let mut edit = MidiEdit { program: a.program, ..Default::default() };
+        if a.program.is_none() {
+            if m.drums { edit.kit = Some(m.kit.clone().unwrap_or_default()) } else { edit.synth = Some(m.synth.clone().unwrap_or_else(|| Patch::for_program(m.program))) }
+            if let Some(name) = &a.preset
+                && let Err(e) = preset(&mut edit, m.drums, name)
+            {
+                return err(e);
+            }
+            if let Some(change) = a.change
+                && let Err(e) = change_sound(&mut edit, change)
+            {
+                return err(e);
+            }
+        }
+        match self.state.write_midi(&a.song_id, Some(&m.id), edit, None).await {
             Ok((song, id)) => text(midi_summary(&song, &id)),
             Err(e) => err(format!("{e:#}")),
         }
@@ -433,4 +531,21 @@ pub fn routes(state: Shared) -> axum::Router<Shared> {
         StreamableHttpServerConfig::default(),
     );
     axum::Router::new().route_service("/mcp", service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sound_changes_merge() {
+        let change = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let mut e = MidiEdit { kit: DrumKit::preset("808"), ..Default::default() };
+        change_sound(&mut e, change(json!({"drive": 0.9, "pieces": {"kick": {"tune": 1}, "clap": {"level": 0.5}}}))).unwrap();
+        let k = e.kit.unwrap();
+        assert_eq!((k.drive, k.piece("kick").tune, k.piece("kick").decay, k.piece("clap").level), (0.9, 1.0, 2.8, 0.5));
+        let mut e = MidiEdit { synth: Patch::preset("lead"), ..Default::default() };
+        assert!(change_sound(&mut e, change(json!({"cutof": 1}))).unwrap_err().contains("cutof"));
+        assert!(change_sound(&mut e, change(json!({"wave1": "banana"}))).is_err());
+    }
 }

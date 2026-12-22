@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub mod paths;
+pub mod sound;
+pub use sound::{DrumKit, DrumPiece, Patch, Wave};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Loops blend their last moments into what precedes their start, in the player and in exports.
@@ -218,6 +220,13 @@ pub struct MidiTrack {
     /// Pitches are drums of the General MIDI kit (36 kick, 38 snare, 42 hat…).
     #[serde(default)]
     pub drums: bool,
+    /// The built-in synth's sound. None: `program` from a SoundFont, or the nearest built-in
+    /// sound on a machine without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synth: Option<Patch>,
+    /// The same for drums: the drum machine's sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<DrumKit>,
     pub notes: Vec<Note>,
     /// The rendered WAV, as long as the song. A new file after every change.
     pub path: PathBuf,
@@ -231,8 +240,11 @@ pub struct MidiTrack {
 #[serde(default)]
 pub struct MidiEdit {
     pub name: Option<String>,
+    /// Play this General MIDI program from a SoundFont instead of the built-in synth.
     pub program: Option<u8>,
     pub drums: Option<bool>,
+    pub synth: Option<Patch>,
+    pub kit: Option<DrumKit>,
     pub notes: Option<Vec<Note>>,
     /// With `notes`: replace only the notes that start in this range of beats, [from, to).
     pub range: Option<[f64; 2]>,
