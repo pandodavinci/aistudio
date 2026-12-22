@@ -2,7 +2,7 @@
 
 The notes shown on the Releases page.
 
-## Unreleased
+## 0.1.1 (2026-12-22)
 
 - Playback: no bursts from muted tracks, the same sound on every audio device, loops up to the very end of a song.
 - Changes that could not be saved are kept and sent again.
