@@ -85,6 +85,7 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `extract_midi` | a stem's notes as a MIDI track → `job_id` |
 | `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track` | compose; notes are `[start_beat, duration, pitch, velocity]` |
 | `list_sounds`, `set_sound` | presets and parameters of the synth and drum machine; design a track's sound |
+| `set_effects` | EQ, compressor, warmth, width, echo, reverb on any track |
 | `set_mix` | one track's volume, pan, mute, solo; live in the GUI |
 | `rename_song`, `cancel_job` | as named (deleting is left to the user, in the GUI) |
 | `unload_models` | free the GPU now |
@@ -155,6 +156,9 @@ exports the original file, not the sum of the stems.
   table, and its use in `studio-synth`. Rendering is deterministic: no files, no OS audio features.
 - **The editor owns its copy** while something is unsaved or being saved (one save at a time); otherwise it
   shows what the server says, so an agent's changes appear.
+- **Effects are part of a track's mix** (`TrackMix::fx`), so saving, undo, agents and export get them for free.
+  `chain.rs` works sample by sample: the audio callback runs it live, the export and `listen` run the same code
+  over the file. The callback only ever tries its lock, and nothing is allocated there.
 - **Loops** blend their last 10 ms into what precedes their start, in the player and in `encode.rs` alike.
 - **Retake:** `retake.npz` (the engine's checkpoint) and `retake.json` (its options) sit next to
   `audio.wav`; the raw audio the engine wants is rebuilt from the WAV.

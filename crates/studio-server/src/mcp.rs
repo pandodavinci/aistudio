@@ -45,7 +45,13 @@ triangle or sine waves, a little sub. Brighter, clearer = higher cutoff. Fatter,
 chorus. Punchier, snappier = short attack, more sweep with a short sweep_time, less sustain; drums: punch up, \
 decay down. Softer = longer attack, lower cutoff, lower velocity. Dirtier, aggressive = drive, resonance. Dreamy, \
 far away = reverb, delay, longer release, lower volume. Dry, close = no reverb or delay. Metallic, glassy = fm. \
-Retro game = square waves, no effects (preset chip). Heavier kick = tune down, decay up. Change two or three \
+Retro game = square waves, no effects (preset chip). Heavier kick = tune down, decay up. \n\n\
+RECORDED TRACKS (vocals, guitar, original drums): their notes can't be changed, but their sound can, with \
+set_effects. Warmer voice = low +3..5, high -4..-6, warmth 0.3-0.5. Clearer = mid +3 at 3000-4000 Hz, high up, \
+low_cut 100. Muddy = mid -3 at 300, low_cut up. Harsh = mid -3 at 3000. More present, steady = compressor \
+(threshold -24, ratio 3). Punchier drums = compressor (threshold -22, ratio 4) with slow attack (35), fast release (60). Closer = compressor, \
+less reverb. Farther = reverb, less high. Bigger = width 1.3, reverb. The same effects work on synth tracks. A \
+track that disappears behind another: cut the other one where they meet, or lower it. Change two or three \
 things, clearly enough to be heard, rather than everything a little.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -106,6 +112,28 @@ pub struct ShowArgs {
     /// With its sound panel.
     #[serde(default)]
     pub sound: bool,
+    /// Instead of the notes, open the effects of that track: any track, stems too.
+    #[serde(default)]
+    pub effects: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EffectArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Any track: a stem ("vocals", "drums"…), a MIDI track, or "audio" for a song that is not split. Left out: the one open in the app.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// Start from this preset (list_sounds, effects). Without it, from the effects it has.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Take all effects off first.
+    #[serde(default)]
+    pub reset: bool,
+    /// Numbers to change, e.g. {"low": 3, "high": -2, "warmth": 0.3}.
+    #[serde(default)]
+    pub change: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -518,6 +546,18 @@ impl StudioMcp {
         found.with_context(|| format!("no MIDI track {w:?}; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()))
     }
 
+    /// Any track meant: by name (a MIDI track also by id), or the one open in the app.
+    fn any_track(&self, song: &Song, which: &Option<String>) -> anyhow::Result<String> {
+        let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
+        let w = which.clone().or(open).context("which track? None is open in the app")?;
+        let w = song.midi.iter().find(|m| m.id == w).map_or(w, |m| m.name.clone());
+        let names: Vec<String> = song.layers().into_iter().map(|l| l.name).collect();
+        if !names.contains(&w) {
+            bail!("no track {w:?}; there are {names:?}");
+        }
+        Ok(w)
+    }
+
     /// Change a MIDI track, remember how to undo it, and describe the track.
     async fn write(&self, before: &Song, track: Option<&str>, edit: MidiEdit, what: String) -> anyhow::Result<serde_json::Value> {
         let (after, id) = self.state.write_midi(&before.id, track, edit, None).await?;
@@ -536,7 +576,10 @@ impl StudioMcp {
             "playing": v.playing, "position": bar_beat(&song, v.position), "position_secs": (v.position * 100.0).round() / 100.0,
             "hearing": if v.original { "the untouched original" } else { "the mix" },
             "loop": v.loop_range.map(|(a, b)| json!({"from": bar_beat(&song, a + 0.01), "secs": [a, b]})),
-            "open_track": track.map(|m| json!({"track": m.name, "drums": m.drums, "note_count": m.notes.len()})),
+            "open_track": v.track.as_ref().map(|name| match track {
+                Some(m) => json!({"track": m.name, "drums": m.drums, "note_count": m.notes.len()}),
+                None => json!({"track": name, "kind": "recorded audio, its effects are open"}),
+            }),
             "selected_note [start_beat, duration, pitch, velocity]": v.note.map(|n| json!([n.start, n.duration, n.pitch, n.velocity])),
             "selected_drum": v.piece.filter(|_| track.is_some_and(|m| m.drums)),
             "bars_shown_in_editor": v.bars,
@@ -562,9 +605,14 @@ impl StudioMcp {
     #[tool(description = "Show a song in the app, and optionally open one of its MIDI tracks in the editor. Opens the app if it is closed.")]
     async fn show(&self, Parameters(a): Parameters<ShowArgs>) -> String {
         let song = ok!(self.song(&a.song_id).await);
-        let track = match &a.track { Some(_) => Some(ok!(self.midi(&song, &a.track)).clone()), None => None };
-        let show = AppCommand::Show { song_id: song.id.clone(), track: track.as_ref().map(|t| t.id.clone()), sound: a.sound };
-        let done = |v: &View| v.song_id.as_ref() == Some(&song.id) && track.as_ref().is_none_or(|t| v.track.as_ref() == Some(&t.name));
+        // (what to open, how the view will call it)
+        let track = match &a.track {
+            None => None,
+            Some(_) if a.effects => { let n = ok!(self.any_track(&song, &a.track)); Some((n.clone(), n)) }
+            Some(_) => { let m = ok!(self.midi(&song, &a.track)); Some((m.id.clone(), m.name.clone())) }
+        };
+        let show = AppCommand::Show { song_id: song.id.clone(), track: track.as_ref().map(|t| t.0.clone()), sound: a.sound, effects: a.effects };
+        let done = |v: &View| v.song_id.as_ref() == Some(&song.id) && track.as_ref().is_none_or(|t| v.track.as_ref() == Some(&t.1));
         text(self.view_text(ok!(self.state.steer(vec![show], done).await)).await)
     }
 
@@ -644,6 +692,26 @@ impl StudioMcp {
         let mut out = ok!(self.write(&song, found.as_ref().map(|m| m.id.as_str()), edit, what).await);
         out.as_object_mut().unwrap().remove("sound");
         text(out)
+    }
+
+    #[tool(description = "Put effects on any track, recorded or synth: equalizer, compressor, warmth, stereo width, echo in time, reverb. This is how to change the sound of recorded tracks (warmer vocals, punchier drums). Only the given numbers change. Heard at once. Returns the effects.")]
+    async fn set_effects(&self, Parameters(a): Parameters<EffectArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let track = ok!(self.any_track(&song, &a.track));
+        let now = song.layers().into_iter().find(|l| l.name == track).map(|l| l.mix.fx).unwrap_or_default();
+        let mut fx = if a.reset { Fx::default() } else { now };
+        if let Some(p) = &a.preset {
+            fx = ok!(Fx::preset(p).with_context(|| format!("no effect preset {p:?}: there are {:?}", Fx::presets().iter().map(|p| p.0).collect::<Vec<_>>())));
+        }
+        if let Some(change) = a.change {
+            let mut v = json!(fx);
+            v.as_object_mut().unwrap().extend(change);
+            fx = ok!(serde_json::from_value(v));
+        }
+        let after = ok!(self.state.edit_track_mix(&song.id, &track, |m| m.fx = fx).await);
+        self.state.agent_changed(&song, &after, &format!("effects of {track}"));
+        let fx = after.layers().into_iter().find(|l| l.name == track).map(|l| l.mix.fx).unwrap_or_default();
+        text(json!({"track": track, "effects": short(json!(fx)), "heard": fx.is_heard()}))
     }
 
     #[tool(description = "Undo your last change (notes, sound, mix, title, tempo). What the user did since stays.")]
@@ -761,7 +829,7 @@ impl StudioMcp {
         text(ok!(self.write(&song, Some(&m.id), edit, format!("notes of {}", m.name)).await))
     }
 
-    #[tool(description = "The built-in synth and drum machine: every parameter with its range and meaning, and the presets.")]
+    #[tool(description = "The built-in synth, drum machine and effects: every parameter with its range and meaning, and the presets.")]
     async fn list_sounds(&self) -> String {
         fn table<T>(params: &[sound::Param<T>]) -> Vec<serde_json::Value> {
             params.iter().map(|p| json!([p.key, p.min, p.max, p.help])).collect()
@@ -778,6 +846,10 @@ impl StudioMcp {
                 "params [name, min, max, meaning]": table(DrumKit::PARAMS),
                 "pieces [pitch, name]": sound::DRUM_PIECES,
                 "params of each piece": table(DrumPiece::PARAMS),
+            },
+            "effects (any track, set_effects)": {
+                "presets": names(Fx::presets().iter().map(|p| p.0).collect()),
+                "params [name, min, max, meaning]": table(Fx::PARAMS),
             },
         })
         .to_string()
@@ -906,11 +978,10 @@ impl StudioMcp {
             let edit = SongEdit { mix: Some(mix.collect()), ..Default::default() };
             ok!(self.state.edit_song(&before.id, edit).await);
         }
-        let open = self.state.view().and_then(|v| v.track);
-        let track = match a.track.or(open) {
-            Some(t) => before.midi.iter().find(|m| m.id == t).map_or(t, |m| m.name.clone()),
-            None if a.reset_all => before.layers()[0].name.clone(),
-            None => return err("which track?"),
+        let track = match self.any_track(&before, &a.track) {
+            Ok(t) => t,
+            Err(_) if a.reset_all && a.track.is_none() => before.layers()[0].name.clone(),
+            Err(e) => return problem(e),
         };
         let after = ok!(self.state.edit_track_mix(&before.id, &track, change).await);
         self.state.agent_changed(&before, &after, &if a.reset_all { "mix".into() } else { format!("mix of {track}") });

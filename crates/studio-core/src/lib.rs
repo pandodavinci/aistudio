@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub mod beat;
 pub mod paths;
 pub mod sound;
-pub use sound::{DrumKit, DrumPiece, Patch, Wave};
+pub use sound::{DrumKit, DrumPiece, Fx, Patch, Wave};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Loops blend their last moments into what precedes their start, in the player and in exports.
@@ -171,19 +171,26 @@ pub struct TrackMix {
     pub mute: bool,
     /// When any track is solo, only solo tracks are heard.
     pub solo: bool,
+    /// Effects, before volume and pan.
+    #[serde(skip_serializing_if = "is_default")]
+    pub fx: Fx,
+}
+
+fn is_default(fx: &Fx) -> bool {
+    *fx == Fx::default()
 }
 
 impl TrackMix {
     pub const MAX_VOLUME: f32 = 1.5;
 
     pub fn clamped(self) -> Self {
-        Self { volume: self.volume.clamp(0.0, Self::MAX_VOLUME), pan: self.pan.clamp(-1.0, 1.0), ..self }
+        Self { volume: self.volume.clamp(0.0, Self::MAX_VOLUME), pan: self.pan.clamp(-1.0, 1.0), fx: self.fx.clamped(), ..self }
     }
 }
 
 impl Default for TrackMix {
     fn default() -> Self {
-        Self { volume: 1.0, pan: 0.0, mute: false, solo: false }
+        Self { volume: 1.0, pan: 0.0, mute: false, solo: false, fx: Fx::default() }
     }
 }
 
@@ -472,7 +479,7 @@ pub struct View {
     pub loop_range: Option<(f64, f64)>,
     /// The untouched original is heard instead of the mix.
     pub original: bool,
-    /// The MIDI track open in the editor.
+    /// The track being worked on: a MIDI track open in the editor, or any whose effects are open.
     pub track: Option<String>,
     /// The note selected there.
     pub note: Option<Note>,
@@ -486,8 +493,9 @@ pub struct View {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum AppCommand {
-    /// Show a song, and the editor of one of its MIDI tracks (`sound`: with the sound panel).
-    Show { song_id: String, track: Option<String>, #[serde(default)] sound: bool },
+    /// Show a song, and the editor of one of its MIDI tracks (`sound`: with the sound panel), or
+    /// the effects of any track.
+    Show { song_id: String, track: Option<String>, #[serde(default)] sound: bool, #[serde(default)] effects: bool },
     /// Play a song, from a moment (seconds) or where it is. `original`: None = leave the switch as it is.
     Play { song_id: String, from: Option<f64>, original: Option<bool> },
     Pause,

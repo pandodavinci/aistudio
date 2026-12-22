@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use studio_core::*;
 use studio_engine::{CancellationToken, Cancelled, MusicBackend};
 use studio_engine::backend::Retake;
-use studio_engine::encode::Part;
+use studio_engine::encode::{Part, Source};
 use studio_engine::stems::AUDIO_FILE;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
@@ -904,7 +904,7 @@ impl AppState {
         // An unchanged mix is the original, which sounds better than the sum of its parts.
         let mixdown = (song.is_mixed() && !req.original).then(|| {
             let gains = mix_gains(&layers.iter().map(|l| l.mix).collect::<Vec<_>>());
-            layers.iter().map(|l| l.path.clone()).zip(gains).collect::<Vec<_>>()
+            layers.iter().zip(gains).map(|(l, gains)| Source { path: l.path.clone(), fx: l.mix.fx, gains }).collect::<Vec<_>>()
         });
         let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         if req.mix {
@@ -919,9 +919,10 @@ impl AppState {
         }
         std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
         tracing::info!("export {} as {ext}: {} files -> {}", song.id, jobs.len(), req.dest_dir.display());
+        let (beat, original) = (60.0 / song.grid().bpm, req.original);
         let (format, title, started) = (req.format, song.title.clone(), std::time::Instant::now());
         let mut written = tokio::task::spawn_blocking(move || {
-            let mixdown = &mixdown;
+            let (mixdown, layers) = (&mixdown, &layers);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs
                     .iter()
@@ -930,8 +931,15 @@ impl AppState {
                         scope.spawn(move || {
                             let tags = studio_engine::encode::Tags { title: &title, comment: "made with studio" };
                             match &mixdown {
-                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, dst, format, &tags, part),
-                                _ => studio_engine::encode::encode(src, dst, format, &tags, part),
+                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, beat, dst, format, &tags, part),
+                                _ => match layers.iter().find(|l| l.name == *name && l.mix.fx.is_heard() && !original) {
+                                    // A track alone: with its effects, at its own level.
+                                    Some(l) => {
+                                        let alone = Source { path: src.clone(), fx: l.mix.fx, gains: [1.0; 2] };
+                                        studio_engine::encode::encode_mix(&[alone], beat, dst, format, &tags, part)
+                                    }
+                                    None => studio_engine::encode::encode(src, dst, format, &tags, part),
+                                },
                             }
                             .map(|_| dst.clone())
                         })

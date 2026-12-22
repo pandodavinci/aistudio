@@ -292,6 +292,7 @@ pub fn preview(e: &Editor, pitch: u8, velocity: u8) -> impl FnOnce() -> Vec<i16>
 impl State {
     pub fn open_editor(&mut self, midi_id: &str, sound: bool) {
         self.close_editor();
+        self.close_effects();
         let at = self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs());
         let Some(song) = self.song() else { return };
         let Some(m) = song.midi.iter().find(|m| m.id == midi_id) else { return };
@@ -507,6 +508,15 @@ fn drawing(e: &Editor, rows: f32, h: f32, color: Color) -> El {
 
 /// A labelled slider for one number of a sound.
 fn knob<T>(key: String, p: &'static Param<T>, value: f32, set: impl Fn(&mut Editor, f32) + 'static) -> El {
+    knob_with(key, p, value, move |s, v, done| s.edit(|e| {
+        set(e, v);
+        e.sound_changed = true;
+        if done { e.audition = Some(e.sample_note()); }
+    }))
+}
+
+/// The same for anything: `on` gets the value and whether the drag is over.
+pub fn knob_with<T>(key: String, p: &'static Param<T>, value: f32, on: impl Fn(&mut State, f32, bool) + 'static) -> El {
     const W: f32 = 116.0;
     let t = tok::theme(true);
     let shown = if value.abs() >= 100.0 { format!("{value:.0}") } else if value.abs() >= 10.0 { format!("{value:.1}") } else { format!("{value:.2}") };
@@ -515,12 +525,7 @@ fn knob<T>(key: String, p: &'static Param<T>, value: f32, set: impl Fn(&mut Edit
         .child(el().key(key).label(p.help.to_string()).w(W).h(12.0).radius(3.0).fill(t.control_off).cursor(rune::Cursor::Pointer)
             .child(el().w(W * p.position(value)).h(12.0).radius(3.0).fill(tok::accent(0, true)))
             .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
-                let (v, done) = (p.value(d.x / d.w.max(1.0)), d.phase == Phase::Up);
-                s.edit(|e| {
-                    set(e, v);
-                    e.sound_changed = true;
-                    if done { e.audition = Some(e.sample_note()); }
-                });
+                on(s, p.value(d.x / d.w.max(1.0)), d.phase == Phase::Up);
             }))
 }
 

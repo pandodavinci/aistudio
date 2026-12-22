@@ -12,7 +12,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | GET | `/api/health` | → `{"ok": true, "soundfont": bool}` (can play General MIDI programs) |
 | GET | `/api/songs` | → `[Song]` newest first |
 | GET | `/api/songs/{id}` | → `Song` |
-| PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "beats"?: {"bpm", "first", "per_bar"}, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo"}}}` → `Song`. A given track's mix is replaced whole |
+| PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "beats"?: {"bpm", "first", "per_bar"}, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo", "fx"?: `Fx`}}}` → `Song`. A given track's mix is replaced whole |
 | DELETE | `/api/songs/{id}` | → `{"deleted": id}`. Files too, for good. 409 while it is being split |
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued). `then_split: true` chains a split |
 | POST | `/api/import` | `{"path": "/abs/file.flac", "split": true}` → `Job` (queued) |

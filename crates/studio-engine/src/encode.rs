@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-use studio_core::ExportFormat;
+use studio_core::{ExportFormat, Fx};
 
 /// Tags written where the format supports them (MP3 for now).
 pub struct Tags<'a> {
@@ -67,25 +67,35 @@ fn cut_loop(samples: &[i16], channels: usize, rate: u32, range: [f64; 2]) -> Res
     Ok(out)
 }
 
-/// Mix stereo WAVs of the same rate, each with its [left, right] gain, into one file.
-pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
-    let mut sum: Vec<f32> = Vec::new();
+/// A track of a mix: its file, effects and [left, right] gain.
+pub struct Source {
+    pub path: PathBuf,
+    pub fx: Fx,
+    pub gains: [f32; 2],
+}
+
+/// Mix stereo WAVs of the same rate into one file, as the player does. `beat`: seconds, for echoes.
+pub fn encode_mix(sources: &[Source], beat: f64, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
+    let mut sum: Vec<[f32; 2]> = Vec::new();
     let mut rate = studio_core::SAMPLE_RATE;
-    for (src, gains) in sources.iter().filter(|(_, g)| *g != [0.0, 0.0]) {
-        let (samples, channels, r) = read_i16(src)?;
+    for s in sources.iter().filter(|s| s.gains != [0.0, 0.0]) {
+        let (samples, channels, r) = read_i16(&s.path)?;
         if channels != 2 {
-            bail!("{} is not stereo", src.display());
+            bail!("{} is not stereo", s.path.display());
         }
         rate = r;
-        sum.resize(sum.len().max(samples.len()), 0.0);
-        for (i, s) in samples.iter().enumerate() {
-            sum[i] += *s as f32 * gains[i % 2];
+        let mut audio: Vec<[f32; 2]> = samples.chunks_exact(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect();
+        studio_synth::chain::apply(&mut audio, &s.fx, beat);
+        sum.resize(sum.len().max(audio.len()), [0.0; 2]);
+        for (out, f) in sum.iter_mut().zip(&audio) {
+            out[0] += f[0] * s.gains[0];
+            out[1] += f[1] * s.gains[1];
         }
     }
     if sum.is_empty() {
         bail!("nothing to hear in the mix: every track is muted or at zero volume");
     }
-    let samples: Vec<i16> = sum.into_iter().map(|s| s.round() as i16).collect(); // `as` clips, like the player
+    let samples: Vec<i16> = sum.iter().flatten().map(|s| (s * 32768.0).round() as i16).collect(); // `as` clips, like the player
     let samples = part.of(samples, 2, rate)?;
     write(&samples, 2, rate, dst, format, tags)
 }

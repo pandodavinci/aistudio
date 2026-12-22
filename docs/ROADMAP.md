@@ -105,6 +105,10 @@ sequencer is where you generate and edit by hand; your agent, next to it, does t
 - *Left:* A/B of several versions side by side; sections (verse, chorus) by name; showing an agent's note changes
   in colour before they are kept; agent undo that survives a restart.
 
+### 8b. Effects (built 2026-12-22)
+- EQ, compressor, warmth, width, echo and reverb on every track, live, in exports and for agents.
+- *Left:* effects on the whole mix (mastering), automation over time, ducking (bass gives way to the kick).
+
 ### Someday: more interfaces
 A command line and a web page, on the same server. Cheap because of the principle, not needed now.
 
@@ -114,7 +118,6 @@ A command line and a web page, on the same server. Cheap because of the principl
 
 ### 10. Sharing it
 - A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
-- Effects on stems too (the synth's are done): must sound the same in playback and export.
 - Settings; design pass. (Done: `studio mcp`, which starts studiod on demand.)
 
 ### Later

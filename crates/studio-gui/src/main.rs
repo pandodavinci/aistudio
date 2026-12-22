@@ -6,6 +6,7 @@ mod audio;
 #[macro_use]
 mod log;
 mod editor;
+mod effects;
 mod view;
 mod waveform;
 
@@ -85,6 +86,10 @@ pub struct State {
     pub live_time: LiveText,
     pub editor: Option<editor::Editor>,
     pub live_editor: LiveShape,
+    /// The track whose effects are open.
+    pub fx_open: Option<String>,
+    /// Hear that track without them, to compare.
+    pub fx_bypass: bool,
     /// Seconds from and to that the editor shows (f64 bits), for the playhead thread.
     editor_view: Arc<[std::sync::atomic::AtomicU64; 2]>,
     editor_save_due: bool,
@@ -182,7 +187,7 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
-            editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
+            fx_open: None, fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
@@ -267,7 +272,8 @@ impl State {
         let Some(song) = self.songs.iter().find(|s| s.id == id).cloned() else { return };
         log!("select song {} {:?} ({} tracks)", song.id, song.title, song.tracks.len());
         self.close_editor();
-        self.stop();
+        self.close_effects();
+
         self.sel = Some(id);
         self.load_gen += 1;
         self.full = None;
@@ -298,7 +304,9 @@ impl State {
     /// MIDI has none, just the full mix). Audio already loaded is kept; new files are loaded.
     fn sync_lanes(&mut self) {
         self.sync_editor();
-        let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty()).cloned();
+        // Or once it has a mix of its own: the player then goes through its fader and effects.
+        let whole = self.fx_open.as_deref() == Some(AUDIO_LAYER);
+        let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty() || s.is_mixed() || whole).cloned();
         let layers = song.as_ref().map(|s| s.layers()).unwrap_or_default();
         let same = layers.len() == self.lanes.len() && layers.iter().zip(&self.lanes).all(|(a, b)| a.path == b.path && a.name == b.name);
         if same {
@@ -343,12 +351,17 @@ impl State {
     pub fn apply_gains(&self) {
         let Some(a) = &self.audio else { return };
         match self.mix {
-            Mix::Full => a.set_gain(0, [1.0, 1.0]),
+            Mix::Full => { a.set_gain(0, [1.0, 1.0]); a.set_fx(0, &Fx::default(), 1.0); }
             // The mixer still holds the lanes from before: their gains would hit the wrong tracks.
             _ if self.lanes_changed => {}
             _ => {
                 let mix: Vec<TrackMix> = self.lanes.iter().map(|l| l.mix).collect();
                 for (i, g) in mix_gains(&mix).into_iter().enumerate() { a.set_gain(i, g); }
+                let beat = self.song().map_or(0.5, |s| 60.0 / s.grid().bpm);
+                for (i, l) in self.lanes.iter().enumerate() {
+                    let bypass = self.fx_bypass && self.fx_open.as_ref() == Some(&l.name);
+                    a.set_fx(i, &if bypass { Fx::default() } else { l.mix.fx }, beat);
+                }
             }
         }
     }
@@ -511,7 +524,7 @@ impl State {
         };
         if let Some(id) = id.filter(|id| self.sel.as_ref() != Some(id)) { self.select(id); }
         match c {
-            AppCommand::Show { track, sound, .. } => if let Some(t) = track { self.open_editor(&t, sound); },
+            AppCommand::Show { track, sound, effects, .. } => if let Some(t) = track { if effects { self.open_effects(&t); } else { self.open_editor(&t, sound); } },
             AppCommand::Play { from, original, .. } => {
                 if let Some(o) = original.filter(|o| *o != self.original) { self.set_original(o); }
                 if self.mix == Mix::None {
@@ -535,7 +548,7 @@ impl State {
             position: self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs()),
             loop_range: self.loop_range,
             original: self.original,
-            track: e.map(|e| e.name.clone()),
+            track: e.map(|e| e.name.clone()).or(self.fx_open.clone()),
             note: e.and_then(|e| e.notes.get(e.selected?).copied()),
             piece: e.filter(|e| e.drums).map(|e| e.piece.to_string()),
             bars: e.map(|e| (e.bar + 1, e.bar + e.bars)),
@@ -1178,13 +1191,52 @@ mod tests {
     }
 
     #[test]
+    fn effects_are_opened_changed_and_compared() {
+        let mut s = State::new();
+        s.songs = vec![split_song("a"), song("b")];
+        s.select("a".into());
+        let mut rt = Runtime::new(s, view::view, (1400.0, 1000.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("fx/1");
+        rt.frame(0.1);
+        assert_eq!(rt.state.fx_open.as_deref(), Some("bass"));
+        assert_eq!(rt.state.view().track.as_deref(), Some("bass"), "an agent knows");
+        rt.click("fx-preset/tight bass");
+        rt.frame(0.2);
+        assert_eq!(rt.state.song().unwrap().tracks[1].mix.fx, Fx::preset("tight bass").unwrap());
+        rt.click("fx-bypass");
+        rt.frame(0.3);
+        assert!(rt.state.fx_bypass && rt.state.lanes[1].mix.fx.is_heard(), "comparing changes nothing");
+        // The middle of a slider: 0 dB.
+        rt.click("fx-k/low");
+        rt.frame(0.4);
+        assert!(!rt.state.fx_bypass && rt.state.lanes[1].mix.fx.low == 0.0);
+        rt.click("fx-reset");
+        rt.frame(0.5);
+        assert!(!rt.state.song().unwrap().is_mixed());
+        rt.click("fx-close");
+        rt.frame(0.6);
+        // A song that is not split: effects on all of it.
+        rt.state.select("b".into());
+        rt.frame(0.7);
+        assert!(rt.state.lanes.is_empty());
+        rt.click("fx-whole");
+        rt.frame(0.8);
+        rt.click("fx-preset/lo-fi");
+        rt.frame(0.9);
+        rt.click("fx-close");
+        rt.frame(1.0);
+        assert!(rt.state.song().unwrap().audio_mix.fx.is_heard() && rt.state.lanes.len() == 1, "the lane stays: that is what plays");
+    }
+
+    #[test]
     fn follows_an_agent_and_tells_what_is_open() {
         let mut s = State::new();
         s.audio = Some(audio::Audio::silent());
         s.songs = vec![split_song("a"), Song { midi: vec![MidiTrack { id: "m".into(), name: "lead".into(), program: 0, drums: false, synth: None, kit: None,
             notes: vec![Note { start: 0.0, duration: 1.0, pitch: 60, velocity: 100 }], path: "/nonexistent.wav".into(), mix: Default::default() }], ..song("b") }];
         s.select("a".into());
-        s.follow(AppCommand::Show { song_id: "b".into(), track: Some("m".into()), sound: true });
+        s.follow(AppCommand::Show { song_id: "b".into(), track: Some("m".into()), sound: true, effects: false });
         let v = s.view();
         assert_eq!((v.song_id.as_deref(), v.track.as_deref(), v.bars), (Some("b"), Some("lead"), Some((1, 4))));
         s.edit(|e| e.selected = Some(0));

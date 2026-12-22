@@ -70,7 +70,8 @@ impl AppState {
                 if gain == [0.0; 2] {
                     continue;
                 }
-                let a = listen::load(&l.path)?;
+                let mut a = listen::load(&l.path)?;
+                studio_synth::chain::apply(&mut a.frames, &l.mix.fx, 60.0 / song.grid().bpm);
                 let sum = audio.get_or_insert_with(|| listen::Audio { frames: vec![], rate: a.rate });
                 sum.add(&a, gain);
             }

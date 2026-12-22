@@ -102,6 +102,9 @@ Read this first when resuming. Update it and commit after every finished piece.
 ## MCP as the second interface (2026-12-22)
 - ROADMAP step 8; principle at the top of ARCHITECTURE.md.
 
+## Effects on every track (2026-12-22)
+- ROADMAP 8b. Presets tuned by measurement on real vocals and drums.
+
 ## Next action
 - The user works with Claude Code beside the app and says what is missing or awkward.
 - Presets are tuned by numbers so far, not by ear.

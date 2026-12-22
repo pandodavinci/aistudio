@@ -1,6 +1,7 @@
 //! The built-in synth and drum machine: notes + a sound (`Patch`, `DrumKit`) → audio. Pure Rust, no
 //! samples or files, the same result on every machine. Renders whole tracks, not in real time.
 
+pub mod chain;
 mod drums;
 mod fx;
 mod voice;

@@ -326,7 +326,7 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
         name = name.child(small(format!("sound/{i}"), "Sound").on_press(move |s: &mut State| s.open_editor(&id, true)));
         name = name.child(small(format!("del-midi/{i}"), "×").label(format!("delete {}", l.name)).on_press(move |s: &mut State| s.delete_midi(i)));
     } else if l.name != AUDIO_LAYER {
-        name = name.child(small(format!("to-midi/{i}"), "→ MIDI").on_press(move |s: &mut State| s.transcribe(i)));
+        name = name.child(small(format!("to-midi/{i}"), if l.name == "vocals" { "→ Melody" } else { "→ MIDI" }).label(format!("write down the notes of {}", l.name)).on_press(move |s: &mut State| s.transcribe(i)));
     }
     let header = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
         .child(name)
@@ -335,11 +335,16 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
             .child(tog(format!("s/{i}"), "S", l.mix.solo, GREEN).on_press(move |s: &mut State| s.toggle_solo(i)))
             .child(pan_slider(format!("pan/{i}"), l.mix.pan, move |s, p| s.change_mix(i, |m| m.pan = p)))
             .child(label(match (l.mix.pan * 100.0).round() as i32 { 0 => "C".to_string(), p if p < 0 => format!("L{}", -p), p => format!("R{p}") })))
-        .child(slider(format!("vol/{i}"), l.mix.volume / TrackMix::MAX_VOLUME, move |s, v| {
-            // Sticks to 100 %, so a fader can be put back exactly.
-            let v = v * TrackMix::MAX_VOLUME;
-            s.change_mix(i, |m| m.volume = if (v - 1.0).abs() < 0.05 { 1.0 } else { v });
-        }));
+        .child(row().gap(6.0).items_center()
+            .child(slider(format!("vol/{i}"), l.mix.volume / TrackMix::MAX_VOLUME, move |s, v| {
+                // Sticks to 100 %, so a fader can be put back exactly.
+                let v = v * TrackMix::MAX_VOLUME;
+                s.change_mix(i, |m| m.volume = if (v - 1.0).abs() < 0.05 { 1.0 } else { v });
+            }))
+            .child({
+                let b = small(format!("fx/{i}"), "FX").label(format!("effects of {}", l.name)).on_press(move |s: &mut State| s.toggle_effects(i));
+                if l.mix.fx.is_heard() { b.fill(tok::accent(0, true)) } else { b }
+            }));
     row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
         .child(header)
         .child(time_box(format!("lane-wf/{}", l.name), song, match midi {
@@ -398,6 +403,8 @@ fn song_view(s: &State) -> El {
     if !s.lanes.is_empty() {
         let b = btn("original".to_string(), if s.original { "Original ✓" } else { "Original" }).px(8.0).on_press(|s: &mut State| { let v = !s.original; s.set_original(v) });
         full_head = full_head.child(if s.original { b.fill(tok::accent(0, true)) } else { b });
+    } else {
+        full_head = full_head.child(btn("fx-whole".to_string(), "FX").px(8.0).on_press(|s: &mut State| s.open_effects(AUDIO_LAYER)));
     }
     let full = row().key("full-row").gap(4.0).h(96.0)
         .child(full_head)
@@ -463,6 +470,9 @@ fn song_view(s: &State) -> El {
     if let Some(e) = &s.editor {
         let lane = s.lanes.iter().position(|l| l.midi.as_ref() == Some(&e.track)).unwrap_or(0);
         view = view.child(crate::editor::panel(s, song, e, PALETTE[lane % PALETTE.len()]));
+    }
+    if let Some(i) = s.fx_open.as_ref().and_then(|n| s.lanes.iter().position(|l| &l.name == n)) {
+        view = view.child(crate::effects::panel(s, i, PALETTE[i % PALETTE.len()]));
     }
     view.child(tracks)
 }

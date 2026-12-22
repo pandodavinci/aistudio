@@ -717,3 +717,38 @@ async fn the_view_moves_on_and_follows_commands() {
     });
     assert!(!state.steer(vec![AppCommand::Pause], |v| !v.playing).await.unwrap().playing);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn effects_are_saved_exported_heard_and_undone() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let before = state.song(&id).await.unwrap();
+    let body = r#"{"mix": {"drums": {"fx": {"high": -99, "warmth": 0.5}}}}"#;
+    let (code, song) = http(&state, "PATCH", &format!("/api/songs/{id}"), body).await;
+    assert_eq!((code, &song["tracks"][0]["mix"]["fx"]["high"]), (StatusCode::OK, &serde_json::json!(-15.0)));
+    assert!(song["tracks"][1]["mix"].get("fx").is_none(), "no effects, nothing to say");
+    let stored = std::fs::read_to_string(data_dir().join("songs").join(&id).join("song.json")).unwrap();
+    assert!(stored.contains("warmth"));
+
+    let dest_dir = temp_dir();
+    let export = async |original| {
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec!["drums".into()]), range: None, daw: false, name: None };
+        state.export(&id, req).await.unwrap().written.iter().map(|p| samples(p)).collect::<Vec<_>>()
+    };
+    let (dry, wet) = (samples(&before.tracks[0].path), export(false).await);
+    let mut expected: Vec<[f32; 2]> = dry.chunks(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect();
+    let fx = state.song(&id).await.unwrap().tracks[0].mix.fx;
+    studio_synth::chain::apply(&mut expected, &fx, 0.5);
+    assert!(wet[1].iter().zip(expected.iter().flatten()).all(|(a, b)| (*a as f32 - b * 32768.0).abs() <= 1.0), "the track with its effects");
+    assert!(wet[1] != dry && wet[0] != export(true).await[0]);
+    assert_eq!(export(true).await[1], dry, "the original has none");
+
+    let heard = state.describe_sound(&id, Some("drums"), None).await.unwrap();
+    let after = state.song(&id).await.unwrap();
+    state.agent_changed(&before, &after, "effects of drums");
+    state.undo(None, false).await.unwrap();
+    assert!(!state.song(&id).await.unwrap().is_mixed());
+    assert!(state.describe_sound(&id, Some("drums"), None).await.unwrap() != heard);
+    assert_eq!(http(&state, "PATCH", &format!("/api/songs/{id}"), r#"{"mix": {"drums": {"fx": {"warmht": 1}}}}"#).await.0.as_u16() / 100, 4);
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}

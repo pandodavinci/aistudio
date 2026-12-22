@@ -31,21 +31,21 @@ pub fn low_pass(out: &mut Stereo, hz: f32) {
 }
 
 /// A line of the past `max` samples.
-struct Line {
+pub(crate) struct Line {
     buf: Vec<f32>,
     at: usize,
 }
 
 impl Line {
-    fn new(max: usize) -> Self {
+    pub fn new(max: usize) -> Self {
         Self { buf: vec![0.0; max.max(2)], at: 0 }
     }
-    fn push(&mut self, x: f32) {
+    pub fn push(&mut self, x: f32) {
         self.buf[self.at] = x;
         self.at = (self.at + 1) % self.buf.len();
     }
     /// `ago` samples before the next push, fractions included. At least 1.
-    fn read(&self, ago: f32) -> f32 {
+    pub fn read(&self, ago: f32) -> f32 {
         let n = self.buf.len();
         let (whole, f) = (ago as usize, ago.fract());
         let get = |a: usize| self.buf[(self.at + 2 * n - a.clamp(1, n)) % n];
@@ -92,42 +92,61 @@ pub fn delay(out: &mut Stereo, amount: f32, time: f32) {
     }
 }
 
-/// Eight combs and four all-passes per side (Freeverb).
+/// One side of a reverb: eight combs and four all-passes (Freeverb).
+pub(crate) struct ReverbSide {
+    combs: Vec<(Vec<f32>, usize, f32)>,
+    passes: Vec<(Vec<f32>, usize)>,
+    /// How long it rings, below 1.
+    pub room: f32,
+}
+
+impl ReverbSide {
+    pub fn new(side: usize) -> Self {
+        const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+        const PASSES: [usize; 4] = [556, 441, 341, 225];
+        // The sides differ a little: that makes the room wide.
+        let size = |n: &usize| ((n + side * 23) as f32 * RATE / 44_100.0) as usize;
+        Self {
+            combs: COMBS.iter().map(|n| (vec![0.0; size(n)], 0, 0.0)).collect(),
+            passes: PASSES.iter().map(|n| (vec![0.0; size(n)], 0)).collect(),
+            room: 0.84,
+        }
+    }
+
+    pub fn run(&mut self, x: f32) -> f32 {
+        let x = x * 0.03;
+        let mut sum = 0.0;
+        for (buf, at, dull) in &mut self.combs {
+            let y = buf[*at];
+            *dull = y * 0.75 + *dull * 0.25;
+            // The tiny offset keeps silence from becoming slow denormal numbers.
+            buf[*at] = x + *dull * self.room + 1e-20;
+            *at = (*at + 1) % buf.len();
+            sum += y;
+        }
+        for (buf, at) in &mut self.passes {
+            let y = buf[*at];
+            buf[*at] = sum + y * 0.5;
+            *at = (*at + 1) % buf.len();
+            sum = y - sum;
+        }
+        sum
+    }
+}
+
 pub fn reverb(out: &mut Stereo, amount: f32) {
     if amount <= 0.0 {
         return;
     }
-    const COMBS: [usize; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
-    const PASSES: [usize; 4] = [556, 441, 341, 225];
-    let size = |n: usize, side: usize| ((n + side * 23) as f32 * RATE / 44_100.0) as usize;
     let mono: Vec<f32> = out.iter().map(|f| (f[0] + f[1]) * 0.5).collect();
-    let room = 0.78 + 0.18 * amount;
     let wet: Vec<Vec<f32>> = std::thread::scope(|scope| {
         let sides: Vec<_> = (0..2)
             .map(|side| {
                 let mono = &mono;
                 scope.spawn(move || {
-                    let mut combs: Vec<(Vec<f32>, usize, f32)> = COMBS.iter().map(|n| (vec![0.0; size(*n, side)], 0, 0.0)).collect();
-                    let mut passes: Vec<(Vec<f32>, usize)> = PASSES.iter().map(|n| (vec![0.0; size(*n, side)], 0)).collect();
-                    let mut run = |x: f32| {
-                        let mut sum = 0.0;
-                        for (buf, at, dull) in &mut combs {
-                            let y = buf[*at];
-                            *dull = y * 0.75 + *dull * 0.25;
-                            // The tiny offset keeps silence from becoming slow denormal numbers.
-                            buf[*at] = x + *dull * room + 1e-20;
-                            *at = (*at + 1) % buf.len();
-                            sum += y;
-                        }
-                        for (buf, at) in &mut passes {
-                            let y = buf[*at];
-                            buf[*at] = sum + y * 0.5;
-                            *at = (*at + 1) % buf.len();
-                            sum = y - sum;
-                        }
-                        sum
-                    };
-                    mono.iter().map(|x| run(x * 0.03)).collect()
+                    let mut r = ReverbSide::new(side);
+                    r.room = 0.78 + 0.18 * amount;
+                    mono.iter().map(|x| r.run(*x)).collect()
                 })
             })
             .collect();

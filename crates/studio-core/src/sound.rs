@@ -187,6 +187,111 @@ impl Patch {
     }
 }
 
+/// Effects on a track, stems and synths alike. The default is off: the track as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fx {
+    pub low_cut: f32,
+    pub low: f32,
+    pub mid: f32,
+    pub mid_hz: f32,
+    pub high: f32,
+    pub threshold: f32,
+    pub ratio: f32,
+    pub attack: f32,
+    pub release: f32,
+    pub warmth: f32,
+    pub width: f32,
+    pub echo: f32,
+    pub echo_beats: f32,
+    pub echo_repeat: f32,
+    pub reverb: f32,
+    pub reverb_size: f32,
+}
+
+impl Default for Fx {
+    fn default() -> Self {
+        Self {
+            low_cut: 20.0,
+            low: 0.0,
+            mid: 0.0,
+            mid_hz: 1000.0,
+            high: 0.0,
+            threshold: 0.0,
+            ratio: 3.0,
+            attack: 10.0,
+            release: 120.0,
+            warmth: 0.0,
+            width: 1.0,
+            echo: 0.0,
+            echo_beats: 0.75,
+            echo_repeat: 0.4,
+            reverb: 0.0,
+            reverb_size: 0.5,
+        }
+    }
+}
+
+impl Fx {
+    pub const PARAMS: &'static [Param<Fx>] = params![Fx:
+        low_cut, 20.0, 1000.0, true, "EQ: removes everything below, in Hz (20 = off): rumble, mud";
+        low, -15.0, 15.0, false, "EQ: the lows, under 180 Hz or so, in dB: body, weight";
+        mid, -15.0, 15.0, false, "EQ: the middle, around mid_hz, in dB";
+        mid_hz, 150.0, 8000.0, true, "EQ: where the middle is: 300 boxy, 1000 nasal, 3000 presence";
+        high, -15.0, 15.0, false, "EQ: the highs, over 5000 Hz or so, in dB: air, clarity, hiss";
+        threshold, -50.0, 0.0, false, "compressor: works on what is louder than this, in dB (0 = off)";
+        ratio, 1.0, 20.0, true, "compressor: how hard it holds down (2 gentle, 4 firm, 10+ flat)";
+        attack, 0.1, 100.0, true, "compressor: ms before it acts; slow (30) lets hits through: punch";
+        release, 10.0, 1000.0, true, "compressor: ms to let go";
+        warmth, 0.0, 1.0, false, "tape-like saturation: rounder and fuller, dirty when high";
+        width, 0.0, 2.0, false, "stereo: 0 mono, 1 as it is, 2 wide";
+        echo, 0.0, 1.0, false, "echo: how loud";
+        echo_beats, 0.25, 2.0, false, "echo: time between repeats, in beats";
+        echo_repeat, 0.0, 0.9, false, "echo: how long it goes on";
+        reverb, 0.0, 1.0, false, "reverb: how much room";
+        reverb_size, 0.0, 1.0, false, "reverb: from small room to cathedral";
+    ];
+
+    /// Anything to hear? (A frequency or a time alone does nothing.)
+    pub fn is_heard(&self) -> bool {
+        self.low_cut > 21.0
+            || [self.low, self.mid, self.high].iter().any(|g| g.abs() > 0.05)
+            || (self.threshold < -0.1 && self.ratio > 1.01)
+            || self.warmth > 0.001
+            || (self.width - 1.0).abs() > 0.005
+            || self.echo > 0.001
+            || self.reverb > 0.001
+    }
+
+    pub fn clamped(mut self) -> Self {
+        for p in Self::PARAMS {
+            let v = (p.get)(&self);
+            *(p.get_mut)(&mut self) = if v.is_finite() { v.clamp(p.min, p.max) } else { (p.get)(&Self::default()) };
+        }
+        self
+    }
+
+    pub fn presets() -> Vec<(&'static str, Fx)> {
+        let d = Fx::default;
+        vec![
+            ("warm voice", Fx { low_cut: 70.0, low: 4.5, mid: -3.0, mid_hz: 3200.0, high: -6.0, threshold: -22.0, ratio: 2.5, warmth: 0.4, reverb: 0.12, reverb_size: 0.4, ..d() }),
+            ("clear voice", Fx { low_cut: 110.0, low: -1.0, mid: 3.0, mid_hz: 3500.0, high: 3.5, threshold: -24.0, ratio: 3.0, attack: 6.0, reverb: 0.08, ..d() }),
+            ("dreamy voice", Fx { low_cut: 130.0, high: 2.0, threshold: -24.0, ratio: 3.0, width: 1.2, echo: 0.3, reverb: 0.5, reverb_size: 0.85, ..d() }),
+            ("punchy drums", Fx { low: 2.0, mid: -3.0, mid_hz: 400.0, high: 1.5, threshold: -22.0, ratio: 4.0, attack: 35.0, release: 60.0, ..d() }),
+            ("crushed drums", Fx { low: 1.0, threshold: -36.0, ratio: 12.0, attack: 2.0, release: 60.0, warmth: 0.6, high: -1.0, ..d() }),
+            ("tight bass", Fx { low_cut: 35.0, low: 1.5, mid: -3.0, mid_hz: 250.0, threshold: -24.0, ratio: 5.0, attack: 15.0, release: 100.0, warmth: 0.2, width: 0.0, ..d() }),
+            ("old radio", Fx { low_cut: 450.0, low: -12.0, mid: 7.0, mid_hz: 1600.0, high: -14.0, threshold: -28.0, ratio: 6.0, warmth: 0.5, width: 0.0, ..d() }),
+            ("lo-fi", Fx { low_cut: 60.0, low: 2.0, high: -9.0, threshold: -20.0, ratio: 3.0, warmth: 0.45, width: 0.8, ..d() }),
+            ("dub echo", Fx { low_cut: 90.0, echo: 0.55, echo_beats: 0.75, echo_repeat: 0.65, reverb: 0.2, reverb_size: 0.6, ..d() }),
+            ("far away", Fx { low_cut: 200.0, low: -4.0, high: -6.0, reverb: 0.8, reverb_size: 0.9, ..d() }),
+        ]
+    }
+
+    pub fn preset(name: &str) -> Option<Fx> {
+        Self::presets().into_iter().find(|(n, _)| *n == name).map(|(_, p)| p)
+    }
+}
+
 /// The pieces of the drum machine: General MIDI pitch and name, in the order of the step grid.
 pub const DRUM_PIECES: [(u8, &str); 12] = [
     (36, "kick"),
