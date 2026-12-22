@@ -101,9 +101,9 @@ pub fn panel(s: &State, song: &Song, name: &str, color: Color) -> El {
     };
     col().key("effects").gap(10.0).padding(10.0).radius(6.0).fill(t.card).border(1.0, color.alpha(0.6))
         .child(head).child(presets)
-        .child(row().gap(16.0).child(curve(&fx, color))
+        .child(row().gap(16.0).flex_wrap().child(curve(&fx, color))
             .child(col().gap(10.0).child(group("EQUALIZER", &["low_cut", "low", "mid"])).child(group("", &["mid_hz", "high", "high_cut"]))))
-        .child(row().gap(28.0).child(group("COMPRESSOR", &["threshold", "ratio", "attack", "release"])).child(group("COLOUR", &["warmth", "width", "level"])))
+        .child(row().gap(28.0).flex_wrap().child(group("COMPRESSOR", &["threshold", "ratio", "attack", "release"])).child(group("COLOUR", &["warmth", "width", "level"])))
         .child(row().gap(28.0).child(group("ECHO", &["echo", "echo_beats", "echo_repeat"])).child(group("REVERB", &["reverb", "reverb_size"])))
 }
 

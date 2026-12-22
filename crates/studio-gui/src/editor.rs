@@ -444,7 +444,7 @@ fn black(pitch: i32) -> bool { NAMES[(pitch.rem_euclid(12)) as usize].contains('
 pub fn panel(s: &State, song: &Song, e: &Editor, color: Color) -> El {
     let t = tok::theme(true);
     let act = |b: El, f: fn(&mut Editor)| b.on_press(move |s: &mut State| s.edit(f));
-    let mut head = row().gap(6.0).items_center()
+    let mut head = row().gap(6.0).items_center().flex_wrap()
         .child(text(if e.drums { format!("Drum machine · {}", e.name) } else { format!("Notes · {}", e.name) }).font(type_::BODY).color(color))
         .child(el().w(8.0))
         .child(act(btn("ed-undo".into(), "Undo").px(8.0), Editor::undo))
@@ -607,16 +607,8 @@ impl Editor {
     }
 }
 
-/// Knobs in lines of eight.
-fn lines(knobs: Vec<El>) -> El {
-    let mut out = col().gap(8.0);
-    let mut knobs = knobs.into_iter().peekable();
-    while knobs.peek().is_some() { out = out.child(row().gap(12.0).children(knobs.by_ref().take(8))); }
-    out
-}
-
 fn sound_panel(s: &State, song: &Song, e: &Editor) -> El {
-    let mut presets = row().gap(6.0).items_center().child(label("Presets").w(60.0));
+    let mut presets = row().gap(6.0).items_center().flex_wrap().child(label("Presets").w(60.0));
     let mut out = col().gap(10.0);
     if e.drums {
         for (name, kit) in DrumKit::presets() {
@@ -629,7 +621,7 @@ fn sound_panel(s: &State, song: &Song, e: &Editor) -> El {
         })).collect();
         out = out.child(presets).child(row().gap(12.0).child(label(e.piece).w(80.0)).children(knobs.drain(..)));
         out = out.child(piece_source(s, song, e));
-        out.child(row().gap(12.0).child(label("whole kit").w(80.0)).children(DrumKit::PARAMS.iter().map(|p| {
+        out.child(row().gap(12.0).flex_wrap().child(label("whole kit").w(80.0)).children(DrumKit::PARAMS.iter().map(|p| {
             knob(format!("ed-k/{}", p.key), p, (p.get)(&e.kit), move |e, v| *(p.get_mut)(&mut e.kit) = v)
         })))
     } else {
@@ -650,7 +642,7 @@ fn sound_panel(s: &State, song: &Song, e: &Editor) -> El {
                 })));
             }
         }
-        out = out.child(waves).child(lines(Patch::PARAMS.iter().map(|p| knob(format!("ed-s/{}", p.key), p, (p.get)(&e.synth), move |e, v| *(p.get_mut)(&mut e.synth) = v)).collect()));
+        out = out.child(waves).child(row().gap(12.0).flex_wrap().children(Patch::PARAMS.iter().map(|p| knob(format!("ed-s/{}", p.key), p, (p.get)(&e.synth), move |e, v| *(p.get_mut)(&mut e.synth) = v))));
         if s.soundfont {
             let sampled = song.midi.iter().find(|m| m.id == e.track).filter(|m| m.synth.is_none()).map(|m| m.program);
             let mut row = row().gap(4.0).items_center().child(label("Sampled").w(60.0));

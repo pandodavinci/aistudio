@@ -235,7 +235,7 @@ fn game(s: &State, song: &Song) -> El {
     if !s.export_note.is_empty() && s.export_msg.is_some() { last = last.child(text(s.export_note.clone()).font(type_::LABEL).color(Color { r: 0.95, g: 0.7, b: 0.3, a: 1.0 })); }
     if let Some(Err(e)) = &s.export_msg { last = last.child(text(e.clone()).font(type_::LABEL).color(Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 })); }
     col().key("game-panel").gap(8.0).padding(10.0).radius(6.0).fill(t.card).border(1.0, tok::accent(0, true).alpha(0.6))
-        .child(row().items_center().child(label("Music that follows the game: every level adds tracks to the ones before. One looping file per level, always in time.").grow(1.0))
+        .child(row().items_center().child(label("Music that follows the game: every level adds tracks to the ones before. One looping file per level, always in time.").grow(1.0).w(0.0).wrap())
             .child(btn("game-close".into(), "Done").on_press(|s: &mut State| s.close_game())))
         .child(hear).child(tracks).child(last)
 }

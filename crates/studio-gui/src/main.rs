@@ -1144,13 +1144,16 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
 fn main() {
     log::init();
     std::panic::set_hook(Box::new(|p| log!("PANIC: {p}")));
-    rune::run(AppSpec::<State> {
+    let app = rune::App::new(AppSpec::<State> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
         min_size: Some((1000.0, 640.0)),
         ..AppSpec::new("Studio", (1400.0, 900.0), State::new, view::view)
     });
+    // macOS: a normal title bar above the view. By default its buttons lie on top of the caption field.
+    // Dark like the view, which has no light theme.
+    app.chrome(rune::Chrome { full_size_content: false, ..rune::Chrome::DEFAULT }).color_scheme(rune::ColorScheme::Dark).run();
 }
 
 #[cfg(test)]

@@ -504,7 +504,7 @@ fn export_panel(s: &State, song: &Song) -> El {
     }
     // What you hear is what you get, "Original" toggle included.
     let mix_label = match (song.is_mixed(), s.original) { (false, _) => "Full mix", (_, false) => "Your mix", _ => "Original mix" };
-    let mut what = row().gap(6.0).items_center().child(label("Include").w(70.0))
+    let mut what = row().gap(6.0).items_center().flex_wrap().child(label("Include").w(70.0))
         .child(chip("exp-mix".to_string(), mix_label, s.export_mix).on_press(|s: &mut State| s.export_mix = !s.export_mix));
     if song.is_split() || !song.midi.is_empty() {
         for l in song.layers().into_iter().filter(|l| l.name != AUDIO_LAYER) {
@@ -528,8 +528,9 @@ fn export_panel(s: &State, song: &Song) -> El {
     let dest = row().gap(6.0).items_center().child(label("Folder").w(70.0))
         .child(field(&s.export_dir, "export-dir", "/path/to/folder").on_edit(|s: &mut State| &mut s.export_dir).single_line().grow(1.0).w(0.0))
         .child(btn("export-browse".to_string(), "Browse…").on_press(|s: &mut State, tx: &mut Tx| {
+            // The folder is made by the first export: until then, start in the nearest one that exists.
             let dir = std::path::PathBuf::from(s.export_dir.text.trim());
-            let o = FileDialogOptions { title: "Export to folder".into(), directory: dir.is_dir().then_some(dir), ..Default::default() };
+            let o = FileDialogOptions { title: "Export to folder".into(), directory: dir.ancestors().find(|d| d.is_dir()).map(Into::into), ..Default::default() };
             tx.open_folder(o, |s: &mut State, r, _| match r {
                 Ok(Some(d)) => s.export_dir = TextEdit::new(d.display().to_string()),
                 Ok(None) => {}
