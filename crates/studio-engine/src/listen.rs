@@ -161,9 +161,9 @@ pub fn chords(audio: &Audio, bars: &[(f64, f64)]) -> Vec<String> {
                 return "-".into();
             }
             let spec = spectrum_fine(x);
-            let mut tones = [0.0f32; 12];
-            let mut bass = [0.0f32; 12];
-            for (i, level) in spec.iter().enumerate() {
+            // How strong each MIDI pitch is.
+            let mut level = [0.0f32; 128];
+            for (i, x) in spec.iter().enumerate() {
                 let hz = i as f32 * audio.rate / (4 * WINDOW) as f32;
                 if !(50.0..2000.0).contains(&hz) {
                     continue;
@@ -171,11 +171,18 @@ pub fn chords(audio: &Audio, bars: &[(f64, f64)]) -> Vec<String> {
                 let pitch = 69.0 + 12.0 * (hz / 440.0).log2();
                 // Only what is in tune with a note, not what lies between two.
                 let off = (pitch - pitch.round()).abs();
-                let fit = (1.0 - off * 3.0).max(0.0) * level;
-                let class = pitch.round().rem_euclid(12.0) as usize % 12;
-                tones[class] += fit;
-                if hz < 200.0 {
-                    bass[class] += fit;
+                level[pitch.round() as usize] += (1.0 - off * 3.0).max(0.0) * x;
+            }
+            let mut tones = [0.0f32; 12];
+            let mut bass = [0.0f32; 12];
+            for p in 0..128usize {
+                // Overtones are not notes: the third (an octave and a fifth up) and fifth (two octaves and
+                // a third) of a note below would add a fifth and a third that nobody plays.
+                let below = |n: usize| p.checked_sub(n).map_or(0.0, |q| level[q]);
+                let own = (level[p] - 0.75 * below(19) - 0.5 * below(28)).max(0.0);
+                tones[p % 12] += own;
+                if p < 56 {
+                    bass[p % 12] += own;
                 }
             }
             let norm = |v: &mut [f32; 12]| {
@@ -232,7 +239,7 @@ mod tests {
         // Am F C G / Dm E(major) Fm Bb, with the bass an octave down.
         let want = ["Am", "F", "C", "G", "Dm", "E", "Fm", "Bb"];
         let roots = [(57, 3), (53, 4), (60, 4), (55, 4), (62, 3), (52, 4), (53, 3), (58, 4)];
-        for sound in ["keys", "strings", "organ", "warm pad", "pluck"] {
+        for sound in ["keys", "strings", "organ", "warm pad", "pluck", "lead", "soft lead", "chip"] {
             let notes: Vec<Played> = roots
                 .iter()
                 .enumerate()

@@ -379,12 +379,14 @@ impl AppState {
             open_app()?;
             self.until(std::time::Duration::from_secs(15), |v| v.is_some()).await.context("the app did not open within 15 s")?;
         }
+        // The answer must be what the app shows after following, not what it happened to show before.
+        let asked = std::time::Instant::now();
         for c in commands {
             tracing::info!("agent steers the app: {c:?}");
             let _ = self.events.send(Event::App(c));
         }
         // A song of several minutes takes a moment to load.
-        self.until(std::time::Duration::from_secs(12), |v| v.is_some_and(&done)).await.context("the app did not follow within 12 s")
+        self.until(std::time::Duration::from_secs(12), |v| v.is_some_and(&done) && self.view.lock().unwrap().as_ref().is_some_and(|(_, at)| *at >= asked)).await.context("the app did not follow within 12 s")
     }
 
     async fn until(&self, limit: std::time::Duration, ok: impl Fn(Option<&View>) -> bool) -> Option<View> {

@@ -98,13 +98,15 @@ Goal (user): sounds and notes fully editable, on any machine and OS, with AI hel
 ### 7. Drums to MIDI (built 2026-12-22)
 - Kick, snare and hats. *Left:* toms and cymbals; hats hidden under other hits.
 
-### 8. NEXT: AI that works on the notes
-- **Today:** any MCP agent (Claude Code…) can read, write and edit notes, design sounds and mix, live in the app.
-- **In the app:** a box on each track, "make the second half busier", "a bassline that follows the kick". Two ways
-  to run it, to be decided by the user: an agent they already have, or a small local model (private, offline, but
-  must fit next to the music model and be good enough: test first).
-- **Give it better ears:** chords and sections per bar, so it writes parts that fit.
-- Undo for an agent's changes, and showing what it changed.
+### 8. Your agent as the second interface (built 2026-12-22)
+The core idea of the project (user): the server is the studio; the app and MCP are two equal ways to use it. The
+sequencer is where you generate and edit by hand; your agent, next to it, does the same when you say it in words.
+- Built: agents see what is open, play and loop, measure sounds, read chords, write beats, and can be undone.
+- *Left:* A/B of several versions side by side; sections (verse, chorus) by name; showing an agent's note changes
+  in colour before they are kept; agent undo that survives a restart.
+
+### Someday: more interfaces
+A command line and a web page, on the same server. Cheap because of the principle, not needed now.
 
 ### 9. Disk space
 - Stems as FLAC: a split 4-minute song takes ~320 MB as WAV, roughly half as FLAC.

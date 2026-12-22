@@ -99,6 +99,9 @@ Read this first when resuming. Update it and commit after every finished piece.
 ## Synth, drum machine, editors, drums to MIDI (2026-12-22)
 - ROADMAP steps 6 and 7. SoundFonts are now optional; new tracks use the built-in sounds.
 
+## MCP as the second interface (2026-12-22)
+- ROADMAP step 8; principle at the top of ARCHITECTURE.md.
+
 ## Next action
-- The user listens to and plays with the sounds; presets are tuned by numbers so far, not by ear.
-- ROADMAP step 8: decide how AI help runs inside the app.
+- The user works with Claude Code beside the app and says what is missing or awkward.
+- Presets are tuned by numbers so far, not by ear.

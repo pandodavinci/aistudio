@@ -40,7 +40,9 @@ pub fn play(n: &Played, p: &Patch, out: &mut [[f32; 2]]) {
     let step2 = hz * 2f32.powf(p.interval / 12.0) / RATE;
     // Oscillator 2 is out of tune one way on the left, the other way on the right.
     let spread = [2f32.powf(p.detune / 1200.0), 2f32.powf(-p.detune / 1200.0)];
-    let (mut ph1, mut ph2, mut ph_sub) = (0.0f32, [0.0f32, 0.35], 0.0f32);
+    // Without detune both sides are the same: deep bass belongs in the middle.
+    let apart = 0.35 * (p.detune / 8.0).min(1.0);
+    let (mut ph1, mut ph2, mut ph_sub) = (0.0f32, [0.0f32, apart], 0.0f32);
     let mut filters = [Filter::default(); 2];
     let mut noise = Noise(0x9E37_79B9 ^ ((n.pitch as u32) << 8) ^ (n.start * 1000.0) as u32 | 1);
     let velocity = n.velocity as f32 / 127.0;

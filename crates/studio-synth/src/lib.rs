@@ -180,6 +180,16 @@ mod tests {
     }
 
     #[test]
+    fn bass_stays_in_the_middle_and_pads_are_wide() {
+        let side = |name| {
+            let out = synth(&[note(0.0, 1.0, 40)], &Patch::preset(name).unwrap(), 0.5, 1.0);
+            let (m, s) = out.iter().fold((0.0, 0.0), |(m, s), f| (m + (f[0] + f[1]).powi(2), s + (f[0] - f[1]).powi(2)));
+            (s / m).sqrt()
+        };
+        assert!(side("sub bass") < 0.01 && side("acid bass") < 0.01 && side("warm pad") > 0.2);
+    }
+
+    #[test]
     fn a_note_ends_after_its_release() {
         let p = Patch { release: 0.1, sustain: 1.0, reverb: 0.0, ..Default::default() };
         let out = synth(&[note(0.0, 0.5, 60)], &p, 0.5, 1.0);

@@ -239,6 +239,7 @@ impl State {
                 stage: "separating".into(), progress: Some(0.3), error: None, song_id: Some("m2".into()), split_job_id: None, created_at: 0 },
         ];
         self.my_generate = Some("j1".into());
+        self.agent = Some(AgentChange { song_id: "m1".into(), what: "sound of synth lead".into(), undone: false });
         self.caption = TextEdit::new("dark synthwave with arpeggios");
         self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
         self.soundfont = true;
@@ -502,6 +503,8 @@ impl State {
     /// Do what an agent asked for, exactly as the buttons do it.
     fn follow(&mut self, c: AppCommand) {
         log!("agent: {c:?}");
+        // Answer with what we show, even if that stays the same.
+        self.view_sent.1 = None;
         let id = match &c {
             AppCommand::Show { song_id, .. } | AppCommand::Play { song_id, .. } | AppCommand::Loop { song_id, .. } => Some(song_id.clone()),
             AppCommand::Pause => None,

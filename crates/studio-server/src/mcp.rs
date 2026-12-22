@@ -578,7 +578,9 @@ impl StudioMcp {
             commands.push(AppCommand::Loop { song_id: song.id.clone(), range: Some((bar_secs(&song, first), bar_secs(&song, first + bars.max(1)))) });
         }
         commands.push(AppCommand::Play { song_id: song.id.clone(), from: from.or(a.loop_bars.map(|_| bar_secs(&song, 1))), original: a.original });
-        text(self.view_text(ok!(self.state.steer(commands, |v| v.playing && v.song_id.as_ref() == Some(&song.id)).await)).await)
+        let looped = a.loop_bars.is_some();
+        let done = |v: &View| v.playing && v.song_id.as_ref() == Some(&song.id) && (!looped || v.loop_range.is_some());
+        text(self.view_text(ok!(self.state.steer(commands, done).await)).await)
     }
 
     #[tool(description = "Pause the music.")]
@@ -874,7 +876,7 @@ impl StudioMcp {
             daw: a.daw,
             dest_dir: PathBuf::from(a.dest_dir),
             format,
-            mix: a.mix.unwrap_or(a.tracks.is_none()),
+            mix: a.mix.unwrap_or(a.tracks.as_ref().is_none_or(|t| t.is_empty())),
             original: a.original,
             tracks: a.tracks,
             name: a.name,

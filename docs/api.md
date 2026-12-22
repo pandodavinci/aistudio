@@ -22,13 +22,16 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | POST | `/api/songs/{id}/transcribe` | `{"track": "bass"}` → `Job`: adds a muted MIDI track with that stem's notes |
 | POST | `/api/songs/{id}/midi` | `MidiEdit` (name + notes) → `Song`. Notes are in beats of `Song.beats` (else 120 BPM), 0 = first bar line |
 | PATCH / DELETE | `/api/songs/{id}/midi/{track}` | by id or name. `MidiEdit`: name, drums, `synth` (a `Patch`) or `kit` (a `DrumKit`), or `program` (SoundFont), notes (all, or a `range` of beats), transpose → `Song` |
+| GET | `/api/songs/{id}/describe` | → the song bar by bar: chords, energy per track. `?track=bass` (or `mix`) → how that sounds, measured |
+| GET / PUT | `/api/view` | what the app shows (`View`, null when no app is open). The app writes it |
+| POST | `/api/agent/undo`, `/api/agent/redo` | → `AgentChange`: the agent's last change, taken back or made again |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |
 | POST | `/api/jobs/{id}/cancel` | → `Job`. Any kind of job. Returns at once; a running job becomes `cancelled` when it has stopped (seconds). 404 if there is no such job |
 | GET | `/api/music-models` | → `[ModelInfo]` (picker; first available = default). `GenerateRequest.model` picks one |
 | GET | `/api/models` | → `{"state": "unloaded"\|"loading"\|"ready"}` (the music model) |
 | POST | `/api/models/unload` | → `{"state": "unloaded"}`. 409 while a job is running |
-| GET (WebSocket) | `/api/events` | server → client text frames, each one `Event` as JSON: `job`, `song` (added or changed, full song), `song_deleted`, `models` |
+| GET (WebSocket) | `/api/events` | server → client text frames, each one `Event` as JSON: `job`, `song` (added or changed, full song), `song_deleted`, `app` (an `AppCommand` for the app to follow), `agent` (an `AgentChange` to show), `models` |
 | POST | `/mcp` | MCP streamable HTTP |
 
 `Job.song_id`: set from the start for a split job (so a client can show "Splitting… 42%" on that
