@@ -36,9 +36,9 @@ impl State {
     pub fn set_curve(&mut self, new: Automation) {
         let Some(id) = self.sel.clone() else { return };
         let Some(song) = self.songs.iter_mut().find(|s| s.id == id) else { return };
-        self.curves_unsaved.insert((new.track.clone(), new.param.clone()));
+        let key = (new.track.clone(), new.param.clone());
         song.set_curve(new);
-        self.mix_changed();
+        self.mix_changed(Some(key));
     }
 
     /// A drag over the curve: takes the point under the mouse or makes one; a double click removes it.

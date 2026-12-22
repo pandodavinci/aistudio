@@ -84,12 +84,17 @@ impl FlashConfig {
         self.python.is_file() && (self.custom_python || runtime_marker().is_file())
     }
 
+    /// The weights are there, the language model of the wanted precision included. In a folder of the
+    /// user's own the engine finds out itself what it can use.
     pub fn weights_ready(&self) -> bool {
-        let has_dit = self.models.join("dit").join("config.json").is_file();
+        let has = |folder: &str| self.models.join(folder).join("config.json").is_file();
         if self.custom_models {
-            return has_dit;
+            return has("dit");
         }
-        has_dit && self.models.join(".studio-complete").is_file()
+        // `download.py` adds a line for each language model once all of it is there.
+        let complete = std::fs::read_to_string(self.models.join(".studio-complete")).unwrap_or_default();
+        let lm = lm_folder(self.bits);
+        has("dit") && has(lm) && complete.lines().any(|l| l.trim() == lm)
     }
 
     /// Ensure the managed Python venv and Hugging Face weights are installed.
@@ -193,6 +198,17 @@ fn runtime_marker() -> PathBuf {
     crate::stems::music_worker_dir().join(".venv").join(".studio-complete")
 }
 
+/// The language model of a precision. As `lm_folder` in `download.py`.
+fn lm_folder(bits: u8) -> &'static str {
+    match (cfg!(target_os = "macos"), bits) {
+        (true, 8) => "lm-mlx-8bit",
+        (true, _) => "lm-mlx-4bit",
+        (_, 4) => "lm-int4",
+        (_, 16) => "lm",
+        _ => "lm-int8",
+    }
+}
+
 /// LM precision matching the weights on disk (or the default for this platform before download).
 fn lm_bits(models: &Path) -> u8 {
     let has = |d: &str| models.join(d).is_dir();
@@ -229,7 +245,10 @@ pub struct FlashEngine {
     /// False once the engine's stdout closed, i.e. the process is gone.
     alive: Arc<AtomicBool>,
     pid: u32,
-    stdin: Mutex<ChildStdin>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    /// True once the process tree was killed. Held while doing it, and before the child is waited for:
+    /// after that its pid can be another process.
+    killed: Arc<Mutex<bool>>,
     pending: Pending,
     next_request: AtomicU64,
     events: broadcast::Sender<FlashEvent>,
@@ -264,6 +283,8 @@ impl FlashEngine {
         let pid = child.id().unwrap_or(0);
         let mut stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
+        // Before the line below: what the engine starts has to be in the same job object.
+        let tree = process::TreeGuard::new(&child);
         if cfg!(windows) {
             // The engine waits for this line before starting on Windows.
             stdin.write_all(b"{\"op\":\"supervised\"}\n").await?;
@@ -272,12 +293,14 @@ impl FlashEngine {
         let (events, _) = broadcast::channel(1024);
         let pending: Pending = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
+        let killed = Arc::new(Mutex::new(false));
         let engine = Arc::new(Self {
-            tree: std::sync::Mutex::new(process::TreeGuard::new(&child)),
+            tree: std::sync::Mutex::new(tree),
             child: Mutex::new(Some(child)),
             alive: alive.clone(),
             pid,
-            stdin: Mutex::new(stdin),
+            stdin: Arc::new(Mutex::new(stdin)),
+            killed: killed.clone(),
             pending: pending.clone(),
             next_request: AtomicU64::new(1),
             events: events.clone(),
@@ -311,7 +334,7 @@ impl FlashEngine {
             }
             let _ = events.send(FlashEvent::Exited);
             // After a crash its vLLM child lives on and keeps the VRAM.
-            process::terminate_tree(pid).await;
+            kill_once(&killed, pid).await;
         });
         Ok(engine)
     }
@@ -333,12 +356,15 @@ impl FlashEngine {
             bail!("engine exited");
         }
         let line = json!({"version": PROTOCOL, "op": op, "request": id, "data": data}).to_string();
-        {
-            let mut stdin = self.stdin.lock().await;
+        // In a task of its own: a request that is dropped half-way (a cancel) must not leave half a line.
+        let stdin = self.stdin.clone();
+        let write = tokio::spawn(async move {
+            let mut stdin = stdin.lock().await;
             stdin.write_all(line.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
-            stdin.flush().await?;
-        }
+            stdin.flush().await
+        });
+        write.await??;
         rx.await.map_err(|_| anyhow!("engine exited"))?
     }
 
@@ -400,17 +426,71 @@ impl FlashEngine {
     pub async fn shutdown(&self) {
         let mut guard = self.child.lock().await;
         let Some(mut child) = guard.take() else { return };
-        {
-            let mut stdin = self.stdin.lock().await;
-            let _ = stdin.write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n").await;
-            let _ = stdin.flush().await;
-        }
-        // The engine never exits by itself here (its vLLM child keeps it), so wait briefly.
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        // The engine never exits by itself here (its vLLM child keeps it), so wait briefly. Not with
+        // `child.wait()`: that would give its pid away before the tree is killed.
+        let ask = async {
+            {
+                let mut stdin = self.stdin.lock().await;
+                let _ = stdin.write_all(b"{\"version\":1,\"op\":\"shutdown\"}\n").await;
+                let _ = stdin.flush().await;
+            }
+            while self.is_alive() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), ask).await;
         // The vLLM grandchild survives its parent, so always clean the whole group.
-        process::terminate_tree(self.pid).await;
+        kill_once(&self.killed, self.pid).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
         self.tree.lock().unwrap().disarm();
+    }
+}
+
+/// Kill the engine's tree, unless that was done: by `shutdown`, or when its stdout closed.
+async fn kill_once(killed: &Mutex<bool>, pid: u32) {
+    let mut killed = killed.lock().await;
+    if !*killed {
+        process::terminate_tree(pid).await;
+        *killed = true;
+    }
+}
+
+impl Drop for FlashEngine {
+    fn drop(&mut self) {
+        // The guard kills the tree right after this: nothing is left for the task that reads stdout.
+        if let Ok(mut killed) = self.killed.try_lock() {
+            *killed = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weights_of_another_precision_do_not_count() {
+        let models = std::env::temp_dir().join(format!("studio-weights-{}", uuid::Uuid::new_v4().simple()));
+        let add = |folder: &str| {
+            std::fs::create_dir_all(models.join(folder)).unwrap();
+            std::fs::write(models.join(folder).join("config.json"), "{}").unwrap();
+        };
+        let ready = |bits, custom_models| {
+            let none = PathBuf::new;
+            FlashConfig { python: none(), models: models.clone(), out: none(), bits, log_file: none(), extra_args: vec![], custom_python: false, custom_models }.weights_ready()
+        };
+        let (eight, four) = (lm_folder(8), lm_folder(4));
+        add("dit");
+        add(eight);
+        assert!(!ready(8, false), "the download has not finished");
+        std::fs::write(models.join(".studio-complete"), format!("{eight}\n")).unwrap();
+        assert!(ready(8, false) && !ready(4, false) && ready(4, true));
+        // Half a download of the other one.
+        add(four);
+        assert!(!ready(4, false));
+        std::fs::write(models.join(".studio-complete"), format!("{eight}\n{four}\n")).unwrap();
+        assert!(ready(4, false) && ready(8, false));
+        std::fs::remove_dir_all(models).unwrap();
     }
 }

@@ -82,18 +82,27 @@ pub fn flac(samples: &[i16], channels: u16, rate: u32) -> Result<Vec<u8>, String
 /// Write 48 kHz stereo, as FLAC or WAV by the name. The file appears complete or not at all.
 pub fn write(path: &Path, samples: &[i16]) -> Result<(), String> {
     let fail = |e: &dyn std::fmt::Display| format!("write {}: {e}", path.display());
-    let part = path.with_extension("part");
-    if is_flac(path) {
-        std::fs::write(&part, flac(samples, 2, SAMPLE_RATE)?).map_err(|e| fail(&e))?;
-    } else {
-        let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-        let mut w = hound::WavWriter::create(&part, spec).map_err(|e| fail(&e))?;
-        let mut block = w.get_i16_writer(samples.len() as u32);
-        samples.iter().for_each(|s| block.write_sample(*s));
-        block.flush().map_err(|e| fail(&e))?;
-        w.finalize().map_err(|e| fail(&e))?;
+    // After the whole name: `vocals.wav` and `vocals.flac` can be written at the same time.
+    let mut part = path.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let written = (|| {
+        if is_flac(path) {
+            std::fs::write(&part, flac(samples, 2, SAMPLE_RATE)?).map_err(|e| fail(&e))?;
+        } else {
+            let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(&part, spec).map_err(|e| fail(&e))?;
+            let mut block = w.get_i16_writer(samples.len() as u32);
+            samples.iter().for_each(|s| block.write_sample(*s));
+            block.flush().map_err(|e| fail(&e))?;
+            w.finalize().map_err(|e| fail(&e))?;
+        }
+        std::fs::rename(&part, path).map_err(|e| fail(&e))
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&part);
     }
-    std::fs::rename(&part, path).map_err(|e| fail(&e))
+    written
 }
 
 /// Make a FLAC next to a WAV and check that it gives back the same samples. The WAV is left alone.
@@ -132,6 +141,9 @@ mod tests {
                 std::fs::remove_file(flac).unwrap();
             }
         }
+        // Where it can't be put, nothing half-made stays behind.
+        std::fs::create_dir_all(dir.join("taken.wav/x")).unwrap();
+        assert!(write(&dir.join("taken.wav"), &music).is_err() && !dir.join("taken.wav.part").exists());
         assert!(read(&dir.join("none.flac")).is_err());
         std::fs::write(dir.join("bad.flac"), b"not music").unwrap();
         assert!(read(&dir.join("bad.flac")).is_err());

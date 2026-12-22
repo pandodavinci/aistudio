@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use studio_core::{GenerateRequest, ModelInfo, ModelState};
 use tokio_util::sync::CancellationToken;
 
@@ -279,7 +280,7 @@ impl MusicBackend for AceEngineBackend {
         cancel: &CancellationToken,
     ) -> Result<GeneratedAudio> {
         let engine = self.engine(&mut progress, cancel).await?;
-        let options = engine.normalize(engine_input(req)).await?;
+        let options = or_cancelled(cancel, engine.normalize(engine_input(req))).await?;
         let id = new_session();
         compute(&engine, &id, &options, None, req.duration, wav, progress, cancel).await
     }
@@ -296,7 +297,9 @@ impl MusicBackend for AceEngineBackend {
         let (audio, raw) = (take.audio.clone(), engine.audio_path(&source));
         tokio::task::spawn_blocking(move || crate::audio::to_f32(&audio, &raw)).await??;
         let id = new_session();
-        let (options, checkpoint) = engine.fork(&source, &options, take.from_secs, take.seed, &id).await?;
+        // The engine makes this folder: gone again if we stop in between.
+        let _new = SessionDir(engine.session_dir(&id));
+        let (options, checkpoint) = or_cancelled(cancel, engine.fork(&source, &options, take.from_secs, take.seed, &id)).await?;
         drop(dir);
         compute(&engine, &id, &options, Some(&checkpoint), None, wav, progress, cancel).await
     }
@@ -311,6 +314,18 @@ impl MusicBackend for AceEngineBackend {
     }
 }
 
+/// The result of `work`, unless `cancel` comes first.
+async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Cancelled.into()),
+        res = work => res,
+    }
+}
+
+/// How long the engine may take to stop a computation. It does so at its next step, within seconds.
+const STOPS_WITHIN: Duration = Duration::from_secs(15);
+
 fn new_session() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
@@ -324,9 +339,39 @@ impl Drop for SessionDir {
     }
 }
 
-/// Run one computation to its end and write its audio to `wav`, with the retake files beside it.
+/// `compute_until_stopped`, but a cancel always ends it: an engine that does not stop in time is shut down
+/// (the next generation starts a new one), or it would block every job after this one.
 #[allow(clippy::too_many_arguments)]
 async fn compute(
+    engine: &FlashEngine,
+    id: &str,
+    options: &Value,
+    checkpoint: Option<&str>,
+    duration: Option<f64>,
+    wav: &Path,
+    progress: ProgressFn,
+    cancel: &CancellationToken,
+) -> Result<GeneratedAudio> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled.into());
+    }
+    let hangs = async {
+        cancel.cancelled().await;
+        tokio::time::sleep(STOPS_WITHIN).await;
+    };
+    tokio::select! {
+        made = compute_until_stopped(engine, id, options, checkpoint, duration, wav, progress, cancel) => made,
+        _ = hangs => {
+            tracing::warn!("the engine did not stop within {} s: shutting it down", STOPS_WITHIN.as_secs());
+            engine.shutdown().await;
+            Err(Cancelled.into())
+        }
+    }
+}
+
+/// Run one computation to its end and write its audio to `wav`, with the retake files beside it.
+#[allow(clippy::too_many_arguments)]
+async fn compute_until_stopped(
     engine: &FlashEngine,
     id: &str,
     options: &Value,

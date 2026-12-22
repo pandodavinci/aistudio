@@ -98,6 +98,13 @@ pub struct Job {
     pub created_at: u64,
 }
 
+impl Job {
+    /// Queued or running.
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status, JobStatus::Queued | JobStatus::Running)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetakeOf {
     pub song_id: String,
@@ -484,7 +491,8 @@ impl Song {
             let quiet = self.tracks.iter().any(|t| t.name == l.name && t.peak < 0.05);
             let drums = l.name == "drums" || self.midi.iter().any(|m| m.name == l.name && m.drums);
             let level = if !heard || quiet { 0 } else if drums { 2 } else if l.name == "vocals" || l.name == "guitar" { 3 } else { 1 };
-            g.levels.entry(l.name.clone()).or_insert(level);
+            // With fewer levels than that, in the last one.
+            g.levels.entry(l.name.clone()).or_insert(level.min(g.names.len() as u8));
         }
         g.levels.retain(|name, _| layers.iter().any(|l| l.name == *name));
         g
@@ -523,7 +531,8 @@ impl Song {
 
     /// The mix differs from `audio`: faders were moved, or a MIDI track is heard.
     pub fn is_mixed(&self) -> bool {
-        if self.master != TrackMix::default() || !self.automation.is_empty() {
+        // A solo on a MIDI track silences the rest, even if that track itself can't be heard.
+        if self.master != TrackMix::default() || !self.automation.is_empty() || self.midi.iter().any(|m| m.mix.solo) {
             return true;
         }
         let layers = self.layers();

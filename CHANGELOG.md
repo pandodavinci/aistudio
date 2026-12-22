@@ -3,6 +3,18 @@
 What each version can do, in plain words. Where things live in the code, how each was checked, and the known limits:
 [docs/FEATURES.md](docs/FEATURES.md). What comes next: [docs/ROADMAP.md](docs/ROADMAP.md).
 
+## Unreleased
+
+Fixes after a code review.
+- **Sound:** no bursts from muted tracks while a fader is dragged; the same sound on 44.1 and 96 kHz devices; loops up to
+  the very end of a song go on; drum hits before the first bar no longer pile up on it; old echoes don't burst out when a
+  track comes back.
+- **Nothing is lost:** notes and mixes that could not be saved are kept and sent again, also when you close the editor or
+  go to another song.
+- **Server:** stops at once with an agent connected; undoing a beat grid works on songs that had none; exports are safe
+  while notes change.
+- **Windows:** the engine ends with the server even after a crash, and no console windows flash (untested there).
+
 ## 0.1.0 (2026-12-22): the first version
 
 A music studio on your own computer. The app and an AI agent (Claude Code, over MCP) are two equal ways to use it.

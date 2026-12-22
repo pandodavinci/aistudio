@@ -45,6 +45,23 @@ async fn shutdown_signal() {
     }
 }
 
+/// How long requests under way may take once the server stops. The GPU is freed only after that.
+const LAST_REQUESTS: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Serve until `stopping` is cancelled, then let the requests under way end, but not for long: a client
+/// that waits for a job, or never hangs up, must not keep the model on the GPU.
+async fn serve(listener: tokio::net::TcpListener, app: axum::Router, stopping: studio_engine::CancellationToken) -> Result<()> {
+    let too_long = async {
+        stopping.cancelled().await;
+        tokio::time::sleep(LAST_REQUESTS).await;
+    };
+    tokio::select! {
+        served = axum::serve(listener, app).with_graceful_shutdown(stopping.clone().cancelled_owned()) => served?,
+        _ = too_long => tracing::warn!("some requests are still open: stopping without them"),
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -82,7 +99,8 @@ async fn main() -> Result<()> {
         .make_span_with(tower_http::trace::DefaultMakeSpan::new().level(tracing::Level::INFO))
         .on_request(())
         .on_response(tower_http::trace::DefaultOnResponse::new().level(tracing::Level::INFO));
-    let app = api::routes().merge(mcp::routes(state.clone())).with_state(state.clone()).layer(trace);
+    let stopping = studio_engine::CancellationToken::new();
+    let app = api::routes().merge(mcp::routes(state.clone(), stopping.clone())).with_state(state.clone()).layer(trace);
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -102,13 +120,15 @@ async fn main() -> Result<()> {
         tracing::info!("the music model loads on the first generation and unloads after {} idle min", args.idle_unload);
     }
     let (watched, with_app) = (state.clone(), args.with_app);
-    let stop = async move {
+    let stop = stopping.clone();
+    tokio::spawn(async move {
         tokio::select! {
             _ = shutdown_signal() => {}
             _ = watched.last_app_closed(), if with_app => tracing::info!("the app was closed"),
         }
-    };
-    axum::serve(listener, app).with_graceful_shutdown(stop).await?;
+        stop.cancel();
+    });
+    serve(listener, app, stopping).await?;
     tracing::info!("stopping: freeing the GPU…");
     state.shutdown().await;
     tracing::info!("stopped; GPU freed");

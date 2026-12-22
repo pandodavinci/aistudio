@@ -53,12 +53,20 @@ pub fn drums(notes: &[Played], kit: &DrumKit, bank: &samples::Bank, secs: f64) -
     out
 }
 
+/// How long before the start of the song a note can begin: one held for longer is steady by then.
+const MAX_BEFORE: f64 = 60.0;
+
 /// Sum every note into one buffer, on all cores. `play` adds a note to a buffer that starts with it.
+/// Of a note that begins before the song (its start is negative), what sounds after 0 is heard.
 fn in_parallel(notes: &[Played], secs: f64, length: impl Fn(&Played) -> f64 + Sync, play: impl Fn(&Played, &mut [[f32; 2]]) + Sync) -> Vec<[f32; 2]> {
     let total = (secs * RATE as f64).round() as usize;
     let mut out = vec![[0.0f32; 2]; total];
     let frame = |secs: f64| (secs.max(0.0) * RATE as f64) as usize;
-    let mut notes: Vec<&Played> = notes.iter().filter(|n| n.end > n.start && n.end > 0.0 && frame(n.start) < total).collect();
+    let mut notes: Vec<Played> = notes
+        .iter()
+        .map(|n| Played { start: n.start.max(-MAX_BEFORE), ..*n })
+        .filter(|n| n.end > n.start && n.start + length(n) > 0.0 && frame(n.start) < total)
+        .collect();
     notes.sort_by(|a, b| a.start.total_cmp(&b.start));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let (length, play) = (&length, &play);
@@ -69,12 +77,23 @@ fn in_parallel(notes: &[Played], secs: f64, length: impl Fn(&Played) -> f64 + Sy
             .map(|part| {
                 scope.spawn(move || {
                     let from = frame(part[0].start);
-                    let to = part.iter().map(|n| (frame(n.start) + frame(length(n)) + 1).min(total)).max().unwrap_or(from);
+                    // Its frames that lie before the song, and where it ends.
+                    let before = |n: &Played| frame(-n.start);
+                    let end = |n: &Played| frame(n.start).saturating_add(frame(length(n))).saturating_add(1).saturating_sub(before(n)).min(total);
+                    let to = part.iter().map(end).max().unwrap_or(from).max(from);
                     let mut buf = vec![[0.0f32; 2]; to - from];
                     for n in part {
-                        let at = frame(n.start);
-                        let end = (at + frame(length(n)) + 1).min(to);
-                        play(n, &mut buf[at - from..end - from]);
+                        let (at, end, skip) = (frame(n.start), end(n), before(n));
+                        if skip == 0 {
+                            play(n, &mut buf[at - from..end - from]);
+                            continue;
+                        }
+                        let mut whole = vec![[0.0f32; 2]; skip + end];
+                        play(n, &mut whole);
+                        for (o, x) in buf.iter_mut().zip(&whole[skip..]) {
+                            o[0] += x[0];
+                            o[1] += x[1];
+                        }
                     }
                     (from, buf)
                 })
@@ -221,6 +240,23 @@ mod tests {
         let open = drums(&[note(0.0, 0.1, 46)], &kit, &Default::default(), 0.4);
         let cut = drums(&[note(0.0, 0.1, 46), note(0.1, 0.2, 42)], &kit, &Default::default(), 0.4);
         assert!(rms(at(&cut, 0.2, 0.4)) < 0.3 * rms(at(&open, 0.2, 0.4)));
+    }
+
+    #[test]
+    fn notes_before_the_start_do_not_pile_up_on_it() {
+        let kit = DrumKit { reverb: 0.0, ..Default::default() };
+        let drum = |notes: &[Played]| drums(notes, &kit, &Default::default(), 1.0);
+        assert!(peak(&drum(&[note(-30.0, -29.9, 36), note(-20.0, -19.9, 38), note(-10.0, -9.9, 42)])) == 0.0, "long over");
+        // One that still rings at 0 goes on from there, as if the song had begun earlier.
+        let whole = drum(&[note(0.0, 0.1, 49)]);
+        let late = drum(&[note(-0.25, -0.15, 49)]);
+        assert!(peak(&late) > 0.01 && (rms(at(&late, 0.0, 0.2)) / rms(at(&whole, 0.25, 0.45)) - 1.0).abs() < 0.1);
+        let p = Patch { mix: 0.0, detune: 0.0, noise: 0.0, delay: 0.0, reverb: 0.0, chorus: 0.0, ..Default::default() };
+        let whole = synth(&[note(0.0, 1.0, 60)], &p, 0.5, 1.0);
+        let late = synth(&[note(-0.25, 0.75, 60)], &p, 0.5, 1.0);
+        assert!(at(&late, 0.0, 0.7).iter().zip(at(&whole, 0.25, 0.95)).all(|(a, b)| (a[0] - b[0]).abs() < 1e-5));
+        // Absurd lengths are cut off, not a crash.
+        assert!(synth(&[note(-1e300, 1e300, 60), note(0.5, 1e300, 60)], &p, 0.5, 1.0).iter().flatten().all(|s| s.is_finite()));
     }
 
     #[test]

@@ -6,6 +6,10 @@ use crate::fx::{Line, ReverbSide};
 use std::f32::consts::TAU;
 use studio_core::Fx;
 
+/// Far below hearing. Added to what a filter remembers, so that silence does not become denormal
+/// numbers, which are very slow to calculate with.
+const TINY: f32 = 1e-20;
+
 /// A second-order filter (R. Bristow-Johnson's cookbook).
 #[derive(Clone, Copy, Default)]
 struct Biquad {
@@ -58,7 +62,7 @@ impl Biquad {
         for (x, z) in frame.iter_mut().zip(&mut self.z) {
             let y = self.b[0] * *x + z[0];
             z[0] = self.b[1] * *x - self.a[0] * y + z[1];
-            z[1] = self.b[2] * *x - self.a[1] * y;
+            z[1] = self.b[2] * *x - self.a[1] * y + TINY;
             *x = y;
         }
     }
@@ -169,7 +173,7 @@ impl Chain {
             let over = level - fx.threshold;
             let over = if over <= -3.0 { 0.0 } else if over >= 3.0 { over } else { (over + 3.0) * (over + 3.0) / 12.0 };
             let want = over * (1.0 - 1.0 / fx.ratio);
-            self.reduction += (want - self.reduction) * if want > self.reduction { self.attack } else { self.release };
+            self.reduction += (want - self.reduction) * if want > self.reduction { self.attack } else { self.release } + TINY;
             let gain = 10f32.powf(-self.reduction / 20.0) * self.makeup;
             // Attacks that slip through a slow compressor are lifted too: rounded off near full level.
             f = f.map(|x| rounded(x * gain));
@@ -181,7 +185,7 @@ impl Chain {
             let level = 1.0 / (push * 0.95 * (1.0 - lean.tanh().powi(2)).sqrt());
             for (x, dc) in f.iter_mut().zip(&mut self.dc) {
                 let y = ((*x * push + lean).tanh() - lean.tanh()) * level;
-                *dc += (y - *dc) * 0.0005;
+                *dc += (y - *dc) * 0.0005 + TINY;
                 *x = y - *dc;
             }
         }
@@ -193,8 +197,8 @@ impl Chain {
             let heard = [self.echo[0].read(self.echo_len), self.echo[1].read(self.echo_len)];
             for c in 0..2 {
                 // Each echo is duller than the last.
-                self.echo_dull[c] += (heard[c] - self.echo_dull[c]) * 0.4;
-                self.echo[c].push(f[c] + self.echo_dull[1 - c] * fx.echo_repeat);
+                self.echo_dull[c] += (heard[c] - self.echo_dull[c]) * 0.4 + TINY;
+                self.echo[c].push(f[c] + self.echo_dull[1 - c] * fx.echo_repeat + TINY);
             }
             f = [f[0] + heard[0] * fx.echo * 0.8, f[1] + heard[1] * fx.echo * 0.8];
         }
@@ -255,6 +259,19 @@ mod tests {
         let mut chain = Chain::new(&Fx::default(), 0.5);
         assert!(dry.iter().all(|f| chain.run(*f) == *f));
         assert!(!fx(|f| f.mid_hz = 500.0).is_heard(), "a frequency without a gain is not an effect");
+    }
+
+    #[test]
+    fn silence_stays_fast() {
+        // Every filter and follower, then minutes of nothing: no state may end up denormal.
+        let all = fx(|f| (f.low_cut, f.low, f.mid, f.high, f.threshold, f.ratio, f.warmth, f.echo) = (80.0, 3.0, 3.0, 3.0, -30.0, 4.0, 0.5, 0.5));
+        let mut c = Chain::new(&all, 0.5);
+        for f in sine(200.0, 0.5, 0.2).into_iter().chain(std::iter::repeat_n([0.0; 2], 60 * 48_000)) {
+            c.run(f);
+        }
+        let mut states: Vec<f32> = c.filters.iter().filter(|b| b.on).flat_map(|b| b.z.into_iter().flatten()).collect();
+        states.extend([c.reduction, c.dc[0], c.dc[1], c.echo_dull[0], c.echo_dull[1]]);
+        assert!(states.iter().all(|x| !x.is_subnormal() && x.abs() < 1e-6), "{states:?}");
     }
 
     #[test]

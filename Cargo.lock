@@ -3027,6 +3027,7 @@ dependencies = [
  "tracing",
  "uuid",
  "vorbis_rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

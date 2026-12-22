@@ -13,7 +13,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | GET | `/api/songs` | → `[Song]` newest first |
 | GET | `/api/songs/{id}` | → `Song` |
 | PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "sections"?, "game"?, "automation"?: [{"track", "param", "points": [[beat, value]]}], "beats"?: {"bpm", "first", "per_bar"}, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo", "fx"?: `Fx`}}}` → `Song`. A given track's mix is replaced whole |
-| DELETE | `/api/songs/{id}` | → `{"deleted": id}`. Files too, for good. 409 while it is being split |
+| DELETE | `/api/songs/{id}` | → `{"deleted": id}`. Files too, for good. 409 while a split, retake or transcription of it is queued or running |
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued). `then_split: true` chains a split |
 | POST | `/api/import` | `{"path": "/abs/file.flac", "split": true}` → `Job` (queued) |
 | POST | `/api/songs/{id}/split` | → `Job` (queued). 404 if there is no such song; 409 if it is already split, or a split is queued/running |
@@ -26,7 +26,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | GET / PUT | `/api/view` | what the app shows (`View`, null when no app is open). The app writes it |
 | POST | `/api/agent/undo`, `/api/agent/redo` | → `AgentChange`: the agent's last change, taken back or made again |
 | POST | `/api/songs/{id}/arrange` | `{"parts": [{"name", "bar", "bars"}], "title"?}` (bars from 0) → the new `Song` |
-| POST | `/api/songs/{id}/game` | `{"dest_dir", "range": [from, to], "format"?: "ogg", "name"?}` → `{"written", "notes"?}`: one loop per layer |
+| POST | `/api/songs/{id}/game` | `{"dest_dir", "range": [from, to], "format"?: "ogg"\|"wav"\|"flac", "name"?}` → `{"written", "notes"?}`: one loop per layer |
 | GET / POST | `/api/samples` | names / `NewSample`: `{"name", "path"}` or `{"name", "song_id", "track", "range"}` → `{"name"}` |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |

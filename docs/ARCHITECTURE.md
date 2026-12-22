@@ -133,6 +133,8 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
 
 - **GPU lock** (`AppState::gpu`): the queue holds it for a whole job; an unload only `try_lock`s it
   (409 if busy). So an unload can't hit a running job.
+- **Files lock** (`AppState::files`): held to write while audio files are replaced or deleted (notes played again,
+  compression, deleting a song), to read while they are exported, cut or listened to. Order: `gpu`, `files`, `songs`.
 - **Cancel = one `CancellationToken` per job**, created before the job shows as running. It stops any
   job at any point: setup, download, model load, generation, import, split.
 - **Dropped work kills its process tree** (`process::TreeGuard`), so a cancelled future or a stopping
@@ -160,9 +162,10 @@ exports the original file, not the sum of the stems.
   table, and its use in `studio-synth`. Rendering is deterministic: no files, no OS audio features.
 - **The editor owns its copy** while something is unsaved or being saved (one save at a time); otherwise it
   shows what the server says, so an agent's changes appear.
-- **A strip per track** (`strip.rs`): effects, fader and curves, frame by frame. The audio callback runs one per track and
-  one for the whole mix (`MASTER`); `encode::mixdown` runs the same for exports and for `listen`. New settings are built
-  outside the callback and swapped in; what they replace is freed outside too.
+- **A strip per track** (`strip.rs`): effects, fader and curves, frame by frame. The audio callback owns one per track and
+  one for the whole mix (`MASTER`), always at 48 kHz: only the finished sound is resampled for the device; `encode::mixdown` runs the same for exports and for `listen`. New settings are built
+  outside the callback and left in a mailbox per strip (`Mail`); if that is locked just then, the old ones go on for a
+  buffer. What they replace is left there to be freed outside.
 - **Effects are part of `TrackMix`**, so saving, undo and agents get them for free. Curves (`Automation`) are kept per song,
   by track name.
 - **Sections are in bars**, from beat 0 of the grid. Arranging makes a new song: frames, notes and curves are cut at the

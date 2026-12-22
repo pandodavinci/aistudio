@@ -98,7 +98,10 @@ def main():
         if total_bytes > 0:
             emit_frac(min(0.99, done_bytes / total_bytes))
 
-    (out / ".studio-complete").write_text(f"{lm}\n")
+    # One line per language model that is complete: another precision may have been fetched before.
+    marker = out / ".studio-complete"
+    complete = set(marker.read_text().split()) if marker.is_file() else set()
+    marker.write_text("".join(f"{name}\n" for name in sorted(complete | {lm})))
     emit(event="done", models=str(out), lm=lm)
 
 

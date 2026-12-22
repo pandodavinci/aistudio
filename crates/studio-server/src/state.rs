@@ -24,8 +24,10 @@ pub struct AppState {
     queue: mpsc::UnboundedSender<String>,
     /// Who may use the GPU: held by the worker for a whole job, and by an unload.
     gpu: tokio::sync::Mutex<()>,
-    /// Held while a MIDI track is changed and rendered.
-    midi: tokio::sync::Mutex<()>,
+    /// The audio files of the songs: held to write while some are replaced (a MIDI track is changed and
+    /// rendered, old songs are compressed, a song is deleted), and to read while they are exported or cut.
+    /// Taken before `songs`.
+    pub(crate) files: RwLock<()>,
     /// What the app shows, and since when.
     view: Mutex<Option<(View, std::time::Instant)>>,
     /// Open apps (event sockets that say so).
@@ -91,7 +93,7 @@ impl AppState {
             events,
             queue,
             gpu: Default::default(),
-            midi: Default::default(),
+            files: Default::default(),
             view: Default::default(),
             apps: Default::default(),
             history: Default::default(),
@@ -136,17 +138,17 @@ impl AppState {
         self.songs.read().await.iter().find(|s| s.id == id).cloned()
     }
 
-    /// A queued or running split of this song, if any.
-    fn pending_split(&self, song_id: &str) -> Option<Job> {
-        self.jobs
-            .read()
-            .unwrap()
-            .iter()
-            .find(|j| {
-                matches!(&j.spec, JobSpec::Split { song_id: s } if s == song_id)
-                    && matches!(j.status, JobStatus::Queued | JobStatus::Running)
-            })
-            .cloned()
+    /// A queued or running job that works on the files of this song, if any.
+    fn pending_job(&self, song_id: &str) -> Option<Job> {
+        let uses = |spec: &JobSpec| match spec {
+            JobSpec::Split { song_id: s } | JobSpec::Transcribe { song_id: s, .. } | JobSpec::Retake { song_id: s, .. } => s == song_id,
+            JobSpec::Generate(_) | JobSpec::Import(_) => false,
+        };
+        self.jobs.read().unwrap().iter().find(|j| j.is_pending() && uses(&j.spec)).cloned()
+    }
+
+    fn is_queued(&self) -> bool {
+        self.jobs.read().unwrap().iter().any(|j| j.status == JobStatus::Queued)
     }
 
     pub async fn submit(&self, spec: JobSpec) -> Result<Job> {
@@ -182,9 +184,6 @@ impl AppState {
                 if song.is_split() {
                     return Err(Conflict(format!("{} is already split into tracks", song.title)).into());
                 }
-                if let Some(j) = self.pending_split(id) {
-                    return Err(Conflict(format!("already splitting this song (job {})", j.id)).into());
-                }
                 song_id = Some(id.clone());
             }
         }
@@ -199,9 +198,18 @@ impl AppState {
             split_job_id: None,
             created_at: now(),
         };
+        {
+            let mut jobs = self.jobs.write().unwrap();
+            // Under the same lock as the insert: of two requests at once, one is refused.
+            if let JobSpec::Split { song_id: id } = &job.spec
+                && let Some(j) = jobs.iter().find(|j| j.is_pending() && matches!(&j.spec, JobSpec::Split { song_id } if song_id == id))
+            {
+                return Err(Conflict(format!("already splitting this song (job {})", j.id)).into());
+            }
+            jobs.insert(0, job.clone());
+            let _ = self.events.send(Event::Job(job.clone()));
+        }
         tracing::info!("job {} queued: {}", job.id, serde_json::to_string(&job.spec).unwrap_or_default().chars().take(300).collect::<String>());
-        self.jobs.write().unwrap().insert(0, job.clone());
-        let _ = self.events.send(Event::Job(job.clone()));
         let _ = self.queue.send(job.id.clone());
         Ok(job)
     }
@@ -261,7 +269,7 @@ impl AppState {
             .read()
             .unwrap()
             .iter()
-            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .filter(|j| j.is_pending())
             .map(|j| j.id.clone())
             .collect();
         for id in active {
@@ -278,9 +286,11 @@ impl AppState {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
         loop {
             tick.tick().await;
+            // The GPU first: with it in hand no job can start, or have just ended, between look and unload.
+            let Ok(_gpu) = self.gpu.try_lock() else { continue };
             let idle = self.last_activity.lock().unwrap().elapsed();
-            let queued = self.jobs.read().unwrap().iter().any(|j| j.status == JobStatus::Queued);
-            if idle >= after && !queued && self.backends.iter().any(|b| b.is_loaded()) && self.unload().await.is_ok() {
+            if idle >= after && !self.is_queued() && self.backends.iter().any(|b| b.is_loaded()) {
+                self.unload_models().await;
                 tracing::info!("music model was idle for {} min: unloaded to free the GPU", idle.as_secs() / 60);
             }
         }
@@ -289,7 +299,7 @@ impl AppState {
     /// Add a MIDI track (`track` None) or change one, by id or name, and play it into its WAV.
     pub async fn write_midi(&self, song_id: &str, track: Option<&str>, edit: MidiEdit, mix: Option<TrackMix>) -> Result<(Song, String)> {
         // One at a time: rendering happens outside the library lock.
-        let _one = self.midi.lock().await;
+        let _files = self.files.write().await;
         let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
         let mut new = match track {
             Some(t) => song.midi[midi_index(&song, t)?].clone(),
@@ -304,7 +314,7 @@ impl AppState {
         };
         let mut taken: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| *n != new.name).collect();
         taken.extend(STEMS.map(String::from)); // it may be split later
-        taken.push(AUDIO_LAYER.into());
+        taken.extend([AUDIO_LAYER, MASTER].map(String::from));
         apply_midi_edit(&mut new, edit, &taken)?;
         if let Some(mix) = mix {
             new.mix = mix;
@@ -314,7 +324,7 @@ impl AppState {
     }
 
     /// Play a MIDI track into a new WAV and put it in the song, in place of the one with its id.
-    /// The caller holds `midi`.
+    /// The caller holds `files`.
     async fn play_and_store(&self, song: &Song, mut new: MidiTrack, must_exist: bool) -> Result<Song> {
         let song_id = song.id.as_str();
         let old = std::mem::replace(&mut new.path, paths::songs_dir().join(song_id).join("midi").join(format!("{}.flac", new_id())));
@@ -351,6 +361,12 @@ impl AppState {
     }
 
     pub async fn delete_midi(&self, song_id: &str, track: &str) -> Result<Song> {
+        let _files = self.files.write().await;
+        self.remove_midi(song_id, track).await
+    }
+
+    /// The caller holds `files`.
+    async fn remove_midi(&self, song_id: &str, track: &str) -> Result<Song> {
         let mut path = PathBuf::new();
         let song = self
             .change_song(song_id, |s| {
@@ -445,12 +461,12 @@ impl AppState {
         };
         let before = self.song(&change.song_id).await.ok_or_else(|| no_such_song(&change.song_id))?;
         {
-            let _one = self.midi.lock().await;
+            let _files = self.files.write().await;
             for m in &change.midi {
                 match m {
                     (id, None) => {
                         if before.midi.iter().any(|m| &m.id == id) {
-                            self.delete_midi(&change.song_id, id).await?;
+                            self.remove_midi(&change.song_id, id).await?;
                         }
                     }
                     (_, Some(track)) => {
@@ -467,8 +483,9 @@ impl AppState {
                 if let Some(t) = &change.title {
                     s.title = t.clone();
                 }
-                if let Some(b) = change.beats {
-                    move_grid(s, b);
+                if let Some((beats, by_hand)) = change.beats {
+                    move_grid(s, beats);
+                    s.beats_by_hand = by_hand;
                 }
                 for (name, mix) in &change.mix {
                     if let Some(m) = s.mix_mut(name) {
@@ -522,8 +539,8 @@ impl AppState {
 
     /// A new song from bars of this one, in a new order. Every track, note and curve moves along.
     pub async fn arrange(&self, id: &str, req: ArrangeRequest) -> Result<Song> {
-        // No MIDI track may be played again (its file replaced) while it is being cut.
-        let _one = self.midi.lock().await;
+        // No file may be replaced while it is being cut.
+        let _files = self.files.read().await;
         let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
         let grid = song.beats.context("this song has no beat grid to cut it by: set its tempo first")?;
         let bars = studio_engine::listen::bar_times(&grid, song.duration_secs).len() as i64;
@@ -573,10 +590,13 @@ impl AppState {
             created_at: now(),
             ..song.clone()
         };
+        // With the audio before the first bar line come its notes and the curves.
+        let pickup = req.parts[0].bar == 0;
         for m in &mut new.midi {
             let old = std::mem::take(&mut m.notes);
-            for (there, here, len) in &moves {
-                let part = old.iter().filter(|n| (*there..there + len).contains(&(n.start + 1e-6)));
+            for (i, (there, here, len)) in moves.iter().enumerate() {
+                let from = if i == 0 && pickup { f64::NEG_INFINITY } else { *there };
+                let part = old.iter().filter(|n| (from..there + len).contains(&(n.start + 1e-6)));
                 m.notes.extend(part.map(|n| Note { start: n.start - there + here, duration: n.duration.min(there + len - n.start).max(0.01), ..*n }));
             }
             m.id = self::new_id();
@@ -587,6 +607,7 @@ impl AppState {
         }
         for a in &mut new.automation {
             let old = std::mem::take(&mut a.points);
+            a.points.extend(old.iter().filter(|p| pickup && p.0 < 0.0));
             for (there, here, len) in &moves {
                 // Its value at both ends of the part, and the points between.
                 a.points.push((*here, curve_at(&old, *there, &a.param)));
@@ -633,6 +654,7 @@ impl AppState {
                 studio_engine::samples::add_file(path, if new.name.trim().is_empty() { &stem } else { &new.name }).await?
             }
             (None, Some(id)) => {
+                let _files = self.files.read().await;
                 let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
                 let track = match &new.track {
                     Some(t) => song.layers().into_iter().find(|l| l.name == *t).with_context(|| format!("no track {t:?}"))?.path,
@@ -651,12 +673,16 @@ impl AppState {
 
     /// One looping file per level of intensity, a description for programs and one for people.
     pub async fn export_game(&self, id: &str, req: GameExport) -> Result<ExportResult> {
-        drop(self.midi.lock().await);
+        if req.format == ExportFormat::Mp3 {
+            bail!("game layers can't be MP3, which adds silence to every file: use ogg, wav or flac");
+        }
+        let _files = self.files.read().await;
         let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
         let (game, grid) = (song.game_mix(), song.grid());
         let base = req.name.as_deref().filter(|n| !n.trim().is_empty()).map_or_else(|| slug(&song.title), slug);
         std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
-        let [from, to] = req.range;
+        // What there is of it: the files, and what is said about them.
+        let [from, to] = req.range.map(|s| s.clamp(0.0, song.duration_secs));
         let secs = to - from;
         let mut layers = vec![];
         for (i, name) in game.names.iter().enumerate() {
@@ -690,7 +716,7 @@ impl AppState {
             .iter()
             .map(|(name, file, tracks)| serde_json::json!({"name": name, "file": file, "tracks": tracks.iter().map(|t| &t.name).collect::<Vec<_>>()}))
             .collect();
-        let samples = ((to.min(song.duration_secs) * SAMPLE_RATE as f64).round() - (from.max(0.0) * SAMPLE_RATE as f64).round()) as u64;
+        let samples = ((to * SAMPLE_RATE as f64).round() - (from * SAMPLE_RATE as f64).round()) as u64;
         let info = serde_json::json!({
             "title": song.title, "bpm": grid.bpm, "beats_per_bar": grid.per_bar, "sample_rate": SAMPLE_RATE,
             "loop_samples": samples, "loop_seconds": secs, "bars": (secs * grid.bpm / 60.0 / grid.per_bar as f64 * 100.0).round() / 100.0,
@@ -713,9 +739,9 @@ impl AppState {
     pub async fn compress_library(self: Shared) {
         let songs: Vec<Song> = self.songs.read().await.clone();
         for old in songs {
-            // Not while a job reads its audio, nor while its MIDI tracks are being played again.
+            // Not while a job reads its audio, nor while anything else reads or replaces its files.
             let _gpu = self.gpu.lock().await;
-            let _one = self.midi.lock().await;
+            let _files = self.files.write().await;
             let Some(song) = self.song(&old.id).await else { continue };
             let files = |s: &Song| std::iter::once(s.audio.clone()).chain(s.tracks.iter().map(|t| t.path.clone())).chain(s.midi.iter().map(|m| m.path.clone())).collect::<Vec<_>>();
             let wavs: Vec<PathBuf> = files(&song).into_iter().filter(|p| p.extension().is_some_and(|e| e == "wav") && p.starts_with(paths::songs_dir())).collect();
@@ -818,7 +844,7 @@ impl AppState {
                 }
                 // The first bar line of the song, wherever the given one is.
                 let new = Beats { first: b.first.rem_euclid(b.per_bar as f64 * 60.0 / b.bpm), ..b };
-                move_grid(song, new);
+                move_grid(song, Some(new));
                 song.beats_measured = true;
                 song.beats_by_hand = true;
             }
@@ -863,10 +889,16 @@ impl AppState {
 
     /// Delete a song and its files, for good.
     pub async fn delete_song(&self, id: &str) -> Result<()> {
+        let busy = || self.pending_job(id).map(|j| Conflict(format!("a job is working on this song: wait for job {} or cancel it first", j.id)));
+        if let Some(c) = busy() {
+            return Err(c.into());
+        }
+        // Not under an export or a track that is being played.
+        let _files = self.files.write().await;
         let mut songs = self.songs.write().await;
         let i = songs.iter().position(|s| s.id == id).ok_or_else(|| no_such_song(id))?;
-        if self.pending_split(id).is_some() {
-            return Err(Conflict("this song is being split: cancel that first".into()).into());
+        if let Some(c) = busy() {
+            return Err(c.into());
         }
         // Out of the library in one step, so a failure halfway can't leave half a song in it.
         let gone = paths::data_dir().join(format!("deleted-{id}"));
@@ -1138,7 +1170,7 @@ impl AppState {
             && let Some(better) = song.beats.and_then(|b| studio_engine::drum_hits::bars(&heard, &b))
         {
             self.change_song(song_id, |s| {
-                move_grid(s, better);
+                move_grid(s, Some(better));
                 Ok(())
             })
             .await?;
@@ -1173,6 +1205,10 @@ impl AppState {
 
     async fn run_split(self: &Shared, job_id: &str, song_id: &str, cancel: &CancellationToken) -> Result<String> {
         let song = self.song(song_id).await.context("the song was deleted")?;
+        // Its tracks would lose their mix and effects.
+        if song.is_split() {
+            return Err(Conflict(format!("{} is already split into tracks", song.title)).into());
+        }
         self.free_vram_for_split().await;
         let dir = paths::songs_dir().join(song_id);
         // The worker wants a WAV in the song's folder. A copy made for it goes away again, however this
@@ -1192,8 +1228,9 @@ impl AppState {
         let bars = self.bars_by_snare(&drums, song_id).await;
         self.change_song(song_id, |song| {
             song.tracks = tracks;
+            drop_audio_curves(song);
             if let Some(b) = bars.filter(|_| !song.beats_by_hand) {
-                move_grid(song, b);
+                move_grid(song, Some(b));
             }
             tracing::info!("song {} split: {} tracks", song.id, song.tracks.len());
             Ok(())
@@ -1207,8 +1244,8 @@ impl AppState {
     /// Encode a song's mix and/or tracks into `req.dest_dir`. CPU only, so it runs at once
     /// (not in the GPU queue), one thread per file.
     pub async fn export(&self, song_id: &str, req: ExportRequest) -> Result<ExportResult> {
-        // Notes that are being played again right now belong in the export.
-        drop(self.midi.lock().await);
+        // Notes that are being played again right now belong in the export, and no file may go while it runs.
+        let _files = self.files.read().await;
         let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
         let ext = req.format.ext();
         let mut base = req.name.clone().filter(|n| !n.trim().is_empty()).map(|n| slug(&n)).unwrap_or_else(|| slug(&song.title));
@@ -1348,7 +1385,8 @@ struct Change {
     song_id: String,
     what: String,
     title: Option<String>,
-    beats: Option<Beats>,
+    /// The grid (None: there was none), and whether it was set by hand.
+    beats: Option<(Option<Beats>, bool)>,
     mix: Vec<(String, TrackMix)>,
     /// Without points: there was none.
     curves: Vec<Automation>,
@@ -1365,7 +1403,7 @@ impl Change {
         let same = |a: &MidiTrack, b: &MidiTrack| {
             a.name == b.name && a.program == b.program && a.drums == b.drums && a.synth == b.synth && a.kit == b.kit && a.notes == b.notes
         };
-        let beats = to.beats.filter(|_| from.beats != to.beats);
+        let beats = (from.beats != to.beats).then_some((to.beats, to.beats_by_hand));
         let mut midi: Vec<(String, Option<MidiTrack>)> = vec![];
         for m in &to.midi {
             // Moving the grid rewrites every note: that is undone by moving it back.
@@ -1508,9 +1546,18 @@ fn mix_of<'a>(song: &'a mut Song, name: &str) -> Result<&'a mut TrackMix> {
     song.mix_mut(name).with_context(|| format!("the song has no track {name:?}{hint}"))
 }
 
-/// A new beat grid; notes keep sounding when they did.
-fn move_grid(song: &mut Song, new: Beats) {
+/// The whole audio of a split song is not a track any more: its curves could not be changed or removed.
+fn drop_audio_curves(song: &mut Song) {
+    if song.is_split() {
+        song.automation.retain(|a| a.track != AUDIO_LAYER);
+    }
+}
+
+/// A new beat grid, or none; notes keep sounding when they did.
+fn move_grid(song: &mut Song, beats: Option<Beats>) {
     let old = song.grid();
+    song.beats = beats;
+    let new = song.grid();
     for n in song.midi.iter_mut().flat_map(|m| &mut m.notes) {
         n.start = new.at(old.secs(n.start));
         n.duration *= new.bpm / old.bpm;
@@ -1518,7 +1565,6 @@ fn move_grid(song: &mut Song, new: Beats) {
     for p in song.automation.iter_mut().flat_map(|a| &mut a.points) {
         p.0 = new.at(old.secs(p.0));
     }
-    song.beats = Some(new);
 }
 
 /// By id or name.
@@ -1620,6 +1666,8 @@ fn read_song(dir: &Path) -> Option<Song> {
     for m in &mut song.midi {
         m.path = resolve(&m.path, dir, "midi");
     }
+    // Songs that were split before `run_split` did this.
+    drop_audio_curves(&mut song);
     Some(song)
 }
 

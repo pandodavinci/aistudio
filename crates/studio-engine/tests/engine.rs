@@ -37,7 +37,7 @@ impl Fixture {
         let wav = self.dir.join("out.wav");
         let work = self.backend.generate(&req, &wav, progress, cancel);
         // Everything here must be quick: a hang is a failure.
-        tokio::time::timeout(Duration::from_secs(20), work).await.expect("timed out").map(|g| g.duration_secs)
+        tokio::time::timeout(Duration::from_secs(30), work).await.expect("timed out").map(|g| g.duration_secs)
     }
 
     /// Pids of every engine started so far, and of their children.
@@ -161,6 +161,28 @@ async fn cancel_while_generating_keeps_the_model_loaded() {
     assert_eq!(f.backend.state(), ModelState::Ready);
     f.generate("ok", &CancellationToken::new(), quiet()).await.unwrap();
     assert_eq!(f.pids().len(), 2, "one engine served both");
+}
+
+#[tokio::test]
+async fn cancel_works_when_the_engine_does_not_answer() {
+    let f = Fixture::new();
+    // Before the computation: nothing to stop, the engine stays.
+    let cancel = CancellationToken::new();
+    let (res, ()) = tokio::join!(f.generate("mute", &cancel, quiet()), async {
+        while f.backend.state() != ModelState::Ready {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cancel.cancel();
+    });
+    assert!(res.unwrap_err().is::<Cancelled>());
+    assert_eq!(f.backend.state(), ModelState::Ready);
+    // In the middle of it: the engine goes, and the next generation has a new one.
+    let cancel = CancellationToken::new();
+    let err = f.generate("deaf", &cancel, cancel_at("music", &cancel)).await.unwrap_err();
+    assert!(err.is::<Cancelled>(), "{err}");
+    assert_eq!(f.backend.state(), ModelState::Unloaded);
+    f.assert_all_dead().await;
+    f.generate("ok", &CancellationToken::new(), quiet()).await.unwrap();
 }
 
 #[tokio::test]

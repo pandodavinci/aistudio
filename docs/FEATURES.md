@@ -7,11 +7,11 @@ planned is only in [ROADMAP.md](ROADMAP.md). Design and rules the code relies on
 
 ## How to review
 
-1. `cargo test` (85 tests, under a minute, no GPU, weights or sound card).
+1. `cargo test` (110 tests, under a minute, no GPU, weights or sound card).
 2. Read "Core principle" and "Concurrency rules" in ARCHITECTURE.md: most of the code follows from them.
 3. Read "Known limitations" below, so that known things are not reported again.
 4. Where a bug would hurt most:
-   - `state.rs`: the job queue, the locks (`gpu`, `midi`, `songs`), the library on disk, undo.
+   - `state.rs`: the job queue, the locks (`gpu`, `files`, `songs`), the library on disk, undo.
    - `backend.rs`, `flash.rs`, `process.rs`: the engine process, its crash and its cleanup.
    - `audio.rs`, `strip.rs`, `chain.rs`: the audio callback. It must never block, allocate or free.
    - `editor.rs`, `main.rs`: what is unsaved, against what the server or an agent changes meanwhile.
@@ -59,7 +59,7 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 | Model loads into the GPU on first use only (~75–150 s), then stays loaded | `backend.rs` `engine()` | ✅ logs show "model loaded … ready in 74–88 s" |
 | Progress stages: loading model → plan → music (token-based %) → writing audio | `backend.rs` `generate`, `state.rs` `progress` | ✅ seen in gui.log/studiod.log |
 | Engine output (raw f32) → 48 kHz stereo 16-bit FLAC | `audio.rs` `from_f32` | ✅ |
-| Cancel any job, at any point (setup, download, load, generation, retake, import, split, transcription) | `state.rs` `cancel` → the job's `CancellationToken` | ✅ load and generation live on the GPU; `cargo test` |
+| Cancel any job, at any point (setup, download, load, generation, retake, import, split, transcription). An engine that does not stop within 15 s is shut down | `state.rs` `cancel` → the job's `CancellationToken` | ✅ load and generation live on the GPU; `cargo test` |
 | Engine crash: the job fails, the next one starts a new engine | `flash.rs` `is_alive`; `backend.rs` `engine()` | ✅ engine killed mid-job, live; `cargo test` |
 | Swappable music models: `MusicBackend` trait + catalog (ACE Flash default; ACE-Step 1.5 turbo listed, "not installed") | `backend.rs` `catalog`, `AceVariant`; `GET /api/music-models`; GUI model picker | 🟡 listing ✅; only Flash actually runs here |
 | Smaller LM cache (512 MiB) when other apps already use > 600 MiB VRAM (fixes warm-up OOM); `STUDIO_FLASH_KV_MIB` override | `backend.rs` `engine()` | ✅ OOM reproduced at 900 MiB desktop use, then success with the fix |
@@ -69,7 +69,7 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 |---|---|---|
 | Everything is a `Song` (generated or imported) in `songs/<id>/` with `song.json`, `audio.flac`, optional `stems/`, `midi/`, `retake.*` | `studio-core` `Song`; `state.rs` `put_song`, `load_songs` | ✅ |
 | Movable library (paths relative to the song), atomic `song.json` writes | `state.rs` `write_song`, `read_song` | ✅ `cargo test` |
-| Rename; delete for good (GUI asks first; refused while splitting) | `state.rs` `edit_song`, `delete_song`; `view.rs` `song_view` | ✅ REST live; clicks in `cargo test` |
+| Rename; delete for good (GUI asks first; refused while a split, retake or transcription of it is queued or running) | `state.rs` `edit_song`, `delete_song`; `view.rs` `song_view` | ✅ REST live; clicks in `cargo test` |
 | One-time migration of the first layout (generations/ + projects/) into songs/; duplicates and empty folders moved to `legacy/`, nothing deleted | `state.rs` `migrate` | ✅ on a copy, then on the user's real library (4 songs, 3 split) |
 | Song audio is stored as FLAC, without loss; WAV songs from before are converted at start, each checked sample by sample before its WAV goes | `studio-synth` `file.rs`; `state.rs` `compress_library` | ✅ `cargo test`; copies of two real songs, 769 → 211 MB, all 16 files identical |
 | Import an audio file (FLAC/WAV/MP3/OGG/M4A via ffmpeg), split by default, or convert only | `state.rs` `run_import`; `stems.rs` `convert`; `worker/stems.py --convert-only` | ✅ both modes |
@@ -137,7 +137,8 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | `studiod --port N --idle-unload MIN` (env `STUDIO_PORT`, `STUDIO_IDLE_UNLOAD`); prints the `claude mcp add` line | `main.rs` `Args` | ✅ |
 | Idle unload: free the GPU after N minutes with no job (default 10) | `state.rs` `idle_unloader` | ✅ 1 min test: VRAM 11588 → 836 MiB |
 | Graceful stop on Ctrl-C, SIGTERM (Unix), console close (Windows): unload, then exit | `main.rs` `shutdown_signal` | ✅ Ctrl-C/SIGINT (stop in ~4.5 s); ⬜ Windows |
-| Engine process isolation and kill: own process group; SIGTERM then SIGKILL of the group (vLLM child ignores SIGTERM); `taskkill /T /F` on Windows | `process.rs` | ✅ Linux: no leftover processes, VRAM back to baseline after every test; ⬜ Windows |
+| Engine process isolation and kill: own process group; SIGTERM then SIGKILL of the group (vLLM child ignores SIGTERM); `taskkill /T /F` on Windows, and a job object that ends the workers if studiod itself crashes | `process.rs` | ✅ Linux: no leftover processes, VRAM back to baseline after every test; ⬜ Windows (the job object is only type-checked) |
+| Stopping does not wait for connected clients (MCP streams, long requests): 3 s at most, then the GPU is freed | `main.rs` `serve` | ✅ `cargo test`; live with an open MCP stream and WebSocket |
 | Clear "port in use" error | `main.rs` | ✅ |
 
 ### 8. GUI
@@ -164,9 +165,11 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | Any setting can change over the song: a curve under the track ("~"), or `automate` | `strip.rs`; `curves.rs`; `state.rs` `checked_curve` | ✅ filter opening on a real bass measured live; playback = export to the sample |
 | Sections: found, named, split, joined; a click loops one | `structure.rs` `find`; `sections.rs` | 🟡 exact on a made-up song; a first guess on real ones (dense songs: verse or chorus is unclear) |
 | A new arrangement of the sections, as a new song: tracks, notes, effects and curves move along | `state.rs` `arrange`; `arrange.rs` `cut` | ✅ `cargo test`; a 3:25 version of a real song in 0.8 s |
-| Music for games: tracks in layers from calm to intense, heard in the app, exported as loops of exactly the same length (OGG, WAV, FLAC) with a `.json` and a how-to; warns about silent layers | `state.rs` `export_game`; `sections.rs` `game` | ✅ live; lengths checked in the files. ⬜ in a game engine |
+| Music for games: tracks in layers from calm to intense, heard in the app, exported as loops of exactly the same length (OGG, WAV, FLAC; MP3 is refused, it adds gaps) with a `.json` and a how-to; warns about silent layers | `state.rs` `export_game`; `sections.rs` `game` | ✅ live; lengths checked in the files. ⬜ in a game engine |
 | Beat grid measured from the audio; bar lines on every lane; shift the bar by a beat | `beats.rs` `measure`; `view.rs` `ruler`, `grid_overlay`; `main.rs` `shift_bars` | ✅ 5 real songs, mix and drums agree within 0.06 BPM; `cargo test` on synthetic songs. Which beat starts the bar is a guess |
 | A/B loop: drag on the ruler, snaps to beats | `main.rs` `drag_loop`; `audio.rs` `set_loop` | ✅ dragged in the real app; no step at the seam in `cargo test`. ⬜ confirmed by ear |
+| Mix and notes are saved one request at a time; what fails stays unsaved and is sent again with the next change or when the server is back; an export waits for them | `main.rs` `save_mix`, `export_once_saved`; `editor.rs` `editor_saved` | ✅ `cargo test`. ⬜ in the real app |
+| Playback at any device rate: mixed at 48 kHz, resampled (linear) at the end | `audio.rs` `Resampler` | ✅ `cargo test` at 44.1, 48 and 96 kHz. ⬜ on such a device |
 | Seamless loop export | `encode.rs` `cut_loop` | ✅ `cargo test` |
 | Retake from the playhead: a new song, the same up to there, newly composed to the end | `backend.rs` `retake`; `state.rs` `run_retake` | ✅ live, and a retake of a retake; 7–10 s with the model loaded |
 | MIDI tracks: made in the app ("+ Synth track", "+ Drum machine"), by an agent, or from a stem; note lanes | `state.rs` `write_midi`; `synth.rs` `render`; `view.rs` `note_lane` | ✅ live; `cargo test` |
@@ -199,7 +202,7 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 |---|---|---|
 | First use: `uv sync` of `worker/music/` (own Python environment), then the weights from Hugging Face into `<data>/models/ace-music-flash` | `flash.rs` `ensure_ready`; `worker/music/download.py` | ✅ from a blank machine state by the external reviewer (54 s + 91 s for 8.6 GB) |
 | An interrupted setup or download is resumed, not taken for complete | `flash.rs` `runtime_marker`, `weights_ready` | 🟡 by design; not interrupted live |
-| Overrides: `STUDIO_FLASH_PYTHON` / `ACEMUSIC_PYTHON`, `STUDIO_FLASH_MODELS`, `STUDIO_FLASH_BITS`; precision follows the folders on disk | `flash.rs` `discover`, `lm_bits` | ✅ |
+| Overrides: `STUDIO_FLASH_PYTHON` / `ACEMUSIC_PYTHON`, `STUDIO_FLASH_MODELS`, `STUDIO_FLASH_BITS`; precision follows the folders on disk; another `STUDIO_FLASH_BITS` downloads that language model too | `flash.rs` `discover`, `lm_bits`, `weights_ready` | ✅ the new download: `cargo test` and `download.py` with a fake hub |
 
 ### 12. Platforms
 - **Linux:** everything above.
@@ -210,14 +213,14 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
   - Nothing has been run on a Mac.
 
 ## Automated tests
-`cargo test`: 85 tests in under a minute, no GPU or weights.
-- `studio-server` (28, with a fake model): queue, cancel, unload, HTTP codes, export, mix, effects, curves, MIDI, samples,
+`cargo test`: 110 tests in under a minute, no GPU or weights.
+- `studio-server` (39, with a fake model): queue, cancel, unload, stopping with clients connected, HTTP codes, export, mix, effects, curves, MIDI, samples,
   retake, agent undo, the app's view, sections, arranging, game layers, library move and migration.
-- `studio-engine/tests/engine.rs` (7, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
-- `studio-engine` units (12): chords, sound measurements, beats, sections, cutting, loops, `.mid` bytes, drum listener.
-- `studio-synth` (16): every effect, curves, samples, levels, pitch, repeatable output.
-- `studio-gui` (21): editors, effects, sections, following an agent, unsaved changes, the audio callback (playback =
-  export to the sample). `studio-core` (1): drum patterns as text.
+- `studio-engine/tests/engine.rs` (8, Unix, with `fake_engine.py`): crash recovery, cancel (also of an engine that hangs), retake, no process left behind.
+- `studio-engine` units (13): which weights are there, chords, sound measurements, beats, sections, cutting, loops, `.mid` bytes, drum listener.
+- `studio-synth` (19): every effect, curves, samples, levels, pitch, repeatable output.
+- `studio-gui` (30): editors, effects, sections, following an agent, unsaved and failed saves, the audio callback (playback =
+  export to the sample at 48 kHz; the same sound at other device rates). `studio-core` (1): drum patterns as text.
 
 Everything else was verified by:
 - running the real binaries against a copy of the library;

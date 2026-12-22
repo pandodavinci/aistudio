@@ -17,7 +17,7 @@ use crate::state::{AppState, Shared, load_songs, migrate, write_song};
 
 /// "Loads", reports progress, then works until `finish` (or a cancel), and writes a short WAV.
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     loading: AtomicBool,
     loaded: AtomicBool,
     generating: AtomicBool,
@@ -118,7 +118,7 @@ fn temp_dir() -> PathBuf {
     dir
 }
 
-fn server() -> (Shared, Arc<Fake>) {
+pub(crate) fn server() -> (Shared, Arc<Fake>) {
     data_dir();
     let fake = Arc::new(Fake::default());
     let (state, queue) = AppState::with_backends(vec![fake.clone()]).unwrap();
@@ -931,4 +931,189 @@ async fn a_failed_split_keeps_the_song() {
         assert_eq!(wav.exists(), format == "wav", "only the copy made for the splitter goes away");
         state.clone().compress_library().await;
     }
+}
+
+/// A split song (drums and bass) in the library's folder, for tests that put it in a server themselves.
+/// FLACs: servers of other tests share the folder, and compress the WAVs they find.
+pub(crate) fn song_on_disk(id: &str) -> Song {
+    let dir = data_dir().join("songs").join(id);
+    std::fs::create_dir_all(dir.join("stems")).unwrap();
+    write_wav(&dir.join("audio.flac"));
+    let track = |n: &str| {
+        let path = dir.join(format!("stems/{n}.flac"));
+        write_wav(&path);
+        Track { name: n.into(), path, peak: 0.4, mix: Default::default() }
+    };
+    let tracks = vec![track("drums"), track("bass")];
+    Song { id: id.into(), audio: dir.join("audio.flac"), tracks, ..split_song(&data_dir().join(format!("template-{id}"))).1 }
+}
+
+async fn server_with(song: Song) -> (Shared, Arc<Fake>) {
+    let (state, fake) = server();
+    *state.songs.write().await = vec![song];
+    (state, fake)
+}
+
+fn notes_track(name: &str, start: f64) -> MidiEdit {
+    MidiEdit { name: Some(name.into()), notes: Some(vec![Note { start, duration: 0.5, pitch: 60, velocity: 100 }]), ..Default::default() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_track_takes_the_name_of_the_whole_mix() {
+    let (state, _fake) = server_with(song_on_disk("t-master")).await;
+    let (song, id) = state.write_midi("t-master", None, notes_track("master", 0.0), None).await.unwrap();
+    assert_eq!(song.midi[0].name, "master 2");
+    let (song, _) = state.write_midi("t-master", Some(&id), MidiEdit { name: Some("master".into()), ..Default::default() }, None).await.unwrap();
+    assert_eq!(song.midi[0].name, "master 2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_the_first_beat_grid_takes_it_away() {
+    let mut song = song_on_disk("t-grid");
+    song.automation = vec![Automation { track: "drums".into(), param: "volume".into(), points: vec![(0.0, 1.0), (1.0, 0.0)] }];
+    let (state, _fake) = server_with(song).await;
+    let (before, _) = state.write_midi("t-grid", None, notes_track("lead", 0.5), None).await.unwrap();
+    let grid = Beats { bpm: 90.0, first: 0.2, per_bar: 3 };
+    let after = state.edit_song("t-grid", SongEdit { beats: Some(grid), ..Default::default() }).await.unwrap();
+    state.agent_changed(&before, &after, "beat grid");
+    state.undo(None, false).await.unwrap();
+    let undone = state.song("t-grid").await.unwrap();
+    assert!(undone.beats.is_none() && !undone.beats_by_hand);
+    assert!((undone.midi[0].notes[0].start - 0.5).abs() < 1e-9 && (undone.automation[0].points[1].0 - 1.0).abs() < 1e-9);
+    state.undo(None, true).await.unwrap();
+    let redone = state.song("t-grid").await.unwrap();
+    assert!(redone.beats == Some(grid) && redone.beats_by_hand);
+    assert!((grid.secs(redone.midi[0].notes[0].start) - 0.25).abs() < 1e-9);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exports_survive_notes_that_change_meanwhile() {
+    let (state, _fake) = server_with(song_on_disk("t-export")).await;
+    let (_, track) = state.write_midi("t-export", None, notes_track("lead", 0.0), None).await.unwrap();
+    let dest_dir = temp_dir();
+    let writer = {
+        let (state, track) = (state.clone(), track.clone());
+        tokio::spawn(async move {
+            for i in 0..40 {
+                let edit = MidiEdit { transpose: Some(if i % 2 == 0 { 1 } else { -1 }), ..Default::default() };
+                state.write_midi("t-export", Some(&track), edit, None).await.unwrap();
+            }
+        })
+    };
+    while !writer.is_finished() {
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original: false, tracks: None, range: None, daw: false, name: None };
+        state.export("t-export", req).await.unwrap();
+        let game = GameExport { dest_dir: dest_dir.clone(), range: [0.0, 0.5], format: ExportFormat::Wav, name: None };
+        state.export_game("t-export", game).await.unwrap();
+    }
+    writer.await.unwrap();
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_song_is_split_once_and_kept_while_a_job_needs_it() {
+    let mut song = song_on_disk("t-busy");
+    let tracks = std::mem::take(&mut song.tracks);
+    song.can_retake = true;
+    let (state, fake) = server_with(song).await;
+    // Something long in front, so that the others stay queued.
+    let blocker = state.submit(generate("blocker")).await.unwrap();
+    until("the blocker to run", || fake.generating.load(SeqCst)).await;
+    let split = || {
+        let state = state.clone();
+        tokio::spawn(async move { state.submit(JobSpec::Split { song_id: "t-busy".into() }).await })
+    };
+    let mut queued = vec![];
+    for asked in (0..16).map(|_| split()).collect::<Vec<_>>() {
+        queued.extend(asked.await.unwrap().ok());
+    }
+    assert_eq!(queued.len(), 1, "of sixteen at once");
+    let refused = async || http(&state, "DELETE", "/api/songs/t-busy", "").await.0 == StatusCode::CONFLICT;
+    assert!(refused().await);
+
+    // It was split some other way before the job's turn: its tracks and their mix stay.
+    state.change_song("t-busy", |s| { s.tracks = tracks; s.tracks[0].mix.volume = 0.5; Ok(()) }).await.unwrap();
+    state.cancel(&blocker.id).unwrap();
+    let job = finished(&state, &queued[0].id).await;
+    assert!(job.status == JobStatus::Failed && job.error.unwrap().contains("already split"));
+    assert_eq!(state.song("t-busy").await.unwrap().tracks[0].mix.volume, 0.5);
+
+    // Retakes and transcriptions read its files too.
+    fake.generating.store(false, SeqCst);
+    for spec in [JobSpec::Retake { song_id: "t-busy".into(), from_secs: 0.1, seed: None }, JobSpec::Transcribe { song_id: "t-busy".into(), track: "bass".into() }] {
+        let blocker = state.submit(generate("blocker")).await.unwrap();
+        until("the blocker to run", || fake.generating.load(SeqCst)).await;
+        let job = state.submit(spec).await.unwrap();
+        assert!(refused().await);
+        state.cancel(&job.id).unwrap();
+        state.cancel(&blocker.id).unwrap();
+        finished(&state, &blocker.id).await;
+        until("the blocker to end", || !fake.generating.load(SeqCst)).await;
+    }
+    assert_eq!(http(&state, "DELETE", "/api/songs/t-busy", "").await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pickup_stays_in_front_of_the_first_bar() {
+    let mut song = song_on_disk("t-pickup");
+    song.beats = Some(Beats { bpm: 300.0, first: 0.1, per_bar: 1 });
+    song.automation = vec![Automation { track: "drums".into(), param: "volume".into(), points: vec![(-0.4, 0.2), (0.0, 1.0)] }];
+    let (state, _fake) = server_with(song).await;
+    state.write_midi("t-pickup", None, notes_track("lead", -0.25), None).await.unwrap();
+    let part = |bar| Section { name: "A".into(), bar, bars: 1 };
+    let new = state.arrange("t-pickup", ArrangeRequest { parts: vec![part(0), part(0)], title: None }).await.unwrap();
+    assert_eq!(new.midi[0].notes.iter().map(|n| n.start).collect::<Vec<_>>(), [-0.25], "once, in front");
+    assert_eq!(new.automation[0].points[0], (-0.4, 0.2));
+    let new = state.arrange("t-pickup", ArrangeRequest { parts: vec![part(1), part(0)], title: None }).await.unwrap();
+    assert!(new.midi[0].notes.is_empty() && new.automation[0].points[0].0 == 0.0, "not when the song begins elsewhere");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_layers_say_what_they_are() {
+    let (state, _fake) = server_with(song_on_disk("t-game")).await;
+    let dest_dir = temp_dir();
+    let body = |format: &str| format!(r#"{{"dest_dir": "{}", "range": [0.1, 9], "format": "{format}", "name": "x"}}"#, dest_dir.display());
+    assert_eq!(http(&state, "POST", "/api/songs/t-game/game", &body("mp3")).await.0, StatusCode::BAD_REQUEST, "over REST too");
+    assert_eq!(http(&state, "POST", "/api/songs/t-game/game", &body("wav")).await.0, StatusCode::OK);
+    let info: serde_json::Value = serde_json::from_slice(&std::fs::read(dest_dir.join("x.json")).unwrap()).unwrap();
+    // The song ends at 0.5 s.
+    assert_eq!((info["loop_samples"].as_u64(), info["loop_seconds"].as_f64(), info["bars"].as_f64()), (Some(19_200), Some(0.4), Some(0.2)));
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[test]
+fn old_curves_of_the_whole_audio_go_when_a_song_is_split() {
+    let mut song = song_on_disk("t-curves");
+    let curve = |track: &str| Automation { track: track.into(), param: "volume".into(), points: vec![(0.0, 0.5)] };
+    song.automation = vec![curve(AUDIO_LAYER), curve("bass")];
+    write_song(song.audio.parent().unwrap(), &song).unwrap();
+    let read = load_songs(&data_dir().join("songs")).into_iter().find(|s| s.id == "t-curves").unwrap();
+    assert_eq!(read.automation, [curve("bass")]);
+}
+
+#[test]
+fn a_silent_solo_still_changes_the_mix() {
+    let mut song = song_on_disk("t-solo");
+    song.midi = vec![MidiTrack { id: "m".into(), name: "lead".into(), program: 0, drums: false, synth: None, kit: None, notes: vec![], path: PathBuf::new(), mix: TrackMix { volume: 0.0, ..Default::default() } }];
+    assert!(!song.is_mixed());
+    song.midi[0].mix.solo = true;
+    assert!(song.is_mixed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_never_hangs_up_does_not_keep_the_server() {
+    let (state, _fake) = server();
+    let stopping = CancellationToken::new();
+    // An MCP client, and a request that takes for ever.
+    let forever = axum::Router::new().route("/forever", axum::routing::get(async || std::future::pending::<()>().await));
+    let app = crate::mcp::routes(state.clone(), stopping.clone()).with_state(state).merge(forever);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = tokio::spawn(crate::serve(listener, app, stopping.clone()));
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    use tokio::io::AsyncWriteExt;
+    client.write_all(b"GET /forever HTTP/1.1\r\nhost: localhost\r\n\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    stopping.cancel();
+    tokio::time::timeout(Duration::from_secs(8), served).await.expect("it hangs").unwrap().unwrap();
 }

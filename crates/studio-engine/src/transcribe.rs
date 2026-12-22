@@ -21,7 +21,9 @@ pub struct HeardNote {
 /// Dropping the returned future kills the worker.
 pub async fn transcribe(wav: &Path, stem: &str, mut progress: ProgressFn) -> Result<Vec<HeardNote>> {
     let worker = crate::stems::worker_dir();
-    let log_path = studio_core::paths::logs_dir().join("midi.log");
+    let logs = studio_core::paths::logs_dir();
+    std::fs::create_dir_all(&logs)?;
+    let log_path = logs.join("midi.log");
     let log = std::fs::File::create(&log_path)?;
     let mut cmd = Command::new(crate::stems::uv());
     cmd.arg("run").arg("--project").arg(&worker).arg("python").arg(worker.join("midi.py"));

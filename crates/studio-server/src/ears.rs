@@ -12,6 +12,7 @@ use crate::state::{AppState, NotFound, effect_curves};
 impl AppState {
     /// What happens in a song, bar by bar: its chords, how loud each track is, what the voice sings.
     pub async fn describe_song(&self, id: &str) -> Result<Value> {
+        let _files = self.files.read().await;
         let song = self.song(id).await.ok_or_else(|| NotFound(format!("no such song: {id}")))?;
         tokio::task::spawn_blocking(move || {
             let grid = song.grid();
@@ -54,6 +55,7 @@ impl AppState {
 
     /// What a track, or the whole mix (`track` None), sounds like, in a range of seconds.
     pub async fn describe_sound(&self, id: &str, track: Option<&str>, range: Option<(f64, f64)>) -> Result<Value> {
+        let _files = self.files.read().await;
         let song = self.song(id).await.ok_or_else(|| NotFound(format!("no such song: {id}")))?;
         let layers = song.layers();
         let chosen = match track {

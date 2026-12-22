@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Stands in for `python -m acemusic.engine`: same JSON Lines protocol, no GPU, no weights.
 
-The caption picks the behaviour: "crash" dies mid-job, "slow" runs until cancelled. A file named
+The caption picks the behaviour: "crash" dies mid-job, "slow" runs until cancelled, "deaf" answers
+nothing any more once it has started, "mute" not even the first question about it. A file named
 `never-ready` in --models makes it load forever. Each start appends its pid to <out>/pids, along
 with a child that, like vLLM's, outlives its parent and ignores SIGTERM.
 """
@@ -24,9 +25,12 @@ def send(**msg):
     print(json.dumps(dict(version=1, **msg)), flush=True)
 
 
+deaf = False
 for line in sys.stdin:
     msg = json.loads(line)
     op, data = msg["op"], msg.get("data")
+    if deaf or (op == "normalize" and data["caption"] == "mute"):
+        continue
     if op == "shutdown":
         continue  # like the real one: it does not exit by itself
     result = {}
@@ -50,7 +54,8 @@ for line in sys.stdin:
         send(kind="progress", job=job["id"], data={"event": "lm_progress", "stage": "music", "tokens": 5})
         if job["options"]["caption"] == "crash":
             os._exit(1)
-        if job["options"]["caption"] != "slow":
+        deaf = job["options"]["caption"] == "deaf"
+        if job["options"]["caption"] not in ("slow", "deaf"):
             d = out / "versions" / job["id"]
             d.mkdir(parents=True, exist_ok=True)
             level = 0.5 if job.get("checkpoint") else 0.25

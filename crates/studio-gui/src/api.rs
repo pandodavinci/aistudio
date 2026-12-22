@@ -49,7 +49,9 @@ pub enum Msg {
     CancelAsked(String, Result<Job, String>),
     /// Time to save the mix the user changed.
     SaveMix,
-    /// Renaming, saving the mix or deleting did not work ("rename failed: …"). Success comes as an event.
+    /// The server has the mix we sent for this song, or refused it.
+    MixSaved(String, Result<(), String>),
+    /// Renaming or deleting did not work ("rename failed: …"). Success comes as an event.
     EditFailed(String),
     /// Time to save what the editor changed.
     SaveEditor,
@@ -145,7 +147,15 @@ pub fn cancel(inbox: &Arc<Inbox>, job_id: &str) {
     let id = job_id.to_string();
     post(inbox, format!("/api/jobs/{job_id}/cancel"), serde_json::json!({}), 10, |r| Msg::CancelAsked(id, r));
 }
-/// Rename and/or save the mix. `what` names it in the error.
+/// Save the mix. Always answers with `MixSaved`: the next save waits for it.
+pub fn save_mix(inbox: &Arc<Inbox>, id: &str, edit: SongEdit) {
+    let (inbox, id) = (inbox.clone(), id.to_string());
+    std::thread::spawn(move || {
+        let res = send::<Song>("PATCH", &format!("/api/songs/{id}"), &serde_json::to_value(edit).unwrap(), 10);
+        inbox.push(Msg::MixSaved(id, res.map(|_| ())));
+    });
+}
+/// Rename, or change something else that is not the mix. `what` names it in the error.
 pub fn edit_song(inbox: &Arc<Inbox>, id: &str, edit: SongEdit, what: &'static str) {
     let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
     std::thread::spawn(move || if let Err(e) = send::<Song>("PATCH", &path, &serde_json::to_value(edit).unwrap(), 10) {
@@ -217,16 +227,11 @@ pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
 pub fn retake(inbox: &Arc<Inbox>, song_id: &str, from_secs: f64) {
     post(inbox, format!("/api/songs/{song_id}/retake"), RetakeRequest { from_secs, seed: None }, 10, |r| Msg::Asked(Ask::Retake, r));
 }
-/// Save the mix, then export it. Export runs synchronously on the server (a few seconds per
-/// minute of audio): long timeout.
-pub fn export(inbox: &Arc<Inbox>, song_id: &str, mix: SongEdit, req: &ExportRequest) {
-    let (inbox, id) = (inbox.clone(), song_id.to_string());
-    let (mix, req) = (serde_json::to_value(mix).unwrap(), serde_json::to_value(req).unwrap());
-    std::thread::spawn(move || {
-        let res = send::<Song>("PATCH", &format!("/api/songs/{id}"), &mix, 10)
-            .and_then(|_| send("POST", &format!("/api/songs/{id}/export"), &req, 600));
-        inbox.push(Msg::Exported(id, res));
-    });
+/// Export the song as the server has it. Runs synchronously there (a few seconds per minute of audio):
+/// long timeout.
+pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: ExportRequest) {
+    let id = song_id.to_string();
+    post(inbox, format!("/api/songs/{song_id}/export"), req, 600, |r| Msg::Exported(id, r));
 }
 /// Slow (up to ~15 s): the server answers once the GPU is free.
 pub fn unload(inbox: &Arc<Inbox>) {

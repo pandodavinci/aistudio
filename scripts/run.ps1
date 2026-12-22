@@ -17,21 +17,25 @@ $Port = if ($env:STUDIO_PORT) { $env:STUDIO_PORT } else { "7777" }
 function Test-Server { try { Invoke-RestMethod "http://127.0.0.1:$Port/api/health" -TimeoutSec 1 | Out-Null; $true } catch { $false } }
 $Server = ".\target\release\studiod.exe"; $Gui = ".\target\release\studio-gui.exe"
 
+# "Stop" above is only about PowerShell's own errors: a failed build would start the programs of the last one.
+function Build { cargo build --release @args; if ($LASTEXITCODE -ne 0) { Write-Host "The build failed."; exit $LASTEXITCODE } }
+
 switch ($Mode) {
-  "server" { cargo build --release -p studio-server; & $Server @Rest; exit $LASTEXITCODE }
+  "server" { Build -p studio-server; & $Server @Rest; exit $LASTEXITCODE }
   "gui" {
-    cargo build --release -p studio-gui
+    Build -p studio-gui
     if (-not (Test-Server)) { Write-Host "No server on port $Port yet: start one with '.\scripts\run.ps1 server'." }
     & $Gui; exit $LASTEXITCODE
   }
   "app" {
-    cargo build --release -p studio-server -p studio-gui
+    Build -p studio-server -p studio-gui
     if (Test-Server) { Write-Host "Using the server already running on port $Port."; & $Gui; exit $LASTEXITCODE }
     # Start-Process rejects an empty -ArgumentList.
     $ServerArgs = @{}; if ($Rest.Count -gt 0) { $ServerArgs.ArgumentList = $Rest }
     $p = Start-Process -FilePath $Server @ServerArgs -PassThru -NoNewWindow
     try {
-      for ($n = 0; $n -lt 50 -and -not (Test-Server); $n++) { Start-Sleep -Milliseconds 100 }
+      for ($n = 0; $n -lt 50 -and -not $p.HasExited -and -not (Test-Server); $n++) { Start-Sleep -Milliseconds 100 }
+      if ($p.HasExited) { Write-Host "The studio server stopped right away (see above)."; exit 1 }
       & $Gui
     } finally {
       Write-Host "Stopping studio server and freeing the GPU..."

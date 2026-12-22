@@ -30,6 +30,8 @@ enum Gesture {
 }
 
 pub struct Editor {
+    /// Id of the song.
+    pub song: String,
     pub track: String,
     pub name: String,
     pub drums: bool,
@@ -56,8 +58,12 @@ pub struct Editor {
     pub show_sound: bool,
     pub notes_changed: bool,
     pub sound_changed: bool,
+    /// A General MIDI program was chosen and is not sent yet.
+    program: Option<u8>,
     /// A save is under way: what the server says meanwhile is older than what we have.
     pub saving: bool,
+    /// What that save holds: (notes, sound, program).
+    sent: (bool, bool, Option<u8>),
     /// Something to hear at once: this note with the current sound.
     pub audition: Option<(u8, u8)>,
 }
@@ -66,12 +72,12 @@ impl Editor {
     pub fn new(song: &Song, m: &MidiTrack, at_secs: f64) -> Editor {
         let grid = song.grid();
         let mut e = Editor {
-            track: m.id.clone(), name: m.name.clone(), drums: m.drums, notes: m.notes.clone(),
+            song: song.id.clone(), track: m.id.clone(), name: m.name.clone(), drums: m.drums, notes: m.notes.clone(),
             synth: m.synth.clone().unwrap_or_else(|| Patch::for_program(m.program)), kit: m.kit.clone().unwrap_or_default(),
             grid, song_secs: song.duration_secs,
             bar: ((grid.at(at_secs) / grid.per_bar as f64).floor() as i64).max(0), bars: if m.drums { 2 } else { 4 }, low: 48,
             selected: None, piece: "kick", velocity: NORMAL, snap: 0.25, length: 1.0, gesture: Gesture::None,
-            undo: vec![], redo: vec![], show_sound: false, notes_changed: false, sound_changed: false, saving: false, audition: None,
+            undo: vec![], redo: vec![], show_sound: false, notes_changed: false, sound_changed: false, program: None, saving: false, sent: (false, false, None), audition: None,
         };
         // Where the notes are.
         let mut pitches: Vec<i32> = m.notes.iter().map(|n| n.pitch as i32).collect();
@@ -82,7 +88,7 @@ impl Editor {
 
     /// The server's version of the track, unless ours is newer.
     pub fn sync(&mut self, song: &Song, m: &MidiTrack) {
-        if self.notes_changed || self.sound_changed || self.saving || self.gesture != Gesture::None { return; }
+        if self.unsaved() || self.gesture != Gesture::None { return; }
         (self.grid, self.song_secs, self.name) = (song.grid(), song.duration_secs, m.name.clone());
         if self.notes != m.notes {
             self.notes = m.notes.clone();
@@ -91,6 +97,11 @@ impl Editor {
         self.synth = m.synth.clone().unwrap_or_else(|| Patch::for_program(m.program));
         self.kit = m.kit.clone().unwrap_or_default();
     }
+
+    /// There are changes to send.
+    fn dirty(&self) -> bool { self.notes_changed || self.sound_changed || self.program.is_some() }
+    /// The server does not have everything yet.
+    pub fn unsaved(&self) -> bool { self.dirty() || self.saving }
 
     fn per_bar(&self) -> f64 { self.grid.per_bar as f64 }
     fn from(&self) -> f64 { self.bar as f64 * self.per_bar() }
@@ -107,7 +118,9 @@ impl Editor {
         if !(self.bar..self.bar + self.bars).contains(&bar) { self.go(bar); }
     }
 
+    /// Before the notes change as a whole. A drag that is under way ends: its note may be gone, or be another.
     fn remember(&mut self) {
+        self.gesture = Gesture::None;
         self.undo.push(self.notes.clone());
         if self.undo.len() > 200 { self.undo.remove(0); }
         self.redo.clear();
@@ -119,6 +132,7 @@ impl Editor {
         let Some(notes) = from.pop() else { return };
         to.push(std::mem::replace(&mut self.notes, notes));
         self.selected = None;
+        self.gesture = Gesture::None;
         self.notes_changed = true;
     }
 
@@ -134,7 +148,7 @@ impl Editor {
     /// The strength of the selected note, and of the next ones.
     pub fn set_velocity(&mut self, v: u8) {
         self.velocity = v;
-        if let Some(i) = self.selected && self.notes[i].velocity != v {
+        if let Some(i) = self.selected && self.notes.get(i).is_some_and(|n| n.velocity != v) {
             self.remember();
             self.notes[i].velocity = v;
             self.notes_changed = true;
@@ -206,6 +220,7 @@ impl Editor {
             }
             Phase::Move | Phase::Up => {
                 match self.gesture.clone() {
+                    Gesture::Move { i, .. } | Gesture::Stretch { i } if i >= self.notes.len() => {}
                     Gesture::Move { i, from } => {
                         let start = self.snapped(from.start + beat);
                         let n = &mut self.notes[i];
@@ -262,16 +277,36 @@ impl Editor {
     }
 
     pub fn to_save(&mut self) -> Option<MidiEdit> {
-        if self.saving || !(self.notes_changed || self.sound_changed) { return None; }
+        if self.saving || !self.dirty() { return None; }
+        // A sound that was shaped after the program was chosen takes its place.
+        let program = self.program.take().filter(|_| !self.sound_changed);
         let edit = MidiEdit {
+            program,
             notes: self.notes_changed.then(|| self.notes.clone()),
             synth: (self.sound_changed && !self.drums).then(|| self.synth.clone()),
             kit: (self.sound_changed && self.drums).then(|| self.kit.clone()),
             ..Default::default()
         };
+        self.sent = (self.notes_changed, self.sound_changed, program);
         (self.notes_changed, self.sound_changed, self.saving) = (false, false, true);
         Some(edit)
     }
+
+    /// The save has ended. If it failed, what it held is still to be saved.
+    fn saved(&mut self, ok: bool) {
+        self.saving = false;
+        let (notes, sound, program) = std::mem::take(&mut self.sent);
+        if ok { return; }
+        self.notes_changed |= notes;
+        // Not over what was chosen since.
+        if self.program.is_none() {
+            if !self.sound_changed { self.program = program; }
+            self.sound_changed |= sound;
+        }
+    }
+
+    /// Play with a sampled instrument: takes the place of the sound.
+    pub fn set_program(&mut self, program: u8) { (self.program, self.sound_changed) = (Some(program), false); }
 }
 
 thread_local! {
@@ -296,17 +331,21 @@ impl State {
         let at = self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs());
         let Some(song) = self.song() else { return };
         let Some(m) = song.midi.iter().find(|m| m.id == midi_id) else { return };
+        // Closed a moment ago, and not everything has arrived: that one goes on.
+        let closed = self.closing.iter().position(|e| e.song == song.id && e.track == m.id);
+        log!("editor opened: {} ({} notes){}", m.name, m.notes.len(), if closed.is_some() { ", with unsaved changes" } else { "" });
         let mut e = Editor::new(song, m, at);
+        if let Some(i) = closed { e = self.closing.remove(i); }
         e.show_sound = sound;
-        log!("editor opened: {} ({} notes)", m.name, m.notes.len());
         self.editor = Some(e);
+        self.save_editor();
         self.editor_moved();
     }
 
     pub fn close_editor(&mut self) {
-        // Not only closes: what was changed in the last moment is saved.
+        // Not only closes: what was changed in the last moment is saved, now or after the save under way.
         self.save_editor();
-        self.editor = None;
+        self.closing.extend(self.editor.take().filter(|e| e.unsaved()));
         self.editor_moved();
     }
 
@@ -329,27 +368,42 @@ impl State {
         }
         self.editor_moved();
         let e = self.editor.as_ref().unwrap();
-        if (e.notes_changed || e.sound_changed) && !self.editor_save_due && !self.mock {
+        if e.dirty() && !self.editor_save_due && !self.mock {
             self.editor_save_due = true;
             let inbox = self.inbox.clone();
             std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(400)); inbox.push(api::Msg::SaveEditor); });
         }
     }
 
+    /// Send what is not saved yet, of the open editor and of closed ones.
     pub fn save_editor(&mut self) {
         self.editor_save_due = false;
-        let (Some(song), Some(e)) = (self.sel.clone(), &mut self.editor) else { return };
-        if let Some(edit) = e.to_save() { api::save_midi(&self.inbox, &song, &e.track, edit); }
+        for e in self.editor.iter_mut().chain(&mut self.closing) {
+            if let Some(edit) = e.to_save() { api::save_midi(&self.inbox, &e.song, &e.track, edit); }
+        }
     }
 
-    /// The server has the changes (or refused them).
+    /// The server has the changes, or not: then they stay here, and go with the next change or when the
+    /// server is back.
     pub fn editor_saved(&mut self, track: &str, res: Result<(), String>) {
         if let Err(e) = &res { self.notice = format!("saving the notes failed: {e}"); log!("notice: {}", self.notice); }
-        let Some(e) = self.editor.as_mut().filter(|e| e.track == track) else { return };
-        e.saving = false;
-        // Changed meanwhile.
-        self.save_editor();
+        let Some(e) = self.editor.iter_mut().chain(&mut self.closing).find(|e| e.track == track && e.saving) else {
+            // Its track is gone.
+            self.export_if_saved();
+            return;
+        };
+        e.saved(res.is_ok());
+        let song = e.song.clone();
+        match res {
+            // Changed meanwhile.
+            Ok(()) => self.save_editor(),
+            Err(why) => self.export_failed(Some(&song), &why),
+        }
+        // Changes of a track that is gone have nowhere to go.
+        let there = |e: &Editor| self.songs.iter().any(|s| s.id == e.song && s.midi.iter().any(|m| m.id == e.track));
+        self.closing.retain(|e| e.unsaved() && there(e));
         self.sync_editor();
+        self.export_if_saved();
     }
 
     /// After the song changed: show the server's notes, or close if the track is gone.
@@ -358,7 +412,7 @@ impl State {
         let song = self.sel.as_ref().and_then(|id| self.songs.iter().find(|s| &s.id == id));
         match song.and_then(|s| Some((s, s.midi.iter().find(|m| m.id == id)?))) {
             Some((s, m)) => self.editor.as_mut().unwrap().sync(s, m),
-            None => self.editor = None,
+            None => { self.editor = None; self.export_if_saved(); }
         }
         self.editor_moved();
     }
@@ -699,6 +753,43 @@ mod tests {
     }
 
     #[test]
+    fn keys_during_a_drag_end_it() {
+        for key in [Editor::delete_selected, Editor::undo, Editor::clear_shown] as [fn(&mut Editor); 3] {
+            // Moving a note, and drawing a new one.
+            for from in [at(2.5, 60), at(8.0, 64)] {
+                let mut e = editor(false, vec![note(2.0, 1.0, 60)]);
+                e.drag_notes(Phase::Down, from.0, from.1);
+                key(&mut e);
+                let notes = e.notes.clone();
+                e.drag_notes(Phase::Move, at(5.0, 62).0, at(5.0, 62).1);
+                e.drag_notes(Phase::Up, at(5.0, 62).0, at(5.0, 62).1);
+                assert_eq!(e.notes, notes);
+            }
+        }
+        let mut e = editor(false, vec![]);
+        e.selected = Some(3);
+        e.set_velocity(HARD);
+    }
+
+    #[test]
+    fn a_program_and_a_sound_take_each_others_place() {
+        let mut e = editor(false, vec![]);
+        e.set_sound(Patch::preset("lead"), None);
+        e.set_program(33);
+        let edit = e.to_save().unwrap();
+        assert!(edit.program == Some(33) && edit.synth.is_none());
+        e.set_sound(Patch::preset("lead"), None);
+        e.saved(false);
+        let edit = e.to_save().unwrap();
+        assert!(edit.program.is_none() && edit.synth.is_some(), "the last choice counts, also after a failure");
+        // A program chosen while that is sent waits for its turn.
+        e.set_program(5);
+        assert!(e.to_save().is_none());
+        e.saved(true);
+        assert_eq!(e.to_save().unwrap().program, Some(5));
+    }
+
+    #[test]
     fn drum_steps_switch_and_repeat() {
         let mut e = editor(true, vec![]);
         let step = |i: usize, piece: usize| ((i as f32 + 0.5) / 32.0, (piece as f32 + 0.5) / 12.0);
@@ -739,7 +830,11 @@ mod tests {
         assert!(d.kit.samples.is_empty());
         e.sync(&song, &m(vec![]));
         assert!(e.notes.len() == 2 && e.to_save().is_none(), "one save at a time");
-        e.saving = false;
+        // A save that failed: still ours, and sent again.
+        e.saved(false);
+        e.sync(&song, &m(vec![]));
+        assert!(e.notes.len() == 2 && e.to_save().unwrap().notes.is_some());
+        e.saved(true);
         e.sync(&song, &m(vec![note(0.0, 1.0, 50)]));
         assert_eq!(e.notes.len(), 1, "an agent's change shows");
     }

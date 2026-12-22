@@ -123,9 +123,8 @@ impl State {
         });
         let req = GameExport { dest_dir: std::path::PathBuf::from(crate::expand_home(self.export_dir.text.trim())), range: [range.0, range.1], format: ExportFormat::Ogg, name: None };
         log!("game layers of {}: {:.2}-{:.2} s", song.id, range.0, range.1);
-        api::export_game(&self.inbox, &song.id, req);
-        self.export_busy = true;
-        self.export_msg = None;
+        let id = song.id.clone();
+        self.export_once_saved(id, crate::Export::Game(req));
     }
 }
 

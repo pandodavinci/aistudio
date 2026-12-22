@@ -14,6 +14,7 @@ mod waveform;
 
 use api::{Ask, Inbox, Msg};
 use rune::{AppSpec, Key, KeyEvent, LiveShape, LineCap, LiveText, Shape, TextEdit, Tx};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,6 +43,11 @@ pub struct Lane {
     /// Peak below HIDE_BELOW: hidden unless "show silent tracks" is on.
     pub silent: bool,
 }
+
+/// Curves by track and parameter.
+type Curves = BTreeSet<(String, String)>;
+
+pub enum Export { Song(ExportRequest), Game(GameExport) }
 
 /// What the mixer currently holds.
 #[derive(PartialEq, Clone, Copy, Debug)]
@@ -87,14 +93,14 @@ pub struct State {
     pub live_progress: LiveShape,
     pub live_time: LiveText,
     pub editor: Option<editor::Editor>,
+    /// Editors that were closed with changes the server does not have yet.
+    closing: Vec<editor::Editor>,
     pub live_editor: LiveShape,
     /// The track whose effects are open.
     pub fx_open: Option<String>,
     /// The curve being drawn: track and parameter.
     pub curve_open: Option<(String, String)>,
     curve_grab: Option<usize>,
-    /// Curves changed and not saved yet.
-    curves_unsaved: std::collections::BTreeSet<(String, String)>,
     /// The section that is selected (its place in the list).
     pub section: Option<usize>,
     /// The new order being put together: places in the list of sections.
@@ -128,8 +134,13 @@ pub struct State {
     pub split_sending: Option<(String, Instant)>,
     /// Jobs whose Cancel was clicked: they take a few seconds to stop.
     pub cancelling: Vec<String>,
-    /// The song whose mix changed and is not saved yet.
-    mix_unsaved: Option<String>,
+    /// Songs whose mix changed since it was last sent, and which of their curves.
+    mix_unsaved: BTreeMap<String, Curves>,
+    /// What is being saved: one song at a time, so that saves arrive in order.
+    mix_saving: Option<(String, Curves)>,
+    mix_save_due: bool,
+    /// Asked for, and waiting until the server has every change.
+    export_waiting: Option<(String, Export)>,
     /// The title being typed, while renaming.
     pub title_edit: TextEdit,
     pub renaming: bool,
@@ -207,11 +218,11 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
-            section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false, samples: vec![],
+            section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, fx_bypass: false, editor: None, closing: vec![], live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false, samples: vec![],
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None, export_note: String::new(),
-            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            cancelling: vec![], mix_unsaved: Default::default(), mix_saving: None, mix_save_due: false, export_waiting: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
@@ -312,7 +323,7 @@ impl State {
         self.renaming = false;
         self.confirm_delete = false;
         self.set_loop(None);
-        if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
+        if let Some(a) = &self.audio { a.set_tracks(vec![], false, || ()); }
         let (g, path, inbox) = (self.load_gen, song.audio.clone(), self.inbox.clone());
         if self.mock {
             let r = waveform::load(&path, waveform::BUCKETS);
@@ -415,14 +426,14 @@ impl State {
         if want == Mix::None || (want == self.mix && !(want == Mix::Stems && self.lanes_changed)) { self.apply_gains(); return; }
         let Some(a) = self.ensure_audio() else { return };
         let keep = self.mix != Mix::None;
-        match want {
-            Mix::Stems => a.set_tracks(self.lanes.iter().map(|l| l.loaded.as_ref().unwrap().data.clone()).collect(), keep),
-            _ => a.set_tracks(vec![self.full.as_ref().unwrap().data.clone()], keep),
-        }
-        log!("mixer now plays {:?} (keep position: {keep}, at {:.2}s)", want, a.sh.pos_secs());
+        let tracks = match want {
+            Mix::Stems => self.lanes.iter().map(|l| l.loaded.as_ref().unwrap().data.clone()).collect(),
+            _ => vec![self.full.as_ref().unwrap().data.clone()],
+        };
         self.mix = want;
         if want == Mix::Stems { self.lanes_changed = false; }
-        self.apply_gains();
+        a.set_tracks(tracks, keep, || self.apply_gains());
+        log!("mixer now plays {:?} (keep position: {keep}, at {:.2}s)", want, a.sh.pos_secs());
         if let Some(at) = self.start_at.take() { a.seek_secs(at); }
         if self.play_when_ready { self.play_when_ready = false; self.start_playback(); }
     }
@@ -483,11 +494,11 @@ impl State {
 
     pub fn toggle_mute(&mut self, i: usize) {
         self.change_mix(i, |m| m.mute = !m.mute);
-        log!("mute {} -> {}", self.lanes[i].name, self.lanes[i].mix.mute);
+        if let Some(l) = self.lanes.get(i) { log!("mute {} -> {}", l.name, l.mix.mute); }
     }
     pub fn toggle_solo(&mut self, i: usize) {
         self.change_mix(i, |m| m.solo = !m.solo);
-        log!("solo {} -> {}", self.lanes[i].name, self.lanes[i].mix.solo);
+        if let Some(l) = self.lanes.get(i) { log!("solo {} -> {}", l.name, l.mix.solo); }
     }
 
     /// Change track `i` of the mix: heard at once, saved a moment later.
@@ -503,16 +514,18 @@ impl State {
         f(mix);
         let mix = *mix;
         if let Some(l) = self.lanes.iter_mut().find(|l| l.name == name) { l.mix = mix; }
-        self.mix_changed();
+        self.mix_changed(None);
     }
 
     /// Heard at once, saved a moment later: a slider sends many changes, one save per 0.4 s.
-    fn mix_changed(&mut self) {
+    /// `curve`: the one that changed, if it was one.
+    fn mix_changed(&mut self, curve: Option<(String, String)>) {
         // A song played as one file gets a lane when it has a mix of its own.
         if self.lanes.is_empty() { self.sync_lanes(); }
         self.apply_gains();
-        if self.mix_unsaved.is_none() && !self.mock {
-            self.mix_unsaved = self.sel.clone();
+        let Some(id) = self.sel.clone().filter(|_| !self.mock) else { return };
+        self.mix_unsaved.entry(id).or_default().extend(curve);
+        if !std::mem::replace(&mut self.mix_save_due, true) {
             let inbox = self.inbox.clone();
             std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(400)); inbox.push(Msg::SaveMix); });
         }
@@ -530,30 +543,83 @@ impl State {
         for c in curves { self.set_curve(Automation { points: vec![], ..c }); }
     }
 
+    /// Send the changed mixes, one after the other: the next goes out when the server has answered.
     fn save_mix(&mut self) {
-        let Some(id) = self.mix_unsaved.take() else { return };
-        let curves = std::mem::take(&mut self.curves_unsaved);
-        if let Some(song) = self.songs.iter().find(|s| s.id == id) {
-            let curve = |(track, param): (String, String)| {
-                let points = song.automation.iter().find(|a| a.track == track && a.param == param).map(|a| a.points.clone()).unwrap_or_default();
-                Automation { track, param, points }
+        if self.mix_saving.is_some() { return; }
+        while let Some((id, curves)) = self.mix_unsaved.pop_first() {
+            let Some(song) = self.songs.iter().find(|s| s.id == id) else { continue };
+            let tracks = song.mixes();
+            let curve = |(track, param): &(String, String)| {
+                let points = song.automation.iter().find(|a| a.track == *track && a.param == *param).map(|a| a.points.clone()).unwrap_or_default();
+                Automation { track: track.clone(), param: param.clone(), points }
             };
-            let edit = SongEdit { automation: Some(curves.into_iter().map(curve).collect()), ..mix_edit(song) };
-            api::edit_song(&self.inbox, &id, edit, "saving the mix");
+            // Of a track that is gone meanwhile there is nothing left to save.
+            let changed = curves.iter().filter(|c| tracks.iter().any(|(name, _)| *name == c.0)).map(curve).collect();
+            let edit = SongEdit { mix: Some(tracks.into_iter().collect()), automation: Some(changed), ..Default::default() };
+            api::save_mix(&self.inbox, &id, edit);
+            self.mix_saving = Some((id, curves));
+            return;
         }
+    }
+
+    /// The server has a mix, or not: then it stays unsaved, and goes with the next change or when the
+    /// server is back.
+    fn mix_saved(&mut self, id: &str, res: Result<(), String>) {
+        let sent = self.mix_saving.take_if(|(s, _)| s == id);
+        if let Err(e) = res {
+            if let Some((id, curves)) = sent.filter(|_| self.songs.iter().any(|s| s.id == id)) { self.mix_unsaved.entry(id).or_default().extend(curves); }
+            self.notice = format!("saving the mix failed: {e}");
+            log!("notice: {}", self.notice);
+            // Whichever song it was: the others wait behind it.
+            self.export_failed(None, &e);
+            return;
+        }
+        // Changed meanwhile, or another song.
+        if !self.mix_save_due { self.save_mix(); }
+        self.export_if_saved();
     }
 
     /// A song from the server replaces ours, except for mix changes it has not received yet.
     fn keep_unsaved_mix(&self, new: &mut Song) {
-        if self.mix_unsaved.as_ref() != Some(&new.id) { return; }
+        let saving = self.mix_saving.as_ref().filter(|(id, _)| *id == new.id).map(|(_, curves)| curves);
+        let unsaved = self.mix_unsaved.get(&new.id);
+        if saving.is_none() && unsaved.is_none() { return; }
         let Some(old) = self.songs.iter().find(|s| s.id == new.id) else { return };
         for (name, mix) in old.mixes() {
             if let Some(m) = new.mix_mut(&name) { *m = mix; }
         }
-        for (track, param) in &self.curves_unsaved {
+        for (track, param) in saving.into_iter().chain(unsaved).flatten().filter(|c| old.mixes().iter().any(|(name, _)| *name == c.0)) {
+            if new.mix_mut(track).is_none() { continue; }
             let points = old.automation.iter().find(|a| a.track == *track && a.param == *param).map(|a| a.points.clone()).unwrap_or_default();
             new.set_curve(Automation { track: track.clone(), param: param.clone(), points });
         }
+    }
+
+    /// Export a song as soon as the server has every change of its mix and notes.
+    fn export_once_saved(&mut self, id: String, what: Export) {
+        self.export_busy = true;
+        self.export_msg = None;
+        self.export_waiting = Some((id, what));
+        self.save_editor();
+        self.save_mix();
+        self.export_if_saved();
+    }
+
+    fn export_if_saved(&mut self) {
+        let Some((id, _)) = &self.export_waiting else { return };
+        let mix = self.mix_unsaved.contains_key(id) || self.mix_saving.as_ref().is_some_and(|(s, _)| s == id);
+        if mix || self.editor.iter().chain(&self.closing).any(|e| e.song == *id && e.unsaved()) { return; }
+        match self.export_waiting.take() {
+            Some((id, Export::Song(req))) => api::export(&self.inbox, &id, req),
+            Some((id, Export::Game(req))) => api::export_game(&self.inbox, &id, req),
+            None => {}
+        }
+    }
+
+    /// A change could not be saved: an export (of this song, or any) would not be what is heard.
+    fn export_failed(&mut self, id: Option<&str>, why: &str) {
+        let Some((id, _)) = self.export_waiting.take_if(|(s, _)| id.is_none_or(|id| s == id)) else { return };
+        self.handle(Msg::Exported(id, Err(format!("the last changes could not be saved: {why}"))));
     }
 
     pub fn transcribe(&mut self, i: usize) {
@@ -564,11 +630,8 @@ impl State {
 
     /// Play the edited track with a sampled instrument.
     pub fn use_program(&mut self, program: u8) {
+        if let Some(e) = &mut self.editor { e.set_program(program); }
         self.save_editor();
-        let (Some(song), Some(e)) = (&self.sel, &mut self.editor) else { return };
-        if e.saving { return; }
-        e.saving = true;
-        api::save_midi(&self.inbox, song, &e.track, MidiEdit { program: Some(program), ..Default::default() });
     }
 
     pub fn delete_midi(&mut self, i: usize) {
@@ -660,9 +723,12 @@ impl State {
     fn on_song_deleted(&mut self, id: &str) {
         log!("song deleted: {id}");
         self.songs.retain(|s| s.id != id);
+        self.mix_unsaved.remove(id);
+        self.closing.retain(|e| e.song != id);
+        self.export_failed(Some(id), "the song was deleted");
         if self.sel.as_deref() != Some(id) { return; }
         self.stop();
-        if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
+        if let Some(a) = &self.audio { a.set_tracks(vec![], false, || ()); }
         self.sel = None;
         self.editor = None;
         self.full = None;
@@ -682,7 +748,10 @@ impl State {
     /// Dragging over the ruler, `from`..`to` as fractions of the song. A click removes the loop.
     pub fn drag_loop(&mut self, from: f32, to: f32, done: bool) {
         let Some(song) = self.song() else { return };
-        let (len, beats) = (song.duration_secs, song.beats.filter(|_| self.snap));
+        let len = song.duration_secs;
+        if len <= 0.0 { return; }
+        // The first and last whole beat inside the song; one shorter than a beat has nothing to snap to.
+        let beats = song.beats.filter(|_| self.snap).map(|g| (g, g.at(0.0).ceil(), g.at(len).floor())).filter(|(_, first, last)| last - first >= 1.0);
         let (a, b) = (from.min(to) as f64 * len, from.max(to) as f64 * len);
         if b - a < len * 0.004 {
             if done && self.loop_range.is_some() { log!("loop off"); self.set_loop(None); }
@@ -690,9 +759,8 @@ impl State {
         }
         let range = match beats {
             // Whole beats: at least one, inside the song.
-            Some(g) => {
-                let last = g.at(len).floor();
-                let from = g.at(a).round().clamp(g.at(0.0).ceil(), last - 1.0);
+            Some((g, first, last)) => {
+                let from = g.at(a).round().clamp(first, last - 1.0);
                 (g.secs(from), g.secs(g.at(b).round().clamp(from + 1.0, last)))
             }
             None => (a, b),
@@ -741,7 +809,6 @@ impl State {
         if self.export_busy { log!("export clicked while exporting: ignored"); return; }
         let dir = self.export_dir.text.trim().to_string();
         if dir.is_empty() { self.export_msg = Some(Err("choose a destination folder".into())); return; }
-        self.save_editor();
         let tracks: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| n != AUDIO_LAYER).filter(|n| !self.export_skip.contains(n)).collect();
         let req = ExportRequest {
             dest_dir: PathBuf::from(expand_home(&dir)),
@@ -753,11 +820,8 @@ impl State {
             range: self.loop_range.filter(|_| self.export_loop).map(|(a, b)| [a, b]),
             name: None,
         };
-        self.save_mix();
         log!("export clicked: song {} as {:?}, mix={}, tracks={:?} -> {}", song.id, req.format, req.mix, req.tracks, req.dest_dir.display());
-        self.export_busy = true;
-        self.export_msg = None;
-        api::export(&self.inbox, &song.id, mix_edit(&song), &req);
+        self.export_once_saved(song.id, Export::Song(req));
     }
 
     pub fn import_now(&mut self) {
@@ -855,7 +919,10 @@ impl State {
             Msg::Online(o) => {
                 // A new server knows nothing yet.
                 if o { self.view_sent.1 = None; self.view_sending = false; }
-                if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
+                if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o;
+                // What could not be saved while it was away.
+                if o { self.save_editor(); self.save_mix(); }
+            }
             Msg::Tick => {}
             Msg::Songs(mut v) => {
                 for s in &mut v { self.keep_unsaved_mix(s); }
@@ -951,7 +1018,8 @@ impl State {
                 self.notice = format!("cancel failed: {e}");
                 log!("notice: {}", self.notice);
             },
-            Msg::SaveMix => self.save_mix(),
+            Msg::SaveMix => { self.mix_save_due = false; self.save_mix(); }
+            Msg::MixSaved(id, r) => self.mix_saved(&id, r),
             Msg::ViewSent => self.view_sending = false,
             Msg::SaveEditor => self.save_editor(),
             Msg::EditorSaved(track, r) => self.editor_saved(&track, r),
@@ -991,11 +1059,6 @@ impl State {
             }
         }
     }
-}
-
-/// The song's whole mix, as an edit.
-fn mix_edit(song: &Song) -> SongEdit {
-    SongEdit { mix: Some(song.mixes().into_iter().collect()), ..Default::default() }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {
@@ -1211,14 +1274,57 @@ mod tests {
         s.select("a".into());
         assert!(s.lanes[1].mix.mute);
 
+        // Also while the save is under way, and after one that failed.
+        s.handle(Msg::SaveMix);
+        s.handle(Msg::Event(Event::Song(split_song("a"))));
+        assert!(s.lanes[1].mix.mute);
+        s.handle(Msg::MixSaved("a".into(), Err("offline".into())));
+        s.handle(Msg::Event(Event::Song(split_song("a"))));
+        assert!(s.lanes[1].mix.mute && s.notice.contains("offline"));
+
         // Once saved, the server's word counts: an agent moves a fader.
         s.handle(Msg::SaveMix);
+        s.handle(Msg::MixSaved("a".into(), Ok(())));
         let mut agent = split_song("a");
         agent.tracks[0].mix.pan = -0.5;
         s.handle(Msg::Event(Event::Song(agent)));
         assert_eq!((s.lanes[0].mix.pan, s.lanes[1].mix.mute), (-0.5, false));
         s.reset_mix();
         assert!(!s.song().unwrap().is_mixed());
+    }
+
+    #[test]
+    fn mixes_of_several_songs_are_saved_each_on_its_own_and_in_order() {
+        let curve = |v| Automation { track: "drums".into(), param: "volume".into(), points: vec![(0.0, v)] };
+        let mut s = State::new();
+        s.songs = vec![split_song("a"), split_song("b")];
+        s.select("a".into());
+        s.set_curve(curve(0.5));
+        // On to the next song before the first is saved.
+        s.select("b".into());
+        s.set_curve(Automation { param: "pan".into(), ..curve(1.0) });
+        let key = |p: &str| BTreeSet::from([("drums".to_string(), p.to_string())]);
+        assert_eq!((&s.mix_unsaved["a"], &s.mix_unsaved["b"]), (&key("volume"), &key("pan")));
+        s.handle(Msg::SaveMix);
+        assert_eq!(s.mix_saving, Some(("a".into(), key("volume"))));
+        // Dragging on: nothing overtakes the save that is under way.
+        s.change_mix(0, |m| m.volume = 0.3);
+        s.handle(Msg::SaveMix);
+        assert_eq!(s.mix_saving.as_ref().unwrap().0, "a");
+        s.handle(Msg::MixSaved("a".into(), Ok(())));
+        assert_eq!(s.mix_saving, Some(("b".into(), key("pan"))), "the next one goes by itself");
+        s.handle(Msg::Event(Event::Song(split_song("b"))));
+        assert!(s.lanes[0].mix.volume == 0.3 && s.song().unwrap().automation.len() == 1);
+        // An export waits for the save.
+        s.export_now();
+        assert!(s.export_busy && s.export_waiting.is_some());
+        s.handle(Msg::MixSaved("b".into(), Ok(())));
+        assert!(s.export_busy && s.export_waiting.is_none() && s.mix_unsaved.is_empty());
+        // A song that is deleted takes its changes with it.
+        s.export_busy = false;
+        s.change_mix(0, |m| m.volume = 0.4);
+        s.handle(Msg::Event(Event::SongDeleted { id: "b".into() }));
+        assert!(s.mix_unsaved.is_empty());
     }
 
     #[test]
@@ -1263,6 +1369,58 @@ mod tests {
         s.handle(Msg::Event(Event::Song(Song { audio: dir.join("a.wav"), ..song("a") })));
         assert!(s.lanes.is_empty() && s.mix == Mix::Full && s.audio.as_ref().unwrap().tracks_loaded() == 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn song_with_notes(id: &str) -> Song {
+        Song { duration_secs: 10.0, midi: vec![MidiTrack { id: "m".into(), name: "lead".into(), program: 0, drums: false, synth: None, kit: None,
+            notes: vec![Note { start: 0.0, duration: 1.0, pitch: 60, velocity: 100 }], path: "/nonexistent.wav".into(), mix: Default::default() }], ..song(id) }
+    }
+
+    #[test]
+    fn notes_are_not_lost_when_the_editor_closes_or_a_save_fails() {
+        let mut s = State::new();
+        s.songs = vec![song_with_notes("a"), song("b")];
+        s.select("a".into());
+        s.open_editor("m", false);
+        let delete = |e: &mut editor::Editor| { e.selected = Some(0); e.delete_selected(); };
+        let pitch = |s: &State| s.editor.as_ref().unwrap().notes.iter().map(|n| n.pitch).collect::<Vec<_>>();
+        s.edit(delete);
+        s.save_editor();
+        // Refused: ours stays, whatever the server still has, and goes with the next save.
+        s.handle(Msg::EditorSaved("m".into(), Err("offline".into())));
+        s.handle(Msg::Event(Event::Song(song_with_notes("a"))));
+        assert!(pitch(&s).is_empty() && s.editor.as_ref().unwrap().unsaved());
+
+        // Another change while a save is under way, then on to another song.
+        s.save_editor();
+        s.edit(|e| { e.undo(); e.set_program(33); });
+        s.select("b".into());
+        assert!(s.editor.is_none() && s.closing.len() == 1);
+        s.handle(Msg::EditorSaved("m".into(), Ok(())));
+        assert!(s.closing[0].saving, "the last change follows");
+        // Back before it has arrived: the same editor.
+        s.select("a".into());
+        s.open_editor("m", false);
+        assert!(s.closing.is_empty() && pitch(&s) == [60]);
+        s.close_editor();
+        s.handle(Msg::EditorSaved("m".into(), Ok(())));
+        assert!(s.closing.is_empty());
+    }
+
+    #[test]
+    fn keys_during_a_drag_and_very_short_songs_do_no_harm() {
+        let mut s = State::new();
+        s.songs = vec![song_with_notes("a"), Song { duration_secs: 0.0, ..song("empty") },
+            Song { duration_secs: 0.6, beats: Some(Beats { bpm: 60.0, first: 0.3, per_bar: 4 }), ..song("short") }];
+        s.select("a".into());
+        s.toggle_mute(7);
+        s.toggle_solo(7);
+        for id in ["empty", "short"] {
+            s.select(id.into());
+            s.drag_loop(0.1, 0.9, true);
+        }
+        let (from, to) = s.loop_range.unwrap();
+        assert!((from - 0.06).abs() < 1e-6 && (to - 0.54).abs() < 1e-6, "less than a beat: as it was dragged");
     }
 
     #[test]

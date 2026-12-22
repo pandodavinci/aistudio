@@ -171,7 +171,7 @@ pub struct ArrangeArgs {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct GameArgs {
     /// Song id or title. Left out: the song open in the app.
     #[serde(default)]
@@ -376,7 +376,7 @@ pub struct ExportArgs {
     pub name: Option<String>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct MixArgs {
     /// Song id or title. Left out: the song open in the app.
     #[serde(default)]
@@ -884,10 +884,18 @@ impl StudioMcp {
         let mut song = ok!(self.song(&a.song_id).await);
         if a.levels.is_some() || a.names.is_some() {
             let mut game = song.game_mix();
+            let mut asked = std::collections::BTreeSet::new();
             for (track, level) in a.levels.into_iter().flatten() {
-                game.levels.insert(ok!(self.any_track(&song, &Some(track))), level);
+                let track = ok!(self.any_track(&song, &Some(track)));
+                game.levels.insert(track.clone(), level);
+                asked.insert(track);
             }
-            game.names = a.names.unwrap_or(game.names);
+            if let Some(names) = a.names {
+                // Fewer levels than before: the tracks above come in at the last one, unless asked otherwise.
+                let last = names.len() as u8;
+                game.levels.iter_mut().filter(|(track, _)| !asked.contains(*track)).for_each(|(_, l)| *l = (*l).min(last));
+                game.names = names;
+            }
             let after = ok!(self.state.edit_song(&song.id, SongEdit { game: Some(game), ..Default::default() }).await);
             self.state.agent_changed(&song, &after, "game layers");
             song = after;
@@ -908,7 +916,7 @@ impl StudioMcp {
             out["playing"] = json!(v.playing);
         }
         if let Some(dir) = a.export_to {
-            let format = match a.format.as_deref() { None | Some("ogg") => ExportFormat::Ogg, Some("wav") => ExportFormat::Wav, Some("flac") => ExportFormat::Flac, Some(f) => return err(format!("{f:?}: use ogg, wav or flac (mp3 can't loop without a gap)")) };
+            let format = match a.format.as_deref() { None | Some("ogg") => ExportFormat::Ogg, Some("wav") => ExportFormat::Wav, Some("flac") => ExportFormat::Flac, Some("mp3") => ExportFormat::Mp3, Some(f) => return err(format!("unknown format {f:?}: use ogg, wav or flac")) };
             let last = (song.grid().at(song.duration_secs) / song.grid().per_bar as f64).floor() as i64;
             let (from, to) = range.unwrap_or((bar_secs(&song, 1), bar_secs(&song, last + 1)));
             let done = ok!(self.state.export_game(&song.id, GameExport { dest_dir: dir.into(), range: [from, to], format, name: None }).await);
@@ -1193,6 +1201,12 @@ impl StudioMcp {
             m.solo = a.solo.unwrap_or(m.solo);
         };
         let before = ok!(self.song(&a.song_id).await);
+        // First, so that a wrong name changes nothing.
+        let track = match self.any_track(&before, &a.track) {
+            Ok(t) => t,
+            Err(_) if a.reset_all && a.track.is_none() => before.layers()[0].name.clone(),
+            Err(e) => return problem(e),
+        };
         if a.reset_all {
             // MIDI tracks that are muted stay so: they double a stem.
             let mix = before.layers().into_iter().map(|l| {
@@ -1202,11 +1216,6 @@ impl StudioMcp {
             let edit = SongEdit { mix: Some(mix.collect()), ..Default::default() };
             ok!(self.state.edit_song(&before.id, edit).await);
         }
-        let track = match self.any_track(&before, &a.track) {
-            Ok(t) => t,
-            Err(_) if a.reset_all && a.track.is_none() => before.layers()[0].name.clone(),
-            Err(e) => return problem(e),
-        };
         let after = ok!(self.state.edit_track_mix(&before.id, &track, change).await);
         self.state.agent_changed(&before, &after, &if a.reset_all { "mix".into() } else { format!("mix of {track}") });
         text(after.mixes().iter().map(|(name, mix)| json!({"name": name, "mix": short(json!(mix))})).collect::<Vec<_>>())
@@ -1246,11 +1255,12 @@ impl ServerHandler for StudioMcp {
     }
 }
 
-pub fn routes(state: Shared) -> axum::Router<Shared> {
+/// `stopping`: ends the event streams of connected clients, which would otherwise keep the server from stopping.
+pub fn routes(state: Shared, stopping: studio_engine::CancellationToken) -> axum::Router<Shared> {
     let service: StreamableHttpService<StudioMcp, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(StudioMcp::new(state.clone())),
         Default::default(),
-        StreamableHttpServerConfig::default(),
+        StreamableHttpServerConfig::default().with_cancellation_token(stopping),
     );
     axum::Router::new().route_service("/mcp", service)
 }
@@ -1258,6 +1268,39 @@ pub fn routes(state: Shared) -> axum::Router<Shared> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Calls a tool of a server that has this one song. The answer, and the song after it.
+    async fn call<F: Future<Output = String>>(song: Song, tool: impl FnOnce(StudioMcp) -> F) -> (String, Song, Shared) {
+        let (state, _) = crate::tests::server();
+        let id = song.id.clone();
+        *state.songs.write().await = vec![song];
+        let said = tool(StudioMcp::new(state.clone())).await;
+        let after = state.song(&id).await.unwrap();
+        (said, after, state)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_track_name_does_not_reset_the_mix() {
+        let mut song = crate::tests::song_on_disk("mcp-mix");
+        song.tracks[0].mix.volume = 0.5;
+        let reset = |track: &str| Parameters(MixArgs { song_id: Some("mcp-mix".into()), track: Some(track.into()), reset_all: true, ..Default::default() });
+        let (said, after, state) = call(song.clone(), async |t: StudioMcp| t.set_mix(reset("nope")).await).await;
+        assert!(said.contains("no track") && after.tracks[0].mix.volume == 0.5, "{said}");
+        assert!(state.undo(None, false).await.is_err(), "nothing was changed");
+        let (_, after, _) = call(song, async |t: StudioMcp| t.set_mix(reset("bass")).await).await;
+        assert_eq!(after.tracks[0].mix, TrackMix::default());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn game_levels_can_become_fewer() {
+        let names = |n: &[&str]| Some(n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let mut song = crate::tests::song_on_disk("mcp-game");
+        song.tracks[0].name = "vocals".into();
+        song.game = Some(GameMix { names: names(&["a", "b", "c"]).unwrap(), levels: [("vocals".to_string(), 3)].into() });
+        let args = GameArgs { song_id: Some("mcp-game".into()), names: names(&["calm", "wild"]), levels: Some([("bass".to_string(), 1)].into()), ..Default::default() };
+        let (said, after, _) = call(song, async |t: StudioMcp| t.game_layers(Parameters(args)).await).await;
+        assert_eq!((after.game_mix().levels["vocals"], after.game_mix().levels["bass"]), (2, 1), "{said}");
+    }
 
     #[test]
     fn sound_changes_merge() {

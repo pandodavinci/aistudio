@@ -150,13 +150,14 @@ impl Strip {
             let d = goal - *g;
             *g = if d.abs() < 1e-5 { goal } else { *g + d * 0.004 };
         }
-        if self.gains == [0.0; 2] {
-            return [0.0; 2];
-        }
+        // Also when nothing is heard: an echo that stood still meanwhile would burst out later.
         let y = match &mut self.chain {
             Some(c) => c.run(x),
             None => x,
         };
+        if self.gains == [0.0; 2] {
+            return [0.0; 2];
+        }
         [y[0] * self.gains[0], y[1] * self.gains[1]]
     }
 
@@ -164,9 +165,9 @@ impl Strip {
         self.chain.is_some()
     }
 
-    /// Nothing comes out and nothing will before the settings change.
+    /// Nothing comes out before the settings change, and no effect has to be kept going: `run` can be skipped.
     pub fn is_silent(&self) -> bool {
-        !self.heard && self.gains == [0.0; 2]
+        !self.heard && self.gains == [0.0; 2] && self.chain.is_none()
     }
 }
 
@@ -216,6 +217,21 @@ mod tests {
         let x = play(TrackMix::default(), &[line("high_cut", &[(0.0, 200.0), (4.0, 20_000.0)])], 3.0);
         let (closed, open) = (level(&x, 0.1)[0], level(&x, 2.5)[0]);
         assert!(closed < 0.05 && open > 0.95, "{closed} {open}");
+    }
+
+    #[test]
+    fn an_echo_does_not_wait_for_the_fader_to_come_back() {
+        // A click, then the fader is down from 0.05 to 3 s: its echoes are long over when it is up again.
+        let mix = TrackMix { fx: Fx { echo: 1.0, echo_beats: 1.0, echo_repeat: 0.3, ..Default::default() }, ..Default::default() };
+        let mut x = vec![[0.0f32; 2]; 4 * 48_000];
+        x[0] = [0.9; 2];
+        apply(&mut x, Settings::new(&mix, true, &[line("volume", &[(0.0, 1.0), (0.1, 0.0), (6.0, 0.0), (6.0, 1.0)])], &GRID));
+        assert!(level(&x, 0.5)[0] < 1e-4);
+        assert!(x[3 * 48_000..].iter().flatten().all(|s| s.abs() < 0.01));
+        // Muted by hand it is the same, so the player may not skip such a track.
+        let mut s = Strip::new(Settings::new(&mix, false, &[], &GRID));
+        s.run([1.0; 2], 0.0);
+        assert!(!s.is_silent());
     }
 
     #[test]
