@@ -1,8 +1,18 @@
 //! Audio file helpers.
 
 use anyhow::{Context, Result};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::Path;
+
+/// The reverse of `f32_to_wav`: the engine continues a song from its raw audio.
+pub fn wav_to_f32(wav: &Path, raw: &Path) -> Result<()> {
+    let mut reader = hound::WavReader::open(wav).with_context(|| wav.display().to_string())?;
+    let mut out = BufWriter::new(std::fs::File::create(raw).with_context(|| raw.display().to_string())?);
+    for s in reader.samples::<i16>() {
+        out.write_all(&(s? as f32 / i16::MAX as f32).to_le_bytes())?;
+    }
+    Ok(out.flush()?)
+}
 
 /// Convert the engine's raw interleaved stereo f32 to a 16-bit 48 kHz WAV.
 /// Returns the duration in seconds.

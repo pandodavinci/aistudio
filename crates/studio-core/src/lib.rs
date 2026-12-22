@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub mod paths;
 
 pub const SAMPLE_RATE: u32 = 48_000;
+/// Loops blend their last moments into what precedes their start, in the player and in exports.
+pub const LOOP_FADE_SECS: f64 = 0.01;
 pub const DEFAULT_PORT: u16 = 7777;
 /// The tracks `htdemucs_6s` produces, in display order.
 pub const STEMS: [&str; 6] = ["vocals", "drums", "bass", "guitar", "piano", "other"];
@@ -57,6 +59,8 @@ fn yes() -> bool {
 pub enum JobSpec {
     Generate(GenerateRequest),
     Import(ImportRequest),
+    /// A new song: `song_id` up to `from_secs`, newly generated after.
+    Retake { song_id: String, from_secs: f64, #[serde(default)] seed: Option<i64> },
     /// Separate an existing song into tracks.
     Split { song_id: String },
 }
@@ -90,6 +94,21 @@ pub struct Job {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetakeOf {
+    pub song_id: String,
+    /// The same as that song up to here.
+    pub from_secs: f64,
+}
+
+/// Body of `POST /api/songs/{id}/retake`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RetakeRequest {
+    pub from_secs: f64,
+    #[serde(default)]
+    pub seed: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SongSource {
     Generated {
@@ -100,11 +119,33 @@ pub enum SongSource {
         /// What the model planned: bpm, keyscale, caption it wrote, … (raw).
         #[serde(default)]
         plan: serde_json::Value,
+        /// Another take of an earlier song.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retake_of: Option<RetakeOf>,
     },
     Imported {
         /// Original file name.
         file_name: String,
     },
+}
+
+/// The song's beat grid, measured from its audio: a constant tempo.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Beats {
+    pub bpm: f64,
+    /// Seconds of the first bar line (0 or later, less than a bar).
+    pub first: f64,
+    pub per_bar: u32,
+}
+
+impl Beats {
+    /// Time in seconds -> beats since the first bar line, and back.
+    pub fn at(&self, secs: f64) -> f64 {
+        (secs - self.first) * self.bpm / 60.0
+    }
+    pub fn secs(&self, beat: f64) -> f64 {
+        self.first + beat * 60.0 / self.bpm
+    }
 }
 
 /// How one track sounds in the song's mix.
@@ -153,6 +194,9 @@ pub struct SongEdit {
     /// By track name.
     #[serde(default)]
     pub mix: Option<std::collections::BTreeMap<String, TrackMix>>,
+    /// Correct the measured beat grid.
+    #[serde(default)]
+    pub beats: Option<Beats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,6 +221,14 @@ pub struct Song {
     /// Empty until split. Same length and rate as `audio`.
     #[serde(default)]
     pub tracks: Vec<Track>,
+    /// None if it has no steady beat, or was not measured yet.
+    #[serde(default)]
+    pub beats: Option<Beats>,
+    #[serde(default)]
+    pub beats_measured: bool,
+    /// The model can continue it from any point (set by the server).
+    #[serde(default)]
+    pub can_retake: bool,
     pub created_at: u64,
 }
 
@@ -238,6 +290,9 @@ pub struct ExportRequest {
     /// Tracks to include by name. None = every track (if the song is split); empty = none.
     #[serde(default)]
     pub tracks: Option<Vec<String>>,
+    /// Only this part, [start, end] in seconds, made to loop without a click.
+    #[serde(default)]
+    pub range: Option<[f64; 2]>,
     /// Base file name without extension. None = a slug of the song title.
     #[serde(default)]
     pub name: Option<String>,

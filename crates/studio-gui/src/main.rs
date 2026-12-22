@@ -89,6 +89,12 @@ pub struct State {
     pub renaming: bool,
     /// Delete was clicked once: ask.
     pub confirm_delete: bool,
+    /// The part that repeats, in seconds.
+    pub loop_range: Option<(f64, f64)>,
+    /// Loop ends stick to beats.
+    pub snap: bool,
+    /// Export only the loop.
+    pub export_loop: bool,
     pub export_open: bool,
     pub export_format: ExportFormat,
     pub export_mix: bool,
@@ -153,7 +159,7 @@ impl State {
             live_time: LiveText::new("0:00"),
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
-            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
@@ -178,12 +184,12 @@ impl State {
         }
         let gen_src = |t: &str| SongSource::Generated {
             request: GenerateRequest { caption: t.into(), ..Default::default() },
-            model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null };
+            model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null, retake_of: None };
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
-                audio: src.clone(), duration_secs: dur, tracks, created_at: 2 },
+                audio: src.clone(), duration_secs: dur, tracks, beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
             Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
-                audio: src, duration_secs: dur, tracks: vec![], created_at: 1 },
+                audio: src, duration_secs: dur, tracks: vec![], beats: None, beats_measured: true, can_retake: false, created_at: 1 },
         ];
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
@@ -232,6 +238,7 @@ impl State {
         self.export_msg = None;
         self.renaming = false;
         self.confirm_delete = false;
+        self.set_loop(None);
         if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
         let (g, path, inbox) = (self.load_gen, song.audio.clone(), self.inbox.clone());
         if self.mock {
@@ -270,7 +277,7 @@ impl State {
     pub fn ensure_audio(&mut self) -> Option<audio::Audio> {
         if self.audio.is_none() {
             match audio::Audio::start() {
-                Ok(a) => self.audio = Some(a),
+                Ok(a) => { a.set_loop(self.loop_range); self.audio = Some(a); }
                 Err(e) => { self.audio_err = Some(e.clone()); self.notice = format!("audio: {e}"); }
             }
         }
@@ -425,7 +432,7 @@ impl State {
         let Some(song) = self.song() else { return };
         if title.is_empty() || title == song.title { return; }
         log!("rename {} to {title:?}", song.id);
-        api::edit_song(&self.inbox, &song.id, SongEdit { title: Some(title), mix: None }, "rename");
+        api::edit_song(&self.inbox, &song.id, SongEdit { title: Some(title), ..Default::default() }, "rename");
     }
 
     pub fn delete_selected(&mut self) {
@@ -448,6 +455,55 @@ impl State {
         // Loads still under way are for a song that is gone.
         self.load_gen += 1;
         self.lane_gen += 1;
+    }
+
+    pub fn set_loop(&mut self, range: Option<(f64, f64)>) {
+        if range.is_none() { self.export_loop = false; }
+        self.loop_range = range;
+        if let Some(a) = &self.audio { a.set_loop(range); }
+    }
+
+    /// Dragging over the ruler, `from`..`to` as fractions of the song. A click removes the loop.
+    pub fn drag_loop(&mut self, from: f32, to: f32, done: bool) {
+        let Some(song) = self.song() else { return };
+        let (len, beats) = (song.duration_secs, song.beats.filter(|_| self.snap));
+        let (a, b) = (from.min(to) as f64 * len, from.max(to) as f64 * len);
+        if b - a < len * 0.004 {
+            if done && self.loop_range.is_some() { log!("loop off"); self.set_loop(None); }
+            return;
+        }
+        let range = match beats {
+            // Whole beats: at least one, inside the song.
+            Some(g) => {
+                let last = g.at(len).floor();
+                let from = g.at(a).round().clamp(g.at(0.0).ceil(), last - 1.0);
+                (g.secs(from), g.secs(g.at(b).round().clamp(from + 1.0, last)))
+            }
+            None => (a, b),
+        };
+        self.set_loop(Some(range));
+        if done { log!("loop {:.3}s to {:.3}s", range.0, range.1); }
+    }
+
+    /// The measured bar lines can start on the wrong beat: move them by one.
+    pub fn shift_bars(&mut self, by: f64) {
+        let Some(song) = self.song() else { return };
+        let Some(mut g) = song.beats else { return };
+        g.first = g.secs(by).rem_euclid(g.per_bar as f64 * 60.0 / g.bpm);
+        let id = song.id.clone();
+        log!("bar lines moved by {by} beat: {g:?}");
+        if let Some(s) = self.songs.iter_mut().find(|s| s.id == id) { s.beats = Some(g); }
+        if !self.mock { api::edit_song(&self.inbox, &id, SongEdit { beats: Some(g), ..Default::default() }, "moving the bar lines"); }
+    }
+
+    /// A new take from the playhead on. The song itself is kept.
+    pub fn retake_selected(&mut self) {
+        if self.generating() { return; }
+        let Some(id) = self.sel.clone() else { return };
+        let from = self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs());
+        log!("retake clicked: {id} from {from:.2}s");
+        self.sending = Some(Instant::now());
+        api::retake(&self.inbox, &id, from);
     }
 
     /// Split button: one split per song at a time.
@@ -476,6 +532,7 @@ impl State {
             mix: self.export_mix,
             original: self.original,
             tracks: Some(tracks),
+            range: self.loop_range.filter(|_| self.export_loop).map(|(a, b)| [a, b]),
             name: None,
         };
         log!("export clicked: song {} as {:?}, mix={}, tracks={:?} -> {}", song.id, req.format, req.mix, req.tracks, req.dest_dir.display());
@@ -622,10 +679,10 @@ impl State {
             }
             Msg::Asked(ask, res) => {
                 let what = match &ask {
-                    Ask::Generate => {
+                    Ask::Generate | Ask::Retake => {
                         self.sending = None;
                         self.my_generate = res.as_ref().ok().map(|j| j.id.clone());
-                        "generate"
+                        if matches!(ask, Ask::Retake) { "retake" } else { "generate" }
                     }
                     Ask::Import => "import",
                     Ask::Split(id) => {
@@ -703,7 +760,7 @@ impl State {
 
 /// The song's whole mix, as an edit.
 fn mix_edit(song: &Song) -> SongEdit {
-    SongEdit { title: None, mix: Some(song.tracks.iter().map(|t| (t.name.clone(), t.mix)).collect()) }
+    SongEdit { mix: Some(song.tracks.iter().map(|t| (t.name.clone(), t.mix)).collect()), ..Default::default() }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {
@@ -791,7 +848,7 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
-            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], created_at: 0 }
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], beats: None, beats_measured: true, can_retake: true, created_at: 0 }
     }
 
     /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.
@@ -938,6 +995,29 @@ mod tests {
         rt.state.handle(Msg::Event(Event::SongDeleted { id: "a".into() }));
         assert!(rt.state.sel.is_none() && rt.state.lanes.is_empty() && rt.state.songs.len() == 1);
         rt.frame(0.7);
+    }
+
+    #[test]
+    fn loops_snap_to_beats() {
+        let mut s = State::new();
+        // 2 beats a second, bars on 0.5, 2.5, …
+        s.songs = vec![Song { duration_secs: 100.0, beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), ..split_song("a") }];
+        s.select("a".into());
+        s.drag_loop(0.2012, 0.1013, false);
+        assert_eq!(s.loop_range, Some((10.0, 20.0)));
+        s.drag_loop(0.99, 1.0, true);
+        assert_eq!(s.loop_range, Some((99.0, 100.0)));
+        s.drag_loop(0.5, 0.505, true);
+        assert_eq!(s.loop_range, Some((50.0, 50.5)), "at least a beat");
+        s.snap = false;
+        s.drag_loop(0.1013, 0.2012, true);
+        assert!((s.loop_range.unwrap().0 - 10.13).abs() < 1e-3);
+        s.drag_loop(0.3, 0.3, true);
+        assert_eq!(s.loop_range, None, "a click removes it");
+        s.shift_bars(-1.0);
+        assert_eq!(s.song().unwrap().beats.unwrap().first, 0.0);
+        s.shift_bars(-1.0);
+        assert_eq!(s.song().unwrap().beats.unwrap().first, 1.5);
     }
 
     #[test]

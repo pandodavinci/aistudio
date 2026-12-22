@@ -31,6 +31,13 @@ enum Cmd {
         #[arg(long, default_value = "out.wav")]
         out: PathBuf,
     },
+    /// Measure the beat grid of a 48 kHz WAV (one of a song's files).
+    Beats {
+        input: PathBuf,
+        /// Expected tempo.
+        #[arg(long)]
+        bpm: Option<f64>,
+    },
     /// Step 2: separate any audio file into tracks.
     Import {
         input: PathBuf,
@@ -104,6 +111,10 @@ async fn main() -> Result<()> {
                     bail!("interrupted");
                 }
             }
+        }
+        Cmd::Beats { input, bpm } => {
+            let t = std::time::Instant::now();
+            println!("{:?} in {:.2}s", studio_engine::beats::measure(&input, bpm, 4)?, t.elapsed().as_secs_f32());
         }
         Cmd::Import { input, out } => {
             let (input, out) = (std::path::absolute(input)?, std::path::absolute(out)?);

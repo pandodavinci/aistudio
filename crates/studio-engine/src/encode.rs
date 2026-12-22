@@ -12,17 +12,43 @@ pub struct Tags<'a> {
     pub comment: &'a str,
 }
 
-pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {
-    if format == ExportFormat::Wav {
+/// `range`: only this part, [start, end] in seconds, as a seamless loop.
+pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags, range: Option<[f64; 2]>) -> Result<()> {
+    if format == ExportFormat::Wav && range.is_none() {
         std::fs::copy(src, dst).with_context(|| format!("copy to {}", dst.display()))?;
         return Ok(());
     }
     let (samples, channels, rate) = read_i16(src)?;
+    let samples = match range {
+        Some(r) => cut_loop(&samples, channels as usize, rate, r)?,
+        None => samples,
+    };
     write(&samples, channels, rate, dst, format, tags)
 }
 
+/// The samples of `range`, its end blended into what comes before its start (as the player does),
+/// so that playing it over and over has no click.
+fn cut_loop(samples: &[i16], channels: usize, rate: u32, range: [f64; 2]) -> Result<Vec<i16>> {
+    let frames = samples.len() / channels;
+    let [from, to] = range.map(|s| ((s.max(0.0) * rate as f64).round() as usize).min(frames));
+    let fade = (studio_core::LOOP_FADE_SECS * rate as f64) as usize;
+    if to < from + 2 * fade {
+        bail!("the loop is empty or too short");
+    }
+    let mut out = samples[from * channels..to * channels].to_vec();
+    if from >= fade {
+        let tail = out.len() - fade * channels;
+        for (i, s) in out[tail..].iter_mut().enumerate() {
+            let t = (i / channels) as f32 / fade as f32;
+            let before = samples[(from - fade) * channels + i] as f32;
+            *s = (*s as f32 * (1.0 - t) + before * t).round() as i16;
+        }
+    }
+    Ok(out)
+}
+
 /// Mix stereo WAVs of the same rate, each with its [left, right] gain, into one file.
-pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {
+pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags, range: Option<[f64; 2]>) -> Result<()> {
     let mut sum: Vec<f32> = Vec::new();
     let mut rate = studio_core::SAMPLE_RATE;
     for (src, gains) in sources.iter().filter(|(_, g)| *g != [0.0, 0.0]) {
@@ -40,6 +66,10 @@ pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFor
         bail!("nothing to hear in the mix: every track is muted or at zero volume");
     }
     let samples: Vec<i16> = sum.into_iter().map(|s| s.round() as i16).collect(); // `as` clips, like the player
+    let samples = match range {
+        Some(r) => cut_loop(&samples, 2, rate, r)?,
+        None => samples,
+    };
     write(&samples, 2, rate, dst, format, tags)
 }
 
@@ -115,4 +145,23 @@ fn mp3(samples: &[i16], channels: u16, rate: u32, tags: &Tags) -> Result<Vec<u8>
     out.reserve(7200);
     enc.flush_to_vec::<FlushNoGap>(&mut out).map_err(|e| anyhow!("lame flush: {e:?}"))?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loops_have_no_step_at_the_seam() {
+        // A ramp: cut anywhere, a loop of it would jump from its last value to its first.
+        let ramp: Vec<i16> = (0..48_000).flat_map(|i| [(i / 2) as i16, -((i / 2) as i16)]).collect();
+        let out = cut_loop(&ramp, 2, 48_000, [0.25, 0.75]).unwrap();
+        assert_eq!(out.len(), 48_000);
+        assert_eq!(out[..100], ramp[24_000..24_100]);
+        let (last, first) = (out[out.len() - 2], out[0]);
+        assert!((last - first).abs() < 50, "{last} then {first}");
+        assert!(cut_loop(&ramp, 2, 48_000, [0.5, 0.5]).is_err());
+        // From the very start there is nothing to blend with.
+        assert_eq!(cut_loop(&ramp, 2, 48_000, [0.0, 0.5]).unwrap(), ramp[..48_000]);
+    }
 }

@@ -9,7 +9,7 @@ use anyhow::Result;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use studio_core::*;
-use studio_engine::backend::{GeneratedAudio, ProgressFn};
+use studio_engine::backend::{GeneratedAudio, ProgressFn, Retake};
 use studio_engine::{CancellationToken, Cancelled, MusicBackend};
 use tower::ServiceExt;
 
@@ -62,7 +62,15 @@ impl MusicBackend for Fake {
         }
         self.generated.fetch_add(1, SeqCst);
         write_wav(wav);
+        fake_retake_files(wav);
         Ok(GeneratedAudio { seed: Some(1), plan: serde_json::Value::Null, duration_secs: 0.5 })
+    }
+
+    async fn retake(&self, take: &Retake, wav: &Path, _progress: ProgressFn, _cancel: &CancellationToken) -> Result<GeneratedAudio> {
+        assert!(take.song_dir.join("audio.wav").is_file());
+        write_wav(wav);
+        fake_retake_files(wav);
+        Ok(GeneratedAudio { seed: None, plan: serde_json::Value::Null, duration_secs: 0.5 })
     }
 
     async fn unload(&self) {
@@ -70,6 +78,12 @@ impl MusicBackend for Fake {
             self.unloaded_while_generating.store(true, SeqCst);
         }
         self.loaded.store(false, SeqCst);
+    }
+}
+
+fn fake_retake_files(wav: &Path) {
+    for f in ["retake.npz", "retake.json"] {
+        std::fs::write(wav.with_file_name(f), "{}").unwrap();
     }
 }
 
@@ -297,7 +311,7 @@ async fn exports_every_format() {
     let source = std::fs::read(&state.song(&id).await.unwrap().audio).unwrap();
     let dest_dir = temp_dir();
     for format in ExportFormat::ALL {
-        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, name: None };
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, range: None, name: None };
         let written = state.export(&id, req).await.unwrap().written;
         assert_eq!(written, [dest_dir.join(format!("dark-synthwave.{}", format.ext()))]);
         // ffmpeg is needed for imports anyway, but don't fail a machine without it.
@@ -310,7 +324,7 @@ async fn exports_every_format() {
             assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
         }
     }
-    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), name: None };
+    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), range: None, name: None };
     assert!(state.export(&id, bad).await.unwrap_err().to_string().contains("split it first"));
     std::fs::remove_dir_all(dest_dir).unwrap();
 }
@@ -328,6 +342,9 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         audio: dir.join("audio.wav"),
         duration_secs: 0.5,
         tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4, mix: Default::default() }],
+        beats: None,
+        beats_measured: false,
+        can_retake: false,
         created_at: 1,
     };
     (dir, song)
@@ -413,7 +430,7 @@ async fn the_mix_is_saved_and_exported_as_heard() {
     let url = format!("/api/songs/{id}");
     let dest_dir = temp_dir();
     let export = async |original| {
-        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec![]), name: None };
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec![]), range: None, name: None };
         state.export(&id, req).await.map(|r| samples(&r.written[0]))
     };
     let original = samples(&state.song(&id).await.unwrap().audio);
@@ -477,4 +494,40 @@ async fn renames_and_deletes_songs() {
         told |= matches!(ev, Event::SongDeleted { id: gone } if gone == id);
     }
     assert!(told);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retake_is_a_new_song() {
+    let (state, fake) = server();
+    fake.finish.store(true, SeqCst);
+    let first = finished(&state, &state.submit(generate("Ballad")).await.unwrap().id).await.song_id.unwrap();
+    let url = format!("/api/songs/{first}/retake");
+    assert_eq!(http(&state, "POST", &url, r#"{"from_secs": 0.5}"#).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(http(&state, "POST", "/api/songs/nope/retake", r#"{"from_secs": 0}"#).await.0, StatusCode::NOT_FOUND);
+
+    let mut from = first.clone();
+    for title in ["Ballad (take 2)", "Ballad (take 3)"] {
+        let (code, job) = http(&state, "POST", &format!("/api/songs/{from}/retake"), r#"{"from_secs": 0.25}"#).await;
+        assert_eq!(code, StatusCode::OK);
+        let done = finished(&state, job["id"].as_str().unwrap()).await;
+        let take = state.song(&done.song_id.unwrap()).await.unwrap();
+        assert_eq!((take.title.as_str(), take.can_retake), (title, true));
+        let SongSource::Generated { retake_of: Some(of), seed: Some(_), .. } = take.source else { panic!() };
+        assert_eq!((of.song_id, of.from_secs), (from, 0.25));
+        from = take.id;
+    }
+    assert!(state.song(&first).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn beat_grids_are_measured_and_can_be_corrected() {
+    let (state, fake) = server();
+    fake.finish.store(true, SeqCst);
+    let id = finished(&state, &state.submit(generate("half a second")).await.unwrap().id).await.song_id.unwrap();
+    let song = state.song(&id).await.unwrap();
+    assert!(song.beats_measured && song.beats.is_none(), "too short to have a beat");
+    let url = format!("/api/songs/{id}");
+    let (_, fixed) = http(&state, "PATCH", &url, r#"{"beats": {"bpm": 120, "first": 2.5, "per_bar": 4}}"#).await;
+    assert_eq!(fixed["beats"]["first"], 0.5, "the first bar line of the song");
+    assert_eq!(http(&state, "PATCH", &url, r#"{"beats": {"bpm": 0, "first": 0, "per_bar": 4}}"#).await.0, StatusCode::BAD_REQUEST);
 }

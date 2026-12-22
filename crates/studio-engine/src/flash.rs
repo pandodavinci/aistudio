@@ -20,6 +20,8 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use crate::process;
 
 const PROTOCOL: u64 = 1;
+/// What the engine writes in a session folder at the end of its first attempt (always 1 here).
+pub const CHECKPOINT: &str = "compute-1.npz";
 
 #[derive(Debug, Clone)]
 pub struct FlashConfig {
@@ -355,17 +357,30 @@ impl FlashEngine {
         }
     }
 
-    /// Validate options with the engine, start one computation and return its id and options.
-    pub async fn start(&self, input: Value) -> Result<(String, Value)> {
+    /// Let the engine validate a request and fill in its defaults.
+    pub async fn normalize(&self, input: Value) -> Result<Value> {
         let norm = self.request("normalize", input).await?;
-        let options = norm.get("options").cloned().context("normalize: no options")?;
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        self.request(
-            "start",
-            json!({"jobs": [{"id": id, "attempt": 1, "options": options}]}),
-        )
-        .await?;
-        Ok((id, options))
+        norm.get("options").cloned().context("normalize: no options")
+    }
+
+    /// Start one computation, from scratch or from a checkpoint in its session folder.
+    pub async fn start(&self, id: &str, options: &Value, checkpoint: Option<&str>) -> Result<()> {
+        let mut job = json!({"id": id, "attempt": 1, "options": options});
+        if let Some(c) = checkpoint {
+            job["checkpoint"] = json!(c);
+        }
+        self.request("start", json!({"jobs": [job]})).await.map(|_| ())
+    }
+
+    /// Make computation `id` from the first `seconds` of the finished one in the session folder
+    /// `source`. Returns the options and checkpoint to start it with.
+    pub async fn fork(&self, source: &str, options: &Value, seconds: f64, seed: i64, id: &str) -> Result<(Value, String)> {
+        let source = json!({"id": source, "attempt": 1, "options": options, "checkpoint": CHECKPOINT});
+        let res = self
+            .request("retake", json!({"source": source, "id": id, "attempt": 1, "seed": seed, "seconds": seconds}))
+            .await?;
+        let checkpoint = res["checkpoint"].as_str().context("retake: no checkpoint")?.to_string();
+        Ok((res["options"].clone(), checkpoint))
     }
 
     pub async fn cancel(&self, id: &str) -> Result<()> {

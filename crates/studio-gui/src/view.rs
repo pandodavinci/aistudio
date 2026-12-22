@@ -101,7 +101,7 @@ fn generate_panel(s: &State) -> El {
 
 /// The newest queued or running generate job, ours or an agent's.
 fn active_generate(s: &State) -> Option<&Job> {
-    s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_)) && matches!(j.status, JobStatus::Queued | JobStatus::Running))
+    s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_) | JobSpec::Retake { .. }) && matches!(j.status, JobStatus::Queued | JobStatus::Running))
 }
 
 /// Stops this job. Until it has stopped (a few seconds) it says so and can't be clicked.
@@ -133,7 +133,7 @@ fn status_line(s: &State) -> El {
         ("○ Server offline: start studiod (scripts/run.sh starts both)".to_string(), RED)
     } else if s.notice.contains("failed") || s.notice.contains("empty") || s.notice.contains("offline") {
         (s.notice.clone(), RED)
-    } else if let Some(j) = s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_))) {
+    } else if let Some(j) = s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_) | JobSpec::Retake { .. })) {
         match j.status {
             JobStatus::Done => ("✓ Last generation done: it is at the top of Songs".to_string(), t.text_secondary),
             JobStatus::Failed => (format!("✗ Last generation failed: {}", j.error.clone().unwrap_or_default()), RED),
@@ -207,11 +207,59 @@ fn sidebar(s: &State) -> El {
         .child(import)
 }
 
+/// Bar lines over a waveform (every fourth is stronger), and the loop.
+fn grid_overlay(s: &State, song: &Song, h: f32, beat_lines: bool) -> El {
+    let len = song.duration_secs.max(0.001);
+    let x = |secs: f64| (secs / len) as f32 * crate::VB_W;
+    let mut shape = Shape::new();
+    if let Some((a, b)) = s.loop_range {
+        let (a, b) = (x(a), x(b));
+        shape = shape.fill(vec![[a, 0.0], [b, 0.0], [b, h], [a, h]], tok::accent(0, true).alpha(if beat_lines { 0.55 } else { 0.18 }));
+    }
+    if let Some(g) = song.beats {
+        // Beats only where there is room for them.
+        let step = if beat_lines && g.at(len) < 250.0 { 1.0 } else { g.per_bar as f64 };
+        let mut beat = if step == 1.0 { g.at(0.0).ceil() } else { 0.0 };
+        while g.secs(beat) < len {
+            let bar = beat.rem_euclid(g.per_bar as f64) == 0.0;
+            let strong = beat.rem_euclid(4.0 * g.per_bar as f64) == 0.0;
+            let (top, a) = if strong { (0.0, 0.30) } else if bar { (if beat_lines { h * 0.4 } else { 0.0 }, 0.14) } else { (h * 0.7, 0.14) };
+            shape = shape.line([x(g.secs(beat)), top], [x(g.secs(beat)), h], if beat_lines { 1.0 } else { 0.6 }, LineCap::Butt, Color::WHITE.alpha(a));
+            beat += step;
+        }
+    }
+    canvas(shape.view_box(crate::VB_W, h))
+}
+
+/// The ruler over the waveforms: drag = loop that part, click = no loop.
+fn ruler(s: &State, song: &Song) -> El {
+    let t = tok::theme(true);
+    let mut head = row().w(HEADER_W).gap(4.0).px(6.0).items_center();
+    if let Some(g) = song.beats {
+        head = head.child(label(format!("{:.1} bpm", g.bpm)).w(68.0))
+            .child(btn("bar-left".to_string(), "◀").px(5.0).py(1.0).label("move bar lines one beat left".to_string()).on_press(|s: &mut State| s.shift_bars(-1.0)))
+            .child(btn("bar-right".to_string(), "▶").px(5.0).py(1.0).label("move bar lines one beat right".to_string()).on_press(|s: &mut State| s.shift_bars(1.0)))
+            .child(chip("snap".to_string(), "Snap", s.snap).px(5.0).py(1.0).on_press(|s: &mut State| s.snap = !s.snap));
+    } else {
+        head = head.child(label(if song.beats_measured { "no steady beat" } else { "measuring beat…" }));
+    }
+    let hint = match s.loop_range { Some((a, b)) => format!("loop {:.1} s · click to remove", b - a), None => "drag here to loop a part".to_string() };
+    row().key("ruler-row").gap(4.0).h(24.0).child(head)
+        .child(el().key("ruler").h(24.0).radius(4.0).fill(t.card).cursor(rune::Cursor::Pointer)
+            .child(grid_overlay(s, song, 24.0, true).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .child(label(hint).px(8.0).py(4.0))
+            .child(canvas_live(&s.live_playhead).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+            .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| {
+                let w = d.w.max(1.0);
+                s.drag_loop((d.start_x / w).clamp(0.0, 1.0), (d.x / w).clamp(0.0, 1.0), d.phase == rune::Phase::Up);
+            }).grow(1.0).w(0.0))
+}
+
 /// A waveform that stretches to the width of its container, with a playhead on top; drag = seek.
-fn wave_box(key: String, song_id: &str, peaks: Option<std::sync::Arc<Vec<(f32, f32)>>>, h: f32, color: Color, s: &State) -> El {
+fn wave_box(key: String, song: &Song, peaks: Option<std::sync::Arc<Vec<(f32, f32)>>>, h: f32, color: Color, s: &State) -> El {
     let t = tok::theme(true);
     let inner = match peaks {
-        Some(peaks) => memo(format!("wf/{song_id}/{key}"), (), move || {
+        Some(peaks) => memo(format!("wf/{}/{key}", song.id), (), move || {
             let mid = h / 2.0;
             let n = peaks.len().max(1);
             let w = n as f32;
@@ -225,11 +273,12 @@ fn wave_box(key: String, song_id: &str, peaks: Option<std::sync::Arc<Vec<(f32, f
     };
     el().key(key).w_full().h(h).radius(4.0).fill(t.bg).cursor(rune::Cursor::Pointer)
         .child(inner)
+        .child(grid_overlay(s, song, h, false).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .child(canvas_live(&s.live_playhead).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
         .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0)))
 }
 
-fn lane_view(s: &State, i: usize, sid: &str) -> El {
+fn lane_view(s: &State, i: usize, song: &Song) -> El {
     let t = tok::theme(true);
     let l = &s.lanes[i];
     let color = PALETTE[i % PALETTE.len()];
@@ -252,7 +301,7 @@ fn lane_view(s: &State, i: usize, sid: &str) -> El {
         }));
     row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
         .child(header)
-        .child(wave_box(format!("lane-wf/{}", l.name), sid, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color, s).grow(1.0).w(0.0))
+        .child(wave_box(format!("lane-wf/{}", l.name), song, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color, s).grow(1.0).w(0.0))
 }
 
 fn song_view(s: &State) -> El {
@@ -261,6 +310,7 @@ fn song_view(s: &State) -> El {
         return col().grow(1.0).center().child(label("Select a song, or generate / import one"));
     };
     let origin = match &song.source {
+        SongSource::Generated { retake_of: Some(of), .. } => format!("new from {}", mm(of.from_secs)),
         SongSource::Generated { .. } => "generated".to_string(),
         SongSource::Imported { file_name } => format!("imported: {file_name}"),
     };
@@ -280,6 +330,11 @@ fn song_view(s: &State) -> El {
             .child(export_btn)
             .child(label(format!("{} · {origin}", mm(song.duration_secs))).truncate())
             .child(el().grow(1.0));
+        if song.can_retake && !s.confirm_delete {
+            // Disabled while one of ours runs, like Generate.
+            let b = btn("retake".to_string(), "Retake from playhead");
+            title = title.child(if s.generating() { b.opacity(0.5) } else { b.on_press(|s: &mut State| s.retake_selected()) });
+        }
         if s.confirm_delete {
             title = title.child(label("Delete this song and its files?"))
                 .child(btn("delete-yes".to_string(), "Delete for good").fill(RED).on_press(|s: &mut State| s.delete_selected()))
@@ -302,7 +357,7 @@ fn song_view(s: &State) -> El {
     }
     let full = row().key("full-row").gap(4.0).h(96.0)
         .child(full_head)
-        .child(wave_box("full-wf".to_string(), &song.id, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true), s).grow(1.0).w(0.0));
+        .child(wave_box("full-wf".to_string(), song, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true), s).grow(1.0).w(0.0));
 
     let mut tracks = col().gap(6.0).child(text("TRACKS").font(type_::LABEL).color(t.text_secondary));
     if !song.is_split() {
@@ -332,7 +387,7 @@ fn song_view(s: &State) -> El {
         let silent = s.lanes.iter().filter(|l| l.silent).count();
         for i in 0..s.lanes.len() {
             if s.lanes[i].silent && !s.show_silent { continue; }
-            tracks = tracks.child(lane_view(s, i, &song.id));
+            tracks = tracks.child(lane_view(s, i, song));
         }
         let mut below = row().gap(8.0);
         if silent > 0 {
@@ -346,7 +401,7 @@ fn song_view(s: &State) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(title);
     if s.export_open { view = view.child(export_panel(s, song)); }
-    view.child(full).child(tracks)
+    view.child(ruler(s, song)).child(full).child(tracks)
 }
 
 /// A toggle chip: highlighted when on.
@@ -378,6 +433,9 @@ fn export_panel(s: &State, song: &Song) -> El {
         }
     } else {
         what = what.child(label("(split the song to export its tracks)"));
+    }
+    if let Some((a, b)) = s.loop_range {
+        what = what.child(chip("exp-loop".to_string(), &format!("Only the loop ({:.1} s)", b - a), s.export_loop).on_press(|s: &mut State| s.export_loop = !s.export_loop));
     }
     let dest = row().gap(6.0).items_center().child(label("Folder").w(70.0))
         .child(field(&s.export_dir, "export-dir", "/path/to/folder").on_edit(|s: &mut State| &mut s.export_dir).single_line().grow(1.0).w(0.0))

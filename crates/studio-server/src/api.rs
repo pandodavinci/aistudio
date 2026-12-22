@@ -18,6 +18,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/songs", get(songs))
         .route("/api/songs/{id}", get(song).patch(edit_song).delete(delete_song))
         .route("/api/songs/{id}/split", post(split))
+        .route("/api/songs/{id}/retake", post(retake))
         .route("/api/songs/{id}/export", post(export))
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(job))
@@ -67,6 +68,10 @@ async fn delete_song(State(s): State<Shared>, Path(id): Path<String>) -> Result<
 
 async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
     s.submit(JobSpec::Split { song_id: id }).await.map(Json).map_err(bad)
+}
+
+async fn retake(State(s): State<Shared>, Path(id): Path<String>, Json(r): Json<RetakeRequest>) -> Result<Json<Job>, ApiError> {
+    s.submit(JobSpec::Retake { song_id: id, from_secs: r.from_secs, seed: r.seed }).await.map(Json).map_err(bad)
 }
 
 async fn export(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<ExportRequest>) -> Result<Json<ExportResult>, ApiError> {

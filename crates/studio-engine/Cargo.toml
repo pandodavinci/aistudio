@@ -18,6 +18,7 @@ directories.workspace = true
 async-trait = "0.1"
 tokio-util = "0.7"
 flacenc = "0.5"
+rustfft = "6"
 mp3lame-encoder = "0.3"
 
 [target.'cfg(unix)'.dependencies]

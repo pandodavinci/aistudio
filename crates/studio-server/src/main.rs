@@ -65,6 +65,7 @@ async fn main() -> Result<()> {
     let port = args.port;
     let (state, queue) = state::AppState::new()?;
     tokio::spawn(state.clone().run_queue(queue));
+    tokio::spawn(state.clone().measure_missing_beats());
     if args.idle_unload > 0 {
         tokio::spawn(state.clone().idle_unloader(std::time::Duration::from_secs(args.idle_unload * 60)));
     }

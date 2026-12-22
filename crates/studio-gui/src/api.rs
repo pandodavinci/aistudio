@@ -18,6 +18,7 @@ pub fn base() -> &'static str {
 /// A job the GUI asked the server for.
 pub enum Ask {
     Generate,
+    Retake,
     Import,
     /// Of this song.
     Split(String),
@@ -138,6 +139,9 @@ pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
     std::thread::spawn(move || if let Err(e) = send::<serde_json::Value>("DELETE", &path, &serde_json::Value::Null, 30) {
         inbox.push(Msg::EditFailed(format!("delete failed: {e}")));
     });
+}
+pub fn retake(inbox: &Arc<Inbox>, song_id: &str, from_secs: f64) {
+    post(inbox, format!("/api/songs/{song_id}/retake"), RetakeRequest { from_secs, seed: None }, 10, |r| Msg::Asked(Ask::Retake, r));
 }
 /// Save the mix, then export it. Export runs synchronously on the server (a few seconds per
 /// minute of audio): long timeout.

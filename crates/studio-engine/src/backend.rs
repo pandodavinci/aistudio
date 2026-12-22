@@ -6,13 +6,14 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use studio_core::{GenerateRequest, ModelInfo, ModelState};
 use tokio_util::sync::CancellationToken;
 
-use crate::flash::{FlashConfig, FlashEngine, FlashEvent};
+use crate::flash::{CHECKPOINT, FlashConfig, FlashEngine, FlashEvent};
+use crate::stems::AUDIO_FILE;
 
 /// Progress report: a stage name and a 0..1 fraction when known.
 pub type ProgressFn = Box<dyn FnMut(&str, Option<f32>) + Send>;
@@ -36,6 +37,24 @@ pub struct GeneratedAudio {
     pub duration_secs: f64,
 }
 
+pub struct Retake {
+    pub song_id: String,
+    /// Folder of the song to start from: its `AUDIO_FILE` and the files `generate` left next to it.
+    pub song_dir: PathBuf,
+    pub from_secs: f64,
+    pub seed: i64,
+}
+
+/// What a later retake needs, next to the song's WAV (~15 KB per second of music): the engine's
+/// checkpoint and the options it belongs to. The audio is rebuilt from the WAV.
+const RETAKE_CHECKPOINT: &str = "retake.npz";
+const RETAKE_OPTIONS: &str = "retake.json";
+
+/// Whether the song in this folder can be retaken.
+pub fn can_retake(song_dir: &Path) -> bool {
+    [RETAKE_CHECKPOINT, RETAKE_OPTIONS].iter().all(|f| song_dir.join(f).is_file())
+}
+
 #[async_trait]
 pub trait MusicBackend: Send + Sync {
     fn info(&self) -> ModelInfo;
@@ -54,6 +73,10 @@ pub trait MusicBackend: Send + Sync {
         progress: ProgressFn,
         cancel: &CancellationToken,
     ) -> Result<GeneratedAudio>;
+    /// A new take of a song this model made: the same up to `take.from_secs`, different after.
+    async fn retake(&self, _take: &Retake, _wav: &Path, _progress: ProgressFn, _cancel: &CancellationToken) -> Result<GeneratedAudio> {
+        bail!("{} cannot continue a song", self.info().name)
+    }
     /// Free the GPU completely. Not while `generate` runs: cancel that first.
     async fn unload(&self);
 }
@@ -256,83 +279,26 @@ impl MusicBackend for AceEngineBackend {
         cancel: &CancellationToken,
     ) -> Result<GeneratedAudio> {
         let engine = self.engine(&mut progress, cancel).await?;
-        let mut events = engine.subscribe();
-        let (id, options) = engine.start(engine_input(req)).await?;
-        let mut seed = options.get("seed").and_then(Value::as_i64);
-        let mut plan = Value::Null;
-        // Music tokens run at 25 per second of audio.
-        let mut expected_tokens = req.duration.map(|d| d * 25.0);
-        progress("plan", None);
-        let mut cancel_sent = false;
-        let outcome = loop {
-            let ev = tokio::select! {
-                _ = cancel.cancelled(), if !cancel_sent => {
-                    // The engine stops at its next step and reports the job as finished.
-                    cancel_sent = true;
-                    let _ = engine.cancel(&id).await;
-                    continue;
-                }
-                ev = events.recv() => ev,
-            };
-            let ev = match ev {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break "engine exited".to_string(),
-            };
-            let (job, kind, body) = match ev {
-                FlashEvent::Exited => break "engine exited".to_string(),
-                FlashEvent::Fact { job, kind, body } => (job, kind, body),
-            };
-            if job.as_deref() != Some(id.as_str()) {
-                continue;
-            }
-            match kind.as_str() {
-                "started" => seed = body.get("seed").and_then(Value::as_i64).or(seed),
-                "finished" => break body.get("outcome").and_then(Value::as_str).unwrap_or("?").to_string(),
-                "progress" => {
-                    let data = body.get("data").cloned().unwrap_or(Value::Null);
-                    match data.get("event").and_then(Value::as_str) {
-                        Some("metadata") => {
-                            plan = data.get("metadata").cloned().unwrap_or(Value::Null);
-                            if expected_tokens.is_none() {
-                                expected_tokens = plan.get("duration").and_then(Value::as_f64).map(|d| d * 25.0);
-                            }
-                        }
-                        Some("lm_progress") => {
-                            let stage = data.get("stage").and_then(Value::as_str).unwrap_or("");
-                            let tokens = data.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
-                            if stage == "music" {
-                                let frac = expected_tokens.map(|t| (tokens / t).min(0.99) as f32);
-                                progress("music", frac);
-                            } else {
-                                progress(stage, None);
-                            }
-                        }
-                        Some("error") => {
-                            tracing::warn!("engine error: {}", data.get("message").cloned().unwrap_or_default());
-                        }
-                        _ => {}
-                    }
-                }
-                _ => {}
-            }
-        };
-        match outcome.as_str() {
-            "complete" => {}
-            // "paused" is the engine's word for a cancelled computation.
-            _ if cancel.is_cancelled() || outcome == "paused" => return Err(Cancelled.into()),
-            "engine exited" => bail!("the music engine stopped unexpectedly (see flash-engine.log); the next generation restarts it"),
-            _ => bail!("generation {outcome}"),
-        }
-        progress("writing audio", Some(1.0));
-        let raw = engine.audio_path(&id);
-        let wav = wav.to_path_buf();
-        let duration_secs = tokio::task::spawn_blocking(move || crate::audio::f32_to_wav(&raw, &wav))
-            .await
-            .context("wav writer")??;
-        // The engine keeps checkpoints per computation; we keep only our WAV.
-        let _ = std::fs::remove_dir_all(engine.session_dir(&id));
-        Ok(GeneratedAudio { seed, plan, duration_secs })
+        let options = engine.normalize(engine_input(req)).await?;
+        let id = new_session();
+        compute(&engine, &id, &options, None, req.duration, wav, progress, cancel).await
+    }
+
+    async fn retake(&self, take: &Retake, wav: &Path, mut progress: ProgressFn, cancel: &CancellationToken) -> Result<GeneratedAudio> {
+        let options: Value = serde_json::from_slice(&std::fs::read(take.song_dir.join(RETAKE_OPTIONS)).context("this song cannot be retaken")?)?;
+        let engine = self.engine(&mut progress, cancel).await?;
+        progress("preparing the retake", None);
+        // The engine wants the finished song in a session folder of its own.
+        let source = new_session();
+        let dir = SessionDir(engine.session_dir(&source));
+        std::fs::create_dir_all(&dir.0)?;
+        std::fs::copy(take.song_dir.join(RETAKE_CHECKPOINT), dir.0.join(CHECKPOINT)).context("this song cannot be retaken")?;
+        let (audio, raw) = (take.song_dir.join(AUDIO_FILE), engine.audio_path(&source));
+        tokio::task::spawn_blocking(move || crate::audio::wav_to_f32(&audio, &raw)).await??;
+        let id = new_session();
+        let (options, checkpoint) = engine.fork(&source, &options, take.from_secs, take.seed, &id).await?;
+        drop(dir);
+        compute(&engine, &id, &options, Some(&checkpoint), None, wav, progress, cancel).await
     }
 
     async fn unload(&self) {
@@ -343,4 +309,112 @@ impl MusicBackend for AceEngineBackend {
             tracing::info!("unloaded {}", self.variant.name());
         }
     }
+}
+
+fn new_session() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// An engine session folder (it holds the whole song as raw audio), removed when done with.
+struct SessionDir(PathBuf);
+
+impl Drop for SessionDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Run one computation to its end and write its audio to `wav`, with the retake files beside it.
+#[allow(clippy::too_many_arguments)]
+async fn compute(
+    engine: &FlashEngine,
+    id: &str,
+    options: &Value,
+    checkpoint: Option<&str>,
+    duration: Option<f64>,
+    wav: &Path,
+    mut progress: ProgressFn,
+    cancel: &CancellationToken,
+) -> Result<GeneratedAudio> {
+    // The engine keeps everything per computation; we take what we need out of it.
+    let session = SessionDir(engine.session_dir(id));
+    let mut events = engine.subscribe();
+    engine.start(id, options, checkpoint).await?;
+    let mut seed = options.get("seed").and_then(Value::as_i64);
+    let mut plan = Value::Null;
+    // Music tokens run at 25 per second of audio.
+    let mut expected_tokens = duration.map(|d| d * 25.0);
+    progress("plan", None);
+    let mut cancel_sent = false;
+    let outcome = loop {
+        let ev = tokio::select! {
+            _ = cancel.cancelled(), if !cancel_sent => {
+                // The engine stops at its next step and reports the job as finished.
+                cancel_sent = true;
+                let _ = engine.cancel(id).await;
+                continue;
+            }
+            ev = events.recv() => ev,
+        };
+        let ev = match ev {
+            Ok(ev) => ev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(_) => break "engine exited".to_string(),
+        };
+        let (job, kind, body) = match ev {
+            FlashEvent::Exited => break "engine exited".to_string(),
+            FlashEvent::Fact { job, kind, body } => (job, kind, body),
+        };
+        if job.as_deref() != Some(id) {
+            continue;
+        }
+        match kind.as_str() {
+            "started" => seed = body.get("seed").and_then(Value::as_i64).or(seed),
+            "finished" => break body.get("outcome").and_then(Value::as_str).unwrap_or("?").to_string(),
+            "progress" => {
+                let data = body.get("data").cloned().unwrap_or(Value::Null);
+                match data.get("event").and_then(Value::as_str) {
+                    Some("metadata") => {
+                        plan = data.get("metadata").cloned().unwrap_or(Value::Null);
+                        if expected_tokens.is_none() {
+                            expected_tokens = plan.get("duration").and_then(Value::as_f64).map(|d| d * 25.0);
+                        }
+                    }
+                    Some("lm_progress") => {
+                        let stage = data.get("stage").and_then(Value::as_str).unwrap_or("");
+                        let tokens = data.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
+                        if stage == "music" {
+                            let frac = expected_tokens.map(|t| (tokens / t).min(0.99) as f32);
+                            progress("music", frac);
+                        } else {
+                            progress(stage, None);
+                        }
+                    }
+                    Some("error") => {
+                        tracing::warn!("engine error: {}", data.get("message").cloned().unwrap_or_default());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    };
+    match outcome.as_str() {
+        "complete" => {}
+        // "paused" is the engine's word for a cancelled computation.
+        _ if cancel.is_cancelled() || outcome == "paused" => return Err(Cancelled.into()),
+        "engine exited" => bail!("the music engine stopped unexpectedly (see flash-engine.log); the next generation restarts it"),
+        _ => bail!("generation {outcome}"),
+    }
+    progress("writing audio", Some(1.0));
+    let (raw, to) = (engine.audio_path(id), wav.to_path_buf());
+    let duration_secs = tokio::task::spawn_blocking(move || crate::audio::f32_to_wav(&raw, &to)).await.context("wav writer")??;
+    // Without these the song is fine, it just can't be retaken.
+    let dir = wav.parent().unwrap_or(Path::new("."));
+    let saved = std::fs::copy(session.0.join(CHECKPOINT), dir.join(RETAKE_CHECKPOINT))
+        .and_then(|_| std::fs::write(dir.join(RETAKE_OPTIONS), options.to_string()));
+    if let Err(e) = saved {
+        tracing::warn!("no checkpoint to retake this song from: {e}");
+    }
+    Ok(GeneratedAudio { seed, plan, duration_secs })
 }

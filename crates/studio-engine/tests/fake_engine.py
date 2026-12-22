@@ -35,17 +35,28 @@ for line in sys.stdin:
         result = {"info": {"readiness": "loading" if loading else "ready"}}
     elif op == "normalize":
         result = {"options": {**data, "seed": 7}}
+    elif op == "retake":
+        # Like the real one: the source must be complete, and the new session gets its beginning.
+        source, new = out / "versions" / data["source"]["id"], out / "versions" / data["id"]
+        assert (source / data["source"]["checkpoint"]).read_text() == "state"
+        new.mkdir(parents=True)
+        kept = int(data["seconds"] * 48000) * 8
+        (new / "audio.f32").write_bytes((source / "audio.f32").read_bytes()[:kept])
+        result = {"options": {**data["source"]["options"], "seed": data["seed"]}, "checkpoint": "compute-1.npz", "samples": kept // 8}
     send(request=msg["request"], result=result)
     if op == "start":
         job = data["jobs"][0]
-        send(kind="started", job=job["id"], seed=7)
+        send(kind="started", job=job["id"], seed=job["options"]["seed"])
         send(kind="progress", job=job["id"], data={"event": "lm_progress", "stage": "music", "tokens": 5})
         if job["options"]["caption"] == "crash":
             os._exit(1)
         if job["options"]["caption"] != "slow":
             d = out / "versions" / job["id"]
-            d.mkdir(parents=True)
-            (d / "audio.f32").write_bytes(struct.pack("<f", 0.25) * 2 * 4800)
+            d.mkdir(parents=True, exist_ok=True)
+            level = 0.5 if job.get("checkpoint") else 0.25
+            with open(d / "audio.f32", "ab") as f:
+                f.write((struct.pack("<f", level) * 2 * 4800)[f.tell():])
+            (d / "compute-1.npz").write_text("state")
             send(kind="finished", job=job["id"], outcome="complete")
     elif op == "cancel":
         send(kind="finished", job=data["id"], outcome="paused")

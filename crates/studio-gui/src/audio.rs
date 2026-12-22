@@ -1,7 +1,7 @@
 //! Own mixer on cpal. The stream lives on a dedicated thread (cpal streams are not `Send` everywhere).
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_TRACKS: usize = 16;
@@ -16,6 +16,9 @@ pub struct Shared {
     /// [left, right] per track.
     gains: [[AtomicU32; 2]; MAX_TRACKS],
     tracks: Mutex<Vec<Arc<Vec<i16>>>>,
+    /// Repeat between these source frames; an end of 0 = off.
+    loop_from: AtomicU64,
+    loop_to: AtomicU64,
 }
 
 impl Shared {
@@ -44,6 +47,8 @@ impl Audio {
             len: AtomicU64::new(0),
             gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(Vec::new()),
+            loop_from: AtomicU64::new(0),
+            loop_to: AtomicU64::new(0),
         });
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let sh2 = sh.clone();
@@ -67,6 +72,16 @@ impl Audio {
     }
     pub fn set_gain(&self, i: usize, g: [f32; 2]) {
         if i < MAX_TRACKS { for (a, g) in self.sh.gains[i].iter().zip(g) { a.store(g.to_bits(), Relaxed); } }
+    }
+    /// Repeat [from, to] seconds, or not.
+    pub fn set_loop(&self, range: Option<(f64, f64)>) {
+        let frames = |s: f64| (s * SRC_RATE).round() as u64;
+        // Off while the two change: the callback must not see one new and one old end.
+        self.sh.loop_to.store(0, SeqCst);
+        if let Some((from, to)) = range {
+            self.sh.loop_from.store(frames(from), SeqCst);
+            self.sh.loop_to.store(frames(to), SeqCst);
+        }
     }
     pub fn seek_secs(&self, s: f64) {
         let max = self.sh.len.load(Relaxed) as f64;
@@ -99,6 +114,20 @@ fn build(sh: Arc<Shared>) -> Result<cpal::Stream, String> {
     Ok(stream)
 }
 
+/// All tracks at a fractional frame, [left, right].
+fn mix_at(tracks: &[Arc<Vec<i16>>], gains: &[[f32; 2]; MAX_TRACKS], pos: f64) -> [f32; 2] {
+    let i = pos as usize;
+    let f = (pos - i as f64) as f32;
+    let mut out = [0.0f32; 2];
+    for (tr, g) in tracks.iter().zip(gains) {
+        if *g == [0.0, 0.0] || i + 1 >= tr.len() / 2 { continue; }
+        for c in 0..2 {
+            out[c] += g[c] * (tr[2 * i + c] as f32 * (1.0 - f) + tr[2 * i + 2 + c] as f32 * f);
+        }
+    }
+    out
+}
+
 fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: usize)
     -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static {
     let step = SRC_RATE / rate;
@@ -110,23 +139,27 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
         let gains: [[f32; 2]; MAX_TRACKS] =
             std::array::from_fn(|i| std::array::from_fn(|c| f32::from_bits(sh.gains[i][c].load(Relaxed)) / 32768.0));
         let len = sh.len.load(Relaxed) as f64;
+        let (loop_to, loop_from) = (sh.loop_to.load(SeqCst) as f64, sh.loop_from.load(SeqCst) as f64);
+        let looping = loop_to > loop_from;
+        let fade = studio_core::LOOP_FADE_SECS * SRC_RATE;
         let from = sh.pos.load(Relaxed);
         let (mut pos, mut ended) = (f64::from_bits(from), false);
         for frame in out.chunks_mut(channels.max(1)) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             if pos < len - 1.0 {
-                let i = pos as usize;
-                let f = (pos - i as f64) as f32;
-                for (t, tr) in tracks.iter().enumerate() {
-                    let g = gains[t];
-                    if g == [0.0, 0.0] { continue; }
-                    let n = tr.len() / 2;
-                    if i + 1 >= n { continue; }
-                    let at = |j: usize| tr[j] as f32;
-                    l += g[0] * (at(2 * i) * (1.0 - f) + at(2 * i + 2) * f);
-                    r += g[1] * (at(2 * i + 1) * (1.0 - f) + at(2 * i + 3) * f);
+                [l, r] = mix_at(&tracks, &gains, pos);
+                // The end of the loop blends into what precedes its start: no click.
+                let left = loop_to - pos;
+                if looping && left > 0.0 && left <= fade && loop_from >= fade {
+                    let t = (1.0 - left / fade) as f32;
+                    let before = mix_at(&tracks, &gains, loop_from - left);
+                    l = l * (1.0 - t) + before[0] * t;
+                    r = r * (1.0 - t) + before[1] * t;
                 }
+                let inside = pos < loop_to;
                 pos += step;
+                // Only when playback runs into the end: after a seek past it, the song goes on.
+                if looping && inside && pos >= loop_to { pos += loop_from - loop_to; }
             } else {
                 ended = true;
                 pos = len;
@@ -151,6 +184,8 @@ mod tests {
             len: AtomicU64::new(len),
             gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(vec![Arc::new(vec![16384i16; 2 * len as usize])]),
+            loop_from: AtomicU64::new(0),
+            loop_to: AtomicU64::new(0),
         })
     }
 
@@ -167,6 +202,28 @@ mod tests {
         a.sh.advance(from, 480_000.0, true);
         assert_eq!(a.sh.pos_secs(), 0.0);
         assert!(a.sh.playing.load(Relaxed));
+    }
+
+    #[test]
+    fn loops_without_a_click() {
+        // A ramp from 0 to 0.5: a plain jump back would be a big step.
+        let sh = shared(48_000);
+        *sh.tracks.lock().unwrap() = vec![Arc::new((0..48_000).flat_map(|i| [(i / 3) as i16; 2]).collect())];
+        let a = Audio { sh: sh.clone() };
+        a.set_loop(Some((0.25, 0.5)));
+        a.seek_secs(0.4);
+        let mut call = cb::<f32>(sh.clone(), SRC_RATE, 2);
+        let t = cpal::StreamInstant::ZERO;
+        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp { callback: t, playback: t });
+        let mut out = vec![0f32; 2 * 12_000];
+        call(&mut out, &info);
+        assert_eq!(a.sh.pos_frames(), 19_200.0, "a quarter of a second on: exactly one round");
+        let biggest = out.chunks(2).map(|f| f[0]).collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(biggest < 0.001, "step of {biggest}");
+        // Past the loop, playback goes on.
+        a.seek_secs(0.6);
+        call(&mut out, &info);
+        assert_eq!(a.sh.pos_frames(), 28_800.0 + 12_000.0);
     }
 
     #[test]

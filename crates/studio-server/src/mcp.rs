@@ -84,6 +84,12 @@ pub struct ExportArgs {
     /// Include the full mix. Default: true when `tracks` is omitted, false when it is given.
     #[serde(default)]
     pub mix: Option<bool>,
+    /// Export only from here (seconds)... For a game: a section that repeats without a click.
+    #[serde(default)]
+    pub loop_start: Option<f64>,
+    /// ...to here. For a musical loop use bar lines: beats.first + n * beats.per_bar * 60 / beats.bpm (see list_songs).
+    #[serde(default)]
+    pub loop_end: Option<f64>,
     /// Export the untouched original instead of the mix set with set_mix. Default false.
     #[serde(default)]
     pub original: bool,
@@ -108,6 +114,15 @@ pub struct MixArgs {
     /// While any track is solo, only solo tracks are heard.
     #[serde(default)]
     pub solo: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RetakeArgs {
+    pub song_id: String,
+    /// Keep the song up to this point (seconds); everything after is generated again.
+    pub from_secs: f64,
+    #[serde(default)]
+    pub seed: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -164,6 +179,11 @@ impl StudioMcp {
         queued(self.state.submit(JobSpec::Import(req)).await)
     }
 
+    #[tool(description = "Make another take of a generated song: identical up to from_secs, newly composed from there to the end. Adds a new song and keeps the old one. Needs can_retake (see list_songs). Returns a job; poll get_job.")]
+    async fn retake_song(&self, Parameters(a): Parameters<RetakeArgs>) -> String {
+        queued(self.state.submit(JobSpec::Retake { song_id: a.song_id, from_secs: a.from_secs, seed: a.seed }).await)
+    }
+
     #[tool(description = "Split an existing song into tracks (vocals, drums, bass, guitar, piano, other). Returns a job; poll get_job.")]
     async fn split_tracks(&self, Parameters(a): Parameters<SongArgs>) -> String {
         queued(self.state.submit(JobSpec::Split { song_id: a.song_id }).await)
@@ -172,7 +192,7 @@ impl StudioMcp {
     #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, split_job_id (after generate_music with then_split), and the song (with file paths) once known.")]
     async fn get_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
         let Some(job) = self.state.job(&a.id) else { return err("no such job") };
-        let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Split { .. } => "split" };
+        let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Retake { .. } => "retake", JobSpec::Split { .. } => "split" };
         let mut out = json!({
             "job_id": job.id, "kind": kind,
             "status": job.status, "stage": job.stage, "progress": job.progress, "error": job.error,
@@ -192,7 +212,7 @@ impl StudioMcp {
     async fn list_songs(&self) -> String {
         let songs = self.state.songs.read().await;
         text(songs.iter().map(|s| json!({
-            "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(),
+            "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(), "can_retake": s.can_retake, "beats": s.beats,
             "audio": s.audio, "tracks": s.tracks.iter().map(|t| json!({"name": t.name, "path": t.path, "mix": t.mix})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>())
     }
@@ -210,7 +230,13 @@ impl StudioMcp {
             Some("wav") => ExportFormat::Wav,
             Some(f) => return err(format!("unknown format {f:?}: use flac, mp3 or wav")),
         };
+        let range = match (a.loop_start, a.loop_end) {
+            (None, None) => None,
+            (start, Some(end)) => Some([start.unwrap_or(0.0), end]),
+            _ => return err("loop_start needs a loop_end"),
+        };
         let req = ExportRequest {
+            range,
             dest_dir: PathBuf::from(a.dest_dir),
             format,
             mix: a.mix.unwrap_or(a.tracks.is_none()),
@@ -240,7 +266,7 @@ impl StudioMcp {
 
     #[tool(description = "Rename a song.")]
     async fn rename_song(&self, Parameters(a): Parameters<RenameArgs>) -> String {
-        match self.state.edit_song(&a.song_id, SongEdit { title: Some(a.title), mix: None }).await {
+        match self.state.edit_song(&a.song_id, SongEdit { title: Some(a.title), ..Default::default() }).await {
             Ok(s) => text(json!({"song_id": s.id, "title": s.title})),
             Err(e) => err(format!("{e:#}")),
         }

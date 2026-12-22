@@ -155,6 +155,26 @@ async fn dropping_the_backend_kills_the_engine() {
     }
 }
 
+#[tokio::test]
+async fn retake_keeps_the_beginning() {
+    let f = Fixture::new();
+    let never = CancellationToken::new();
+    f.generate("ok", &never, quiet()).await.unwrap();
+    // The library's layout: audio.wav with the retake files beside it.
+    std::fs::rename(f.dir.join("out.wav"), f.dir.join("audio.wav")).unwrap();
+    assert!(studio_engine::backend::can_retake(&f.dir));
+    let take = studio_engine::backend::Retake { song_id: "s".into(), song_dir: f.dir.clone(), from_secs: 0.05, seed: 42 };
+    let new = f.dir.join("take/audio.wav");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    let out = f.backend.retake(&take, &new, quiet(), &never).await.unwrap();
+    assert_eq!((out.seed, out.duration_secs), (Some(42), 0.1));
+    let samples: Vec<i16> = hound::WavReader::open(&new).unwrap().into_samples().map(Result::unwrap).collect();
+    assert!(samples[..4800].iter().all(|s| (*s - 8191).abs() <= 1), "kept");
+    assert!(samples[4800..].iter().all(|s| (*s - 16383).abs() <= 1), "new");
+    assert!(studio_engine::backend::can_retake(new.parent().unwrap()), "a take can be retaken again");
+    assert_eq!(std::fs::read_dir(f.dir.join("out/versions")).unwrap().count(), 0, "no session folders left");
+}
+
 /// The only test here that runs the stem worker, so it may set the variable that selects `uv`.
 #[tokio::test]
 async fn dropping_a_split_kills_the_worker_and_its_scratch_files() {
