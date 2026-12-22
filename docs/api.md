@@ -1,11 +1,7 @@
-# studiod HTTP API (prototype)
+# HTTP API
 
 Base: `http://127.0.0.1:7777`. JSON bodies use the types in `crates/studio-core/src/lib.rs`.
-Everything is local, so clients read audio files **directly from the paths** in
-`Song.audio` and `Track.path` (no file streaming endpoint).
-
-Model: a **Song** is one piece of audio (generated or imported). Its `tracks` are empty until it
-is split. Two decoupled operations make songs (generate, import); one adds tracks (split).
+Clients read audio files directly from the paths in `Song.audio` and `Track.path`.
 
 | Method | Path | Body → Response |
 |---|---|---|
