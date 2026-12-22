@@ -986,6 +986,21 @@ wheels = [
 ]
 
 [[package]]
+name = "onnxruntime"
+version = "1.32.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "flatbuffers" },
+    { name = "numpy" },
+    { name = "packaging" },
+    { name = "protobuf" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6f/a4/480cd367bc135dd9951c89d461cc6af6be9302cd2ce91e231f6cb0e7ee1b/onnxruntime-1.32.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:d52510bbbcc880c13b826f7d75cdf33ac5cf0bb864d960000fc29ce73f0cb83e", size = 22519308, upload-time = "2026-11-13T11:06:13.395Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/0c/97eb4ac42266545d7630e8231f8cc969f5c3f144d2ee6cb568ef45f81360/onnxruntime-1.32.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:27bf5dad46355a8a435c9c4e1556464d99ca834ea44e0f452909712068b8821b", size = 22518865, upload-time = "2026-11-13T11:06:28.89Z" },
+]
+
+[[package]]
 name = "onnxruntime-gpu"
 version = "1.32.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1346,6 +1361,7 @@ dependencies = [
     { name = "audioread" },
     { name = "imageio-ffmpeg" },
     { name = "numpy" },
+    { name = "onnxruntime", marker = "sys_platform == 'darwin'" },
     { name = "soundfile" },
     { name = "torch", version = "2.14.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'win32'" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "sys_platform == 'win32'" },
@@ -1358,6 +1374,7 @@ requires-dist = [
     { name = "audioread" },
     { name = "imageio-ffmpeg", specifier = ">=0.6" },
     { name = "numpy" },
+    { name = "onnxruntime", marker = "sys_platform == 'darwin'", specifier = ">=1.17" },
     { name = "soundfile" },
     { name = "torch", marker = "sys_platform != 'win32'", specifier = "==2.14.0" },
     { name = "torch", marker = "sys_platform == 'win32'", specifier = "==2.14.0", index = "https://download.pytorch.org/whl/cu130" },

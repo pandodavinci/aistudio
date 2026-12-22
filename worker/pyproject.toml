@@ -7,6 +7,8 @@ dependencies = [
     # CUDA build of onnxruntime on Linux/Windows; plain on macOS (torch uses Metal/MPS there).
     "audio-separator[gpu]>=0.30; sys_platform != 'darwin'",
     "audio-separator>=0.30; sys_platform == 'darwin'",
+    # audio-separator needs it but leaves the choice of build to its extras; midi.py uses it too.
+    "onnxruntime>=1.17; sys_platform == 'darwin'",
     # Match worker/music's exact PyPI torch+CUDA build so uv hardlinks the multi-GB CUDA wheels once on disk.
     "torch==2.14.0",
     "numpy",
