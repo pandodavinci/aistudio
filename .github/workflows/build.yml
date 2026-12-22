@@ -1,11 +1,9 @@
-# Tests and builds Studio on the three systems. The results can be downloaded from the run's page.
-# A version tag (v0.1.0) also puts them on the Releases page, once all three systems pass.
+# For a new version only: a version tag (v0.1.0) tests and builds Studio on the three systems, and puts the
+# results on the Releases page once all three pass. It can also be started by hand from the Actions page.
 name: build
 on:
   push:
-    branches: [main, "ci-*"]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 concurrency:
