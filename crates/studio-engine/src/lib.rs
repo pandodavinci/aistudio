@@ -11,6 +11,7 @@ pub mod gpu;
 pub mod listen;
 pub mod midi_file;
 pub mod process;
+pub mod samples;
 pub mod stems;
 pub mod structure;
 pub mod synth;

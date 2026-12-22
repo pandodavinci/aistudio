@@ -4,6 +4,7 @@
 pub mod chain;
 mod drums;
 mod fx;
+pub mod samples;
 pub mod strip;
 mod voice;
 
@@ -30,8 +31,8 @@ pub fn synth(notes: &[Played], patch: &Patch, beat: f64, secs: f64) -> Vec<[f32;
     out
 }
 
-/// `secs` seconds of a drum track.
-pub fn drums(notes: &[Played], kit: &DrumKit, secs: f64) -> Vec<[f32; 2]> {
+/// `secs` seconds of a drum track. `bank`: the samples of the kit (`samples::bank`).
+pub fn drums(notes: &[Played], kit: &DrumKit, bank: &samples::Bank, secs: f64) -> Vec<[f32; 2]> {
     // A closed hat stops the open one, as on a real pair.
     let mut hits: Vec<Played> = notes.to_vec();
     hits.sort_by(|a, b| a.start.total_cmp(&b.start));
@@ -44,7 +45,7 @@ pub fn drums(notes: &[Played], kit: &DrumKit, secs: f64) -> Vec<[f32; 2]> {
             h.end = *at;
         }
     }
-    let mut out = in_parallel(&hits, secs, |n| drums::length(n, kit), |n, out| drums::play(n, kit, out));
+    let mut out = in_parallel(&hits, secs, |n| drums::length(n, kit, bank), |n, out| drums::play(n, kit, bank, out));
     fx::drive(&mut out, kit.drive);
     fx::low_pass(&mut out, kit.tone);
     fx::reverb(&mut out, kit.reverb);
@@ -203,22 +204,39 @@ mod tests {
         for (name, kit) in DrumKit::presets() {
             assert_eq!(kit.clone().checked().unwrap(), kit, "{name}");
             for (pitch, piece) in DRUM_PIECES {
-                let out = drums(&[note(0.0, 0.1, pitch)], &kit, 1.0);
+                let out = drums(&[note(0.0, 0.1, pitch)], &kit, &Default::default(), 1.0);
                 let p = peak(&out);
                 assert!((0.05..0.99).contains(&p), "{name} {piece}: peak {p:.2}");
             }
         }
         let long = |decay| {
             let kit = DrumKit { pieces: [("kick".to_string(), DrumPiece { decay, ..Default::default() })].into(), reverb: 0.0, ..Default::default() };
-            rms(at(&drums(&[note(0.0, 0.1, 36)], &kit, 1.0), 0.3, 0.6))
+            rms(at(&drums(&[note(0.0, 0.1, 36)], &kit, &Default::default(), 1.0), 0.3, 0.6))
         };
         assert!(long(3.0) > 5.0 * long(0.5));
         assert!(DrumKit { pieces: [("gong".to_string(), DrumPiece::default())].into(), ..Default::default() }.checked().is_err());
         // A closed hat cuts the open one short.
         let kit = DrumKit { reverb: 0.0, ..Default::default() };
-        let open = drums(&[note(0.0, 0.1, 46)], &kit, 0.4);
-        let cut = drums(&[note(0.0, 0.1, 46), note(0.1, 0.2, 42)], &kit, 0.4);
+        let open = drums(&[note(0.0, 0.1, 46)], &kit, &Default::default(), 0.4);
+        let cut = drums(&[note(0.0, 0.1, 46), note(0.1, 0.2, 42)], &kit, &Default::default(), 0.4);
         assert!(rms(at(&cut, 0.2, 0.4)) < 0.3 * rms(at(&open, 0.2, 0.4)));
+    }
+
+    #[test]
+    fn samples_play_in_place_of_a_piece() {
+        let mut kit = DrumKit { reverb: 0.0, drive: 0.0, ..Default::default() };
+        kit.samples.insert("snare".into(), "mine".into());
+        let bank: samples::Bank = [("mine".to_string(), std::sync::Arc::new(vec![[0.5f32, 0.25]; 4800]))].into();
+        let play = |kit: &DrumKit, pitch| drums(&[note(0.1, 0.2, pitch)], kit, &bank, 1.0);
+        let out = play(&kit, 38);
+        let l = |x: &[[f32; 2]], t: f64| x[(t * 48_000.0) as usize];
+        assert!(l(&out, 0.05) == [0.0; 2] && l(&out, 0.15)[0] > 0.2 && (l(&out, 0.15)[1] / l(&out, 0.15)[0] - 0.5).abs() < 0.02 && l(&out, 0.25) == [0.0; 2]);
+        // An octave up it is half as long; the other pieces are as before.
+        kit.pieces.insert("snare".into(), DrumPiece { tune: 12.0, ..Default::default() });
+        assert!(l(&play(&kit, 38), 0.16) == [0.0; 2]);
+        assert!(play(&kit, 36) == drums(&[note(0.1, 0.2, 36)], &DrumKit { samples: Default::default(), ..kit.clone() }, &bank, 1.0));
+        // A sample that is gone: the built-in sound.
+        assert!(peak(&drums(&[note(0.1, 0.2, 38)], &kit, &Default::default(), 1.0)) > 0.05);
     }
 
     use studio_core::{DrumPiece, Wave};

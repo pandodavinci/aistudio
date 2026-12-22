@@ -160,6 +160,19 @@ fn ogg() -> ExportFormat {
     ExportFormat::Ogg
 }
 
+/// A new sample for the drum machine (`POST /api/samples`): a file, or a part of a song's track.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewSample {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub song_id: Option<String>,
+    /// A stem or MIDI track; None = the whole song.
+    pub track: Option<String>,
+    /// Seconds, at most 10 apart.
+    pub range: Option<[f64; 2]>,
+}
+
 /// Bars to take, for a new arrangement (`POST /api/songs/{id}/arrange`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ArrangeRequest {
@@ -687,6 +700,8 @@ pub enum Event {
     /// A song was added, or changed (e.g. its tracks appeared). Always the full song.
     Song(Song),
     SongDeleted { id: String },
+    /// The samples there are, after one was added.
+    Samples { names: Vec<String> },
     App(AppCommand),
     Agent(AgentChange),
     Models { state: ModelState },

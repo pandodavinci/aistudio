@@ -1,6 +1,7 @@
 //! One hit of the drum machine: sines that fall in pitch, filtered noise, and square waves out of
 //! tune with each other for metal.
 
+use crate::samples::Bank;
 use crate::{Filter, Noise, Played, RATE};
 use std::f32::consts::TAU;
 use studio_core::sound::{DRUM_PIECES, drum_piece};
@@ -30,13 +31,50 @@ fn fade(piece: u8) -> f32 {
     }
 }
 
-pub fn length(n: &Played, kit: &DrumKit) -> f64 {
+/// The sample this hit plays, if any.
+fn sample<'a>(n: &Played, kit: &DrumKit, bank: &'a Bank) -> Option<&'a [[f32; 2]]> {
+    let pitch = drum_piece(n.pitch);
+    let name = DRUM_PIECES.iter().find(|(p, _)| *p == pitch)?.1;
+    bank.get(kit.samples.get(name)?).map(|s| s.as_slice())
+}
+
+/// One hit of a sample: tuned by its speed, shortened by `decay` below 1.
+fn play_sample(x: &[[f32; 2]], n: &Played, p: &DrumPiece, out: &mut [[f32; 2]]) {
+    let speed = 2f32.powf(p.tune / 12.0);
+    let gain = p.level * (n.velocity as f32 / 127.0).powf(1.4);
+    let whole = x.len() as f32 / speed;
+    let fade = whole * p.decay.min(1.0);
+    let count = out.len();
+    for (i, frame) in out.iter_mut().enumerate() {
+        let at = i as f32 * speed;
+        let k = at as usize;
+        if k + 1 >= x.len() {
+            break;
+        }
+        let t = at - k as f32;
+        let mut g = gain * ((count - i) as f32 / 190.0).min(1.0);
+        if p.decay < 0.99 {
+            g *= (-5.0 * i as f32 / fade).exp();
+        }
+        for c in 0..2 {
+            frame[c] += (x[k][c] * (1.0 - t) + x[k + 1][c] * t) * g;
+        }
+    }
+}
+
+pub fn length(n: &Played, kit: &DrumKit, bank: &Bank) -> f64 {
     let (piece, p) = settings(n, kit);
+    if let Some(x) = sample(n, kit, bank) {
+        return (x.len() as f64 / RATE as f64 / 2f64.powf(p.tune as f64 / 12.0)).min(n.end - n.start + 0.02);
+    }
     ((fade(piece) * p.decay * 1.3 + 0.05) as f64).min(n.end - n.start + 0.02)
 }
 
-pub fn play(n: &Played, kit: &DrumKit, out: &mut [[f32; 2]]) {
+pub fn play(n: &Played, kit: &DrumKit, bank: &Bank, out: &mut [[f32; 2]]) {
     let (piece, p) = settings(n, kit);
+    if let Some(x) = sample(n, kit, bank) {
+        return play_sample(x, n, &p, out);
+    }
     let tune = 2f32.powf(p.tune / 12.0);
     let time = fade(piece) * p.decay;
     let gain = p.level * (n.velocity as f32 / 127.0).powf(1.4);

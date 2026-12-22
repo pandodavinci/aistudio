@@ -3070,6 +3070,7 @@ dependencies = [
 name = "studio-synth"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "studio-core",
 ]
 

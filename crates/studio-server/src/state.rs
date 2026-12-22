@@ -608,6 +608,33 @@ impl AppState {
         Ok(new)
     }
 
+    /// Add a sample for the drum machine. Returns the name it got.
+    pub async fn add_sample(&self, new: NewSample) -> Result<String> {
+        let name = match (&new.path, &new.song_id) {
+            (Some(path), _) => {
+                if !path.is_file() {
+                    bail!("no such file: {}", path.display());
+                }
+                let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                studio_engine::samples::add_file(path, if new.name.trim().is_empty() { &stem } else { &new.name }).await?
+            }
+            (None, Some(id)) => {
+                let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
+                let track = match &new.track {
+                    Some(t) => song.layers().into_iter().find(|l| l.name == *t).with_context(|| format!("no track {t:?}"))?.path,
+                    None => song.audio.clone(),
+                };
+                let [from, to] = new.range.context("which part? give a range in seconds")?;
+                let name = if new.name.trim().is_empty() { new.track.unwrap_or("sample".into()) } else { new.name };
+                tokio::task::spawn_blocking(move || studio_engine::samples::add_cut(&track, from, to, &name)).await??
+            }
+            _ => bail!("a sample needs a file, or a song and a range"),
+        };
+        tracing::info!("sample added: {name}");
+        let _ = self.events.send(Event::Samples { names: studio_synth::samples::list() });
+        Ok(name)
+    }
+
     /// One looping file per level of intensity, a description for programs and one for people.
     pub async fn export_game(&self, id: &str, req: GameExport) -> Result<ExportResult> {
         drop(self.midi.lock().await);
@@ -1416,7 +1443,12 @@ fn apply_midi_edit(track: &mut MidiTrack, edit: MidiEdit, taken: &[String]) -> R
         track.synth = Some(p.clamped());
     }
     if let Some(k) = edit.kit {
-        track.kit = Some(k.checked().map_err(|e| anyhow::anyhow!(e))?);
+        let kit = k.checked().map_err(|e| anyhow::anyhow!(e))?;
+        let there = studio_synth::samples::list();
+        if let Some(gone) = kit.samples.values().find(|s| !there.contains(s)) {
+            bail!("no sample {gone:?}: there are {there:?}");
+        }
+        track.kit = Some(kit);
     }
     if let Some(new) = edit.notes {
         for n in &new {

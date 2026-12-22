@@ -34,6 +34,11 @@ pub fn soundfonts_dir() -> PathBuf {
     data_dir().join("soundfonts")
 }
 
+/// The user's own drum sounds, by name.
+pub fn samples_dir() -> PathBuf {
+    data_dir().join("samples")
+}
+
 /// Weights of the separation model.
 pub fn separator_models_dir() -> PathBuf {
     data_dir().join("models").join("separator")

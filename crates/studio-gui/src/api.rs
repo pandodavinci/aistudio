@@ -59,6 +59,10 @@ pub enum Msg {
     MidiAdded(Song),
     /// Playback left the part the editor shows.
     TurnPage,
+    /// The samples there are for the drum machine.
+    Samples(Vec<String>),
+    /// A sample was made for this piece of the edited kit.
+    SampleMade(&'static str, String),
     /// Whether the server can play General MIDI programs.
     Soundfont(bool),
     /// The server knows what we show.
@@ -193,6 +197,13 @@ pub fn arrange(inbox: &Arc<Inbox>, song_id: &str, req: ArrangeRequest) {
         Err(e) => Msg::EditFailed(format!("rearranging failed: {e}")),
     });
 }
+/// Make a sample and use it for a drum piece.
+pub fn add_sample(inbox: &Arc<Inbox>, new: NewSample, piece: &'static str) {
+    post(inbox, "/api/samples".into(), new, 60, move |r: Result<serde_json::Value, String>| match r {
+        Ok(v) => Msg::SampleMade(piece, v["name"].as_str().unwrap_or_default().to_string()),
+        Err(e) => Msg::EditFailed(format!("adding the sample failed: {e}")),
+    });
+}
 pub fn export_game(inbox: &Arc<Inbox>, song_id: &str, req: GameExport) {
     let id = song_id.to_string();
     post(inbox, format!("/api/songs/{song_id}/game"), req, 600, |r| Msg::Exported(id, r));
@@ -240,6 +251,7 @@ pub fn open_folder(dir: &std::path::Path) {
 
 fn refresh(inbox: &Inbox) {
     if let Ok(v) = get::<Vec<Song>>("/api/songs") { inbox.push(Msg::Songs(v)); }
+    if let Ok(v) = get::<Vec<String>>("/api/samples") { inbox.push(Msg::Samples(v)); }
     if let Ok(v) = get::<Vec<Job>>("/api/jobs") { inbox.push(Msg::Jobs(v)); }
     if let Ok(v) = get::<Vec<ModelInfo>>("/api/music-models") { inbox.push(Msg::MusicModels(v)); }
     if let Ok(v) = get::<serde_json::Value>("/api/models") {

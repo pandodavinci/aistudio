@@ -652,7 +652,7 @@ async fn a_drum_stem_becomes_a_drum_track() {
     let (state, _fake, id) = with_split_song().await;
     // Kicks at 0.1 and 0.3 s, a snare at 0.2 s: played by the drum machine into the stem.
     let hit = |start, pitch| studio_synth::Played { start, end: start + 0.05, pitch, velocity: 110 };
-    let audio = studio_synth::drums(&[hit(0.1, 36), hit(0.2, 38), hit(0.3, 36)], &DrumKit::default(), 0.5);
+    let audio = studio_synth::drums(&[hit(0.1, 36), hit(0.2, 38), hit(0.3, 36)], &DrumKit::default(), &Default::default(), 0.5);
     let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
     let mut w = hound::WavWriter::create(data_dir().join("songs").join(&id).join("stems/drums.wav"), spec).unwrap();
     audio.iter().flatten().for_each(|s| w.write_sample((s * 32767.0) as i16).unwrap());
@@ -852,4 +852,28 @@ async fn game_layers_add_up_to_the_song() {
     let bad = http(&state, "PATCH", &format!("/api/songs/{id}"), r#"{"game": {"names": ["a"], "levels": {"bass": 2}}}"#).await;
     assert_eq!(bad.0, StatusCode::BAD_REQUEST);
     std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn samples_are_cut_from_songs_and_played() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let body = format!(r#"{{"name": "My Snare!", "song_id": "{id}", "track": "drums", "range": [0.1, 0.2]}}"#);
+    let (code, made) = http(&state, "POST", "/api/samples", &body).await;
+    assert_eq!((code, &made["name"]), (StatusCode::OK, &"my-snare".into()), "{made}");
+    assert!(http(&state, "GET", "/api/samples", "").await.1.as_array().unwrap().contains(&"my-snare".into()));
+    let url = format!("/api/songs/{id}/midi");
+    let beat = |samples: &str| format!(r#"{{"name": "beat", "drums": true, "notes": [{{"start": 0, "duration": 0.1, "pitch": 38, "velocity": 127}}], "kit": {{"reverb": 0, "samples": {samples}}}}}"#);
+    let sound = |s: serde_json::Value| samples(Path::new(s["midi"].as_array().unwrap().last().unwrap()["path"].as_str().unwrap()));
+    let (code, song) = http(&state, "POST", &url, &beat(r#"{"snare": "my-snare"}"#)).await;
+    assert_eq!(code, StatusCode::OK, "{song}");
+    let mine = sound(song);
+    assert!(mine[4800..9000].iter().any(|x| x.abs() > 8000) && mine[11_000..].iter().all(|x| *x == 0), "0.1 s of the tone");
+    let plain = sound(http(&state, "POST", &url, &beat("{}")).await.1);
+    assert!(plain != mine);
+    for bad in [r#"{"snare": "../secret"}"#, r#"{"gong": "my-snare"}"#] {
+        assert_eq!(http(&state, "POST", &url, &beat(bad)).await.0, StatusCode::BAD_REQUEST);
+    }
+    let long = format!(r#"{{"name": "x", "song_id": "{id}", "range": [0, 60]}}"#);
+    assert_eq!(http(&state, "POST", "/api/samples", &long).await.0, StatusCode::BAD_REQUEST);
 }

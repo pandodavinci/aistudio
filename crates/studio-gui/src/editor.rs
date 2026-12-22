@@ -284,7 +284,7 @@ pub fn preview(e: &Editor, pitch: u8, velocity: u8) -> impl FnOnce() -> Vec<i16>
     let (drums, synth, kit, beat) = (e.drums, e.synth.clone(), e.kit.clone(), 60.0 / e.grid.bpm);
     move || {
         let note = [studio_synth::Played { start: 0.0, end: 0.35, pitch, velocity }];
-        let audio = if drums { studio_synth::drums(&note, &kit, 1.5) } else { studio_synth::synth(&note, &synth, beat, 1.5) };
+        let audio = if drums { studio_synth::drums(&note, &kit, &studio_synth::samples::bank(&kit), 1.5) } else { studio_synth::synth(&note, &synth, beat, 1.5) };
         audio.iter().flatten().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
     }
 }
@@ -536,6 +536,15 @@ impl Editor {
         let selected = self.selected.and_then(|i| self.notes.get(i)).map(|n| n.pitch);
         (selected.unwrap_or((self.low + ROWS / 2) as u8), 100)
     }
+    /// Play a piece with a sample, or (None) with the built-in sound.
+    pub fn use_sample(&mut self, piece: &str, sample: Option<String>) {
+        match sample {
+            Some(s) => { self.kit.samples.insert(piece.to_string(), s); }
+            None => { self.kit.samples.remove(piece); }
+        }
+        self.sound_changed = true;
+        self.audition = Some(self.sample_note());
+    }
     fn set_sound(&mut self, synth: Option<Patch>, kit: Option<DrumKit>) {
         if let Some(p) = synth { self.synth = p; }
         if let Some(k) = kit { self.kit = k; }
@@ -565,6 +574,7 @@ fn sound_panel(s: &State, song: &Song, e: &Editor) -> El {
             *(p.get_mut)(e.kit.pieces.entry(e.piece.to_string()).or_default()) = v;
         })).collect();
         out = out.child(presets).child(row().gap(12.0).child(label(e.piece).w(80.0)).children(knobs.drain(..)));
+        out = out.child(piece_source(s, song, e));
         out.child(row().gap(12.0).child(label("whole kit").w(80.0)).children(DrumKit::PARAMS.iter().map(|p| {
             knob(format!("ed-k/{}", p.key), p, (p.get)(&e.kit), move |e, v| *(p.get_mut)(&mut e.kit) = v)
         })))
@@ -597,6 +607,41 @@ fn sound_panel(s: &State, song: &Song, e: &Editor) -> El {
         }
         out
     }
+}
+
+/// What a drum piece plays: the built-in sound, a sample, or a new one from a file or the loop.
+fn piece_source(s: &State, song: &Song, e: &Editor) -> El {
+    let piece = e.piece;
+    let now = e.kit.samples.get(piece);
+    let mut line = row().gap(5.0).items_center().flex_wrap().child(label("plays").w(80.0))
+        .child(chip("ed-smp/built-in".into(), "built-in sound", now.is_none()).px(6.0).on_press(move |s: &mut State| s.edit(|e| e.use_sample(piece, None))));
+    for name in &s.samples {
+        let n = name.clone();
+        line = line.child(chip(format!("ed-smp/{name}"), name, now == Some(name)).px(6.0).on_press(move |s: &mut State| s.edit(|e| e.use_sample(piece, Some(n.clone())))));
+    }
+    line = line.child(btn("ed-smp-file".into(), "Load a file…").px(6.0).on_press(move |_: &mut State, tx: &mut Tx| {
+        let o = rune::FileDialogOptions { title: format!("A sound for the {piece}"), ..Default::default() };
+        tx.open_files(o, move |s: &mut State, r, _| match r {
+            Ok(Some(files)) => if let Some(f) = files.first() {
+                api::add_sample(&s.inbox, NewSample { path: Some(f.clone()), ..Default::default() }, piece);
+            },
+            Ok(None) => {}
+            Err(e) => s.notice = format!("dialog: {e}"),
+        });
+    }));
+    if let Some((from, to)) = s.loop_range.filter(|(a, b)| b - a <= 10.0) {
+        line = line.child(label("or the loop of:"));
+        for l in song.layers() {
+            let (id, track) = (song.id.clone(), l.name);
+            line = line.child(btn(format!("ed-cut/{track}"), &track).px(6.0).on_press({
+                let track = track.clone();
+                move |s: &mut State| api::add_sample(&s.inbox, NewSample { name: format!("{track} {piece}"), song_id: Some(id.clone()), track: Some(track.clone()), range: Some([from, to]), ..Default::default() }, piece)
+            }));
+        }
+    } else {
+        line = line.child(label("(loop one hit, with Snap off, to cut it out of the song)"));
+    }
+    line
 }
 
 /// The playhead inside the editor, at a fraction of its width; outside of it, nowhere.
@@ -687,6 +732,11 @@ mod tests {
         e.sync(&song, &m(vec![]));
         assert_eq!(e.notes.len(), 2, "ours is newer");
         assert!(e.to_save().unwrap().synth.is_none(), "only what changed is sent");
+        let mut d = editor(true, vec![]);
+        d.use_sample("kick", Some("boom".into()));
+        assert_eq!(d.to_save().unwrap().kit.unwrap().samples["kick"], "boom");
+        d.use_sample("kick", None);
+        assert!(d.kit.samples.is_empty());
         e.sync(&song, &m(vec![]));
         assert!(e.notes.len() == 2 && e.to_save().is_none(), "one save at a time");
         e.saving = false;

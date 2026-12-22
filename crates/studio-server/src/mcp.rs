@@ -123,6 +123,26 @@ pub struct ShowArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SampleArgs {
+    /// Name for it, e.g. "dusty snare".
+    pub name: String,
+    /// An audio file on this computer (absolute path).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Or cut it out of a song: id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// From this track ("drums"…). Left out: the whole song.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// Seconds. Left out: the loop set in the app. A single hit lasts about 0.2-0.5 s.
+    #[serde(default)]
+    pub from_secs: Option<f64>,
+    #[serde(default)]
+    pub to_secs: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SectionArg {
     /// Intro, Verse, Chorus, Bridge, Break, Build, Drop, Outro… Numbers are added.
     pub name: String,
@@ -897,6 +917,22 @@ impl StudioMcp {
         text(out)
     }
 
+    #[tool(description = "Add a sample for the drum machine: from an audio file, or cut out of a song (\"use that snare\"). Then use it with set_sound: {\"samples\": {\"snare\": name}}.")]
+    async fn add_sample(&self, Parameters(a): Parameters<SampleArgs>) -> String {
+        let mut new = NewSample { name: a.name, path: a.path.map(PathBuf::from), track: a.track, ..Default::default() };
+        if new.path.is_none() {
+            let song = ok!(self.song(&a.song_id).await);
+            let looped = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.loop_range);
+            new.range = match (a.from_secs, a.to_secs, looped) {
+                (Some(from), Some(to), _) => Some([from, to]),
+                (_, _, Some((from, to))) => Some([from, to]),
+                _ => return err("which part? give from_secs and to_secs, or let the user set a loop"),
+            };
+            new.song_id = Some(song.id);
+        }
+        text(json!({"sample": ok!(self.state.add_sample(new).await)}))
+    }
+
     #[tool(description = "Undo your last change (notes, sound, mix, title, tempo). What the user did since stays.")]
     async fn undo(&self, Parameters(a): Parameters<UndoArgs>) -> String {
         self.undo_redo(a, false).await
@@ -1029,6 +1065,7 @@ impl StudioMcp {
                 "params [name, min, max, meaning]": table(DrumKit::PARAMS),
                 "pieces [pitch, name]": sound::DRUM_PIECES,
                 "params of each piece": table(DrumPiece::PARAMS),
+                "samples (instead of a piece: {\"samples\": {\"snare\": name}}, \"\" = built-in again; add_sample makes more)": studio_synth::samples::list(),
             },
             "effects (any track, set_effects)": {
                 "presets": names(Fx::presets().iter().map(|p| p.0).collect()),

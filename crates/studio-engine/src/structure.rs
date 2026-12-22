@@ -200,7 +200,7 @@ mod tests {
         let mut song = audio(studio_synth::synth(&pad, &Patch::preset("strings").unwrap(), 0.5, secs));
         let voice = audio(studio_synth::synth(&lead, &Patch::preset("soft lead").unwrap(), 0.5, secs));
         song.add(&voice, [1.0; 2]);
-        song.add(&audio(studio_synth::drums(&beat, &DrumKit::default(), secs)), [0.8; 2]);
+        song.add(&audio(studio_synth::drums(&beat, &DrumKit::default(), &Default::default(), secs)), [0.8; 2]);
         let times = crate::listen::bar_times(&Beats { bpm: 120.0, first: 0.0, per_bar: 4 }, secs);
         let show = |s: Vec<Section>| s.iter().map(|s| format!("{} {}+{}", s.name, s.bar, s.bars)).collect::<Vec<_>>();
         assert_eq!(show(find(&song, Some(&voice), &times)), ["Intro 0+4", "Verse 1 4+8", "Chorus 1 12+8", "Verse 2 20+8", "Chorus 2 28+8", "Outro 36+4"]);

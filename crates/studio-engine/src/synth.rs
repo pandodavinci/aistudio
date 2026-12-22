@@ -60,7 +60,8 @@ fn built_in(track: &MidiTrack, grid: &Beats, secs: f64) -> Vec<[f32; 2]> {
         .map(|n| Played { start: grid.secs(n.start), end: grid.secs(n.start + n.duration), pitch: n.pitch, velocity: n.velocity })
         .collect();
     if track.drums {
-        studio_synth::drums(&notes, &track.kit.clone().unwrap_or_default(), secs)
+        let kit = track.kit.clone().unwrap_or_default();
+        studio_synth::drums(&notes, &kit, &studio_synth::samples::bank(&kit), secs)
     } else {
         let patch = track.synth.clone().unwrap_or_else(|| Patch::for_program(track.program));
         studio_synth::synth(&notes, &patch, 60.0 / grid.bpm, secs)

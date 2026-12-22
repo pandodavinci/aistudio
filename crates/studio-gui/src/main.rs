@@ -110,6 +110,8 @@ pub struct State {
     editor_view: Arc<[std::sync::atomic::AtomicU64; 2]>,
     editor_save_due: bool,
     pub soundfont: bool,
+    /// Samples for the drum machine.
+    pub samples: Vec<String>,
     /// The last change an agent made, shown with an Undo button.
     pub agent: Option<AgentChange>,
     /// Where to start once the song is loaded.
@@ -203,7 +205,7 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
-            section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
+            section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false, samples: vec![],
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
@@ -920,6 +922,7 @@ impl State {
                     if self.agent.as_ref().is_some_and(|a| a.song_id == id) { self.agent = None; }
                     self.on_song_deleted(&id);
                 }
+                Event::Samples { names } => self.samples = names,
                 Event::App(c) => self.follow(c),
                 Event::Agent(c) => { log!("agent changed: {c:?}"); self.agent = Some(c); }
                 Event::Models { state } => { log!("model state: {state:?}"); self.model_state = Some(state) }
@@ -951,6 +954,11 @@ impl State {
             Msg::EditorSaved(track, r) => self.editor_saved(&track, r),
             Msg::MidiAdded(song) => self.midi_added(song),
             Msg::Soundfont(on) => self.soundfont = on,
+            Msg::Samples(names) => self.samples = names,
+            Msg::SampleMade(piece, name) => {
+                if !self.samples.contains(&name) { self.samples.push(name.clone()); }
+                self.edit(|e| e.use_sample(piece, Some(name)));
+            }
             Msg::TurnPage => {
                 let at = self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs());
                 self.edit(|e| e.show_time(at));

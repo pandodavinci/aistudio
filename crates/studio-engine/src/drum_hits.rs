@@ -192,7 +192,7 @@ mod tests {
     fn hears_a_beat_on_every_kit() {
         for (name, kit) in DrumKit::presets() {
             let truth = pattern();
-            let mono: Vec<f32> = studio_synth::drums(&truth, &kit, 42.0).iter().map(|f| (f[0] + f[1]) / 2.0).collect();
+            let mono: Vec<f32> = studio_synth::drums(&truth, &kit, &Default::default(), 42.0).iter().map(|f| (f[0] + f[1]) / 2.0).collect();
             let heard = hits(&mono, 48_000.0);
             for (what, pitches, least) in [("kick", &[36u8][..], 0.95), ("snare", &[38][..], 0.9), ("hats", &[42, 46][..], 0.5)] {
                 let (found, right, all) = compare(&truth, &heard, pitches);

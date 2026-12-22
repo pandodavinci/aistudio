@@ -371,6 +371,9 @@ impl DrumPiece {
 pub struct DrumKit {
     /// By name (see `DRUM_PIECES`). Pieces left out are as they come.
     pub pieces: BTreeMap<String, DrumPiece>,
+    /// Pieces that play one of the user's samples instead of the built-in sound: piece → sample.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub samples: BTreeMap<String, String>,
     pub punch: f32,
     pub snap: f32,
     pub drive: f32,
@@ -380,7 +383,7 @@ pub struct DrumKit {
 
 impl Default for DrumKit {
     fn default() -> Self {
-        Self { pieces: BTreeMap::new(), punch: 0.5, snap: 0.5, drive: 0.1, tone: 16000.0, reverb: 0.08 }
+        Self { pieces: BTreeMap::new(), samples: BTreeMap::new(), punch: 0.5, snap: 0.5, drive: 0.1, tone: 16000.0, reverb: 0.08 }
     }
 }
 
@@ -403,6 +406,11 @@ impl DrumKit {
             let v = (p.get)(&self);
             *(p.get_mut)(&mut self) = if v.is_finite() { v.clamp(p.min, p.max) } else { p.min };
         }
+        // An empty name: back to the built-in sound.
+        self.samples.retain(|_, sample| !sample.is_empty());
+        if let Some(name) = self.samples.keys().find(|k| !DRUM_PIECES.iter().any(|(_, n)| n == k)) {
+            return Err(format!("no drum piece {name:?}"));
+        }
         for (name, piece) in &mut self.pieces {
             if !DRUM_PIECES.iter().any(|(_, n)| n == name) {
                 return Err(format!("no drum piece {name:?}: there are {}", DRUM_PIECES.map(|(_, n)| n).join(", ")));
@@ -418,6 +426,7 @@ impl DrumKit {
     pub fn presets() -> Vec<(&'static str, DrumKit)> {
         let kit = |pieces: &[(&str, f32, f32, f32)], punch, snap, drive, tone, reverb| DrumKit {
             pieces: pieces.iter().map(|(n, level, tune, decay)| (n.to_string(), DrumPiece { level: *level, tune: *tune, decay: *decay })).collect(),
+            samples: BTreeMap::new(),
             punch,
             snap,
             drive,
