@@ -1072,7 +1072,7 @@ async fn a_pickup_stays_in_front_of_the_first_bar() {
 async fn game_layers_say_what_they_are() {
     let (state, _fake) = server_with(song_on_disk("t-game")).await;
     let dest_dir = temp_dir();
-    let body = |format: &str| format!(r#"{{"dest_dir": "{}", "range": [0.1, 9], "format": "{format}", "name": "x"}}"#, dest_dir.display());
+    let body = |format: &str| serde_json::json!({"dest_dir": dest_dir, "range": [0.1, 9], "format": format, "name": "x"}).to_string();
     assert_eq!(http(&state, "POST", "/api/songs/t-game/game", &body("mp3")).await.0, StatusCode::BAD_REQUEST, "over REST too");
     assert_eq!(http(&state, "POST", "/api/songs/t-game/game", &body("wav")).await.0, StatusCode::OK);
     let info: serde_json::Value = serde_json::from_slice(&std::fs::read(dest_dir.join("x.json")).unwrap()).unwrap();
