@@ -29,6 +29,12 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee654
 [profile.dev.package.studio-synth]
 opt-level = 3
 
+# Decoding whole songs took a minute in snapshots.
+[profile.dev.package.studio-gui]
+opt-level = 1
+[profile.dev.package.hound]
+opt-level = 3
+
 [profile.dev]
 debug = "line-tables-only"
 

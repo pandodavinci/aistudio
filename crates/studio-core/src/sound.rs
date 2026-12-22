@@ -196,6 +196,7 @@ pub struct Fx {
     pub mid: f32,
     pub mid_hz: f32,
     pub high: f32,
+    pub high_cut: f32,
     pub threshold: f32,
     pub ratio: f32,
     pub attack: f32,
@@ -207,6 +208,7 @@ pub struct Fx {
     pub echo_repeat: f32,
     pub reverb: f32,
     pub reverb_size: f32,
+    pub level: f32,
 }
 
 impl Default for Fx {
@@ -217,6 +219,7 @@ impl Default for Fx {
             mid: 0.0,
             mid_hz: 1000.0,
             high: 0.0,
+            high_cut: 20_000.0,
             threshold: 0.0,
             ratio: 3.0,
             attack: 10.0,
@@ -228,6 +231,7 @@ impl Default for Fx {
             echo_repeat: 0.4,
             reverb: 0.0,
             reverb_size: 0.5,
+            level: 0.0,
         }
     }
 }
@@ -239,6 +243,7 @@ impl Fx {
         mid, -15.0, 15.0, false, "EQ: the middle, around mid_hz, in dB";
         mid_hz, 150.0, 8000.0, true, "EQ: where the middle is: 300 boxy, 1000 nasal, 3000 presence";
         high, -15.0, 15.0, false, "EQ: the highs, over 5000 Hz or so, in dB: air, clarity, hiss";
+        high_cut, 100.0, 20000.0, true, "EQ: removes everything above, in Hz (20000 = off): the filter to open and close over time";
         threshold, -50.0, 0.0, false, "compressor: works on what is louder than this, in dB (0 = off)";
         ratio, 1.0, 20.0, true, "compressor: how hard it holds down (2 gentle, 4 firm, 10+ flat)";
         attack, 0.1, 100.0, true, "compressor: ms before it acts; slow (30) lets hits through: punch";
@@ -250,11 +255,14 @@ impl Fx {
         echo_repeat, 0.0, 0.9, false, "echo: how long it goes on";
         reverb, 0.0, 1.0, false, "reverb: how much room";
         reverb_size, 0.0, 1.0, false, "reverb: from small room to cathedral";
+        level, -12.0, 12.0, false, "louder or quieter at the end, in dB; peaks are rounded off, never cut";
     ];
 
     /// Anything to hear? (A frequency or a time alone does nothing.)
     pub fn is_heard(&self) -> bool {
         self.low_cut > 21.0
+            || self.high_cut < 19_500.0
+            || self.level.abs() > 0.05
             || [self.low, self.mid, self.high].iter().any(|g| g.abs() > 0.05)
             || (self.threshold < -0.1 && self.ratio > 1.01)
             || self.warmth > 0.001
@@ -287,8 +295,20 @@ impl Fx {
         ]
     }
 
+    /// For the whole mix.
+    pub fn master_presets() -> Vec<(&'static str, Fx)> {
+        let d = Fx::default;
+        vec![
+            ("finished", Fx { low_cut: 28.0, low: 1.0, mid: -1.0, mid_hz: 350.0, high: 1.5, threshold: -16.0, ratio: 2.0, attack: 30.0, release: 150.0, warmth: 0.12, width: 1.08, level: 2.5, ..d() }),
+            ("loud", Fx { low_cut: 32.0, low: 1.0, high: 2.0, threshold: -20.0, ratio: 3.0, attack: 15.0, release: 100.0, warmth: 0.2, level: 5.0, ..d() }),
+            ("soft and warm", Fx { low_cut: 25.0, low: 2.0, high: -3.0, threshold: -18.0, ratio: 2.0, attack: 30.0, release: 200.0, warmth: 0.3, level: 1.0, ..d() }),
+            ("wide and airy", Fx { low_cut: 30.0, mid: -1.5, mid_hz: 400.0, high: 3.0, threshold: -16.0, ratio: 1.8, attack: 30.0, release: 180.0, width: 1.3, reverb: 0.06, level: 2.0, ..d() }),
+            ("old cassette", Fx { low_cut: 70.0, low: 2.0, high: -5.0, high_cut: 9000.0, threshold: -20.0, ratio: 3.0, warmth: 0.5, width: 0.7, level: 1.0, ..d() }),
+        ]
+    }
+
     pub fn preset(name: &str) -> Option<Fx> {
-        Self::presets().into_iter().find(|(n, _)| *n == name).map(|(_, p)| p)
+        Self::presets().into_iter().chain(Self::master_presets()).find(|(n, _)| *n == name).map(|(_, p)| p)
     }
 }
 

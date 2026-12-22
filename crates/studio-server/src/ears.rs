@@ -5,7 +5,9 @@ use serde_json::{Value, json};
 use studio_core::*;
 use studio_engine::listen;
 
-use crate::state::{AppState, NotFound};
+use studio_engine::encode::{Source, mixdown};
+
+use crate::state::{AppState, NotFound, effect_curves};
 
 impl AppState {
     /// What happens in a song, bar by bar: its chords, how loud each track is, what the voice sings.
@@ -62,19 +64,21 @@ impl AppState {
         };
         let whole = track.is_none();
         tokio::task::spawn_blocking(move || {
-            let gains = mix_gains(&chosen.iter().map(|l| l.mix).collect::<Vec<_>>());
-            let mut audio: Option<listen::Audio> = None;
-            for (l, gain) in chosen.iter().zip(gains) {
-                // A track alone: its own sound, whatever the faders say.
-                let gain = if whole { gain } else { [1.0; 2] };
-                if gain == [0.0; 2] {
-                    continue;
-                }
-                let mut a = listen::load(&l.path)?;
-                studio_synth::chain::apply(&mut a.frames, &l.mix.fx, 60.0 / song.grid().bpm);
-                let sum = audio.get_or_insert_with(|| listen::Audio { frames: vec![], rate: a.rate });
-                sum.add(&a, gain);
-            }
+            let heard = heard(&chosen.iter().map(|l| l.mix).collect::<Vec<_>>());
+            let sources: Vec<Source> = chosen
+                .iter()
+                .zip(heard)
+                .map(|(l, heard)| match whole {
+                    true => Source { path: l.path.clone(), mix: l.mix, heard, curves: song.curves(&l.name) },
+                    // A track alone: its own sound, whatever the faders say.
+                    false => Source { path: l.path.clone(), mix: TrackMix { fx: l.mix.fx, ..Default::default() }, heard: true, curves: effect_curves(&song.automation, &l.name) },
+                })
+                .collect();
+            let master = Source { path: Default::default(), mix: song.master, heard: true, curves: song.curves(MASTER) };
+            let audio = match sources.iter().any(|s| s.heard) {
+                true => Some(listen::Audio { frames: mixdown(&sources, whole.then_some(&master), &song.grid())?, rate: SAMPLE_RATE as f32 }),
+                false => None,
+            };
             let (from, to) = range.unwrap_or((0.0, song.duration_secs));
             let sound = audio.and_then(|a| listen::sound(&a, from, to));
             Ok(match sound {

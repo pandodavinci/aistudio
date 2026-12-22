@@ -1,12 +1,14 @@
 //! Own mixer on cpal. The stream lives on a dedicated thread (cpal streams are not `Send` everywhere).
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
-use studio_core::Fx;
-use studio_synth::chain::Chain;
+use studio_core::{Automation, Beats, TrackMix};
+use studio_synth::strip::{Settings, Strip};
 
 pub const MAX_TRACKS: usize = 32;
+/// The strip of the whole mix.
+pub const MASTER_STRIP: usize = MAX_TRACKS;
 const SRC_RATE: f64 = 48_000.0;
 
 pub struct Shared {
@@ -15,11 +17,10 @@ pub struct Shared {
     pub playing: AtomicBool,
     /// Length in source frames.
     pub len: AtomicU64,
-    /// [left, right] per track.
-    gains: [[AtomicU32; 2]; MAX_TRACKS],
     tracks: Mutex<Vec<Arc<Vec<i16>>>>,
-    /// Effects per track; None = none. The callback holds them for a buffer, the UI for an instant.
-    chains: [Mutex<Option<Box<Chain>>>; MAX_TRACKS],
+    /// Fader, effects and curves per track, and last of the whole mix; None = as it is. The callback
+    /// holds them for a buffer, the UI for an instant.
+    strips: [Mutex<Option<Strip>>; MAX_TRACKS + 1],
     /// A single sound over everything, playing or not: samples and position.
     preview: Mutex<Option<(Vec<i16>, usize)>>,
     /// Repeat between these source frames; an end of 0 = off.
@@ -50,10 +51,9 @@ impl Audio {
             pos: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(false),
             len: AtomicU64::new(0),
-            gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(Vec::new()),
             preview: Mutex::new(None),
-            chains: std::array::from_fn(|_| Mutex::new(None)),
+            strips: std::array::from_fn(|_| Mutex::new(None)),
             loop_from: AtomicU64::new(0),
             loop_to: AtomicU64::new(0),
         })
@@ -100,28 +100,24 @@ impl Audio {
         *current = tracks.into_iter().take(MAX_TRACKS).collect();
         if !keep_pos {
             // Another song: nothing of the last one rings on.
-            for c in &self.sh.chains { *c.lock().unwrap() = None; }
+            for c in &self.sh.strips { *c.lock().unwrap() = None; }
         }
         self.sh.len.store(len, Relaxed);
         if keep_pos { self.seek_secs(self.sh.pos_secs()); } else { self.seek_secs(0.0); }
     }
-    pub fn set_gain(&self, i: usize, g: [f32; 2]) {
-        if i < MAX_TRACKS { for (a, g) in self.sh.gains[i].iter().zip(g) { a.store(g.to_bits(), Relaxed); } }
-    }
-    /// The effects of a track. What is still sounding (echoes, room) goes on when they change.
-    pub fn set_fx(&self, i: usize, fx: &Fx, beat: f64) {
-        let Some(slot) = self.sh.chains.get(i) else { return };
-        if !fx.is_heard() {
-            let old = slot.lock().unwrap().take();
-            drop(old); // freed after the lock
-            return;
-        }
-        let fresh = slot.lock().unwrap().is_none().then(|| Box::new(Chain::new(fx, beat)));
+    /// Fader, effects and curves of a track, or of the whole mix (`MASTER_STRIP`). What is still
+    /// sounding (echoes, room) goes on when they change.
+    pub fn set_strip(&self, i: usize, mix: &TrackMix, heard: bool, curves: &[Automation], grid: &Beats) {
+        let Some(slot) = self.sh.strips.get(i) else { return };
+        let has = slot.lock().unwrap().as_ref().is_some_and(|s| s.has_effects());
+        let settings = Settings::update(mix, heard, curves, grid, has);
         let mut slot = slot.lock().unwrap();
-        match (&mut *slot, fresh) {
-            (Some(c), _) => if !c.has(fx, beat) { c.set(fx, beat); },
-            (none, fresh) => *none = fresh,
-        }
+        let old = match &mut *slot {
+            Some(strip) => Some(strip.set(settings)),
+            none => { *none = Some(Strip::new(settings)); None }
+        };
+        drop(slot);
+        drop(old); // freed after the lock
     }
     /// Play interleaved stereo 48 kHz once, over whatever plays.
     pub fn preview(&self, sound: Vec<i16>) { *self.sh.preview.lock().unwrap() = Some((sound, 0)); }
@@ -197,10 +193,8 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
         let guard = sh.tracks.try_lock().ok();
         let playing = sh.playing.load(Relaxed);
         let (Some(tracks), true) = (guard, playing) else { out.fill(silent); add_preview(&sh, out, channels, step); return; };
-        let gains: [[f32; 2]; MAX_TRACKS] =
-            std::array::from_fn(|i| std::array::from_fn(|c| f32::from_bits(sh.gains[i][c].load(Relaxed))));
         let len = sh.len.load(Relaxed) as f64;
-        let mut chains: [_; MAX_TRACKS] = std::array::from_fn(|i| sh.chains[i].try_lock().ok());
+        let mut strips: [_; MAX_TRACKS + 1] = std::array::from_fn(|i| sh.strips[i].try_lock().ok());
         let (loop_to, loop_from) = (sh.loop_to.load(SeqCst) as f64, sh.loop_from.load(SeqCst) as f64);
         let looping = loop_to > loop_from;
         let fade = studio_core::LOOP_FADE_SECS * SRC_RATE;
@@ -212,18 +206,20 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
                 // The end of the loop blends into what precedes its start: no click.
                 let left = loop_to - pos;
                 let seam = (looping && left > 0.0 && left <= fade && loop_from >= fade).then(|| ((1.0 - left / fade) as f32, loop_from - left));
-                for ((tr, g), chain) in tracks.iter().zip(&gains).zip(&mut chains) {
-                    if *g == [0.0, 0.0] { continue; }
+                for (tr, strip) in tracks.iter().zip(&mut strips) {
+                    let strip = strip.as_deref_mut().and_then(|s| s.as_mut());
+                    if strip.as_ref().is_some_and(|s| s.is_silent()) { continue; }
                     let mut x = sample(tr, pos);
                     if let Some((t, before)) = seam {
                         let b = sample(tr, before);
                         x = [x[0] * (1.0 - t) + b[0] * t, x[1] * (1.0 - t) + b[1] * t];
                     }
                     // After the seam: echoes and rooms ring across it.
-                    if let Some(Some(c)) = chain.as_deref_mut() { x = c.run(x); }
-                    l += x[0] * g[0];
-                    r += x[1] * g[1];
+                    if let Some(strip) = strip { x = strip.run(x, pos); }
+                    l += x[0];
+                    r += x[1];
                 }
+                if let Some(master) = strips[MASTER_STRIP].as_deref_mut().and_then(|s| s.as_mut()) { [l, r] = master.run([l, r], pos); }
                 let inside = pos < loop_to;
                 pos += step;
                 // Only when playback runs into the end: after a seek past it, the song goes on.
@@ -251,10 +247,9 @@ mod tests {
             pos: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(true),
             len: AtomicU64::new(len),
-            gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(vec![Arc::new(vec![16384i16; 2 * len as usize])]),
             preview: Mutex::new(None),
-            chains: std::array::from_fn(|_| Mutex::new(None)),
+            strips: std::array::from_fn(|_| Mutex::new(None)),
             loop_from: AtomicU64::new(0),
             loop_to: AtomicU64::new(0),
         })
@@ -293,13 +288,17 @@ mod tests {
     }
 
     #[test]
-    fn effects_sound_like_in_the_export() {
+    fn plays_exactly_what_is_exported() {
         let sh = shared(48_000);
-        let track: Vec<i16> = (0..96_000).map(|i| ((i / 2) as f32 * 0.05).sin() * 9000.0).map(|x| x as i16).collect();
+        let track: Vec<i16> = (0..96_000).map(|i| (((i / 2) as f32 * 0.05).sin() * 9000.0) as i16).collect();
         *sh.tracks.lock().unwrap() = vec![Arc::new(track.clone())];
         let a = Audio { sh: sh.clone() };
-        let fx = Fx::preset("dreamy voice").unwrap();
-        a.set_fx(0, &fx, 0.5);
+        let grid = Beats { bpm: 120.0, first: 0.0, per_bar: 4 };
+        let mix = TrackMix { volume: 0.8, pan: -0.3, fx: studio_core::Fx::preset("dreamy voice").unwrap(), ..Default::default() };
+        let curves = [Automation { track: "t".into(), param: "high_cut".into(), points: vec![(0.0, 300.0), (0.6, 9000.0)] }];
+        let master = TrackMix { fx: studio_core::Fx::preset("finished").unwrap(), ..Default::default() };
+        a.set_strip(0, &mix, true, &curves, &grid);
+        a.set_strip(MASTER_STRIP, &master, true, &[], &grid);
         let mut call = cb::<f32>(sh.clone(), SRC_RATE, 2);
         let t = cpal::StreamInstant::ZERO;
         let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp { callback: t, playback: t });
@@ -310,10 +309,9 @@ mod tests {
             heard.extend(out);
         }
         let mut exported: Vec<[f32; 2]> = track.chunks(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect();
-        studio_synth::chain::apply(&mut exported, &fx, 0.5);
+        studio_synth::strip::apply(&mut exported, Settings::new(&mix, true, &curves, &grid));
+        studio_synth::strip::apply(&mut exported, Settings::new(&master, true, &[], &grid));
         assert!(heard.iter().zip(exported.iter().flatten()).all(|(a, b)| (a - b.clamp(-1.0, 1.0)).abs() < 1e-6));
-        a.set_fx(0, &Fx::default(), 0.5);
-        assert!(sh.chains[0].lock().unwrap().is_none());
     }
 
     #[test]

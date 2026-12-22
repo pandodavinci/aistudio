@@ -4,6 +4,7 @@
 pub mod chain;
 mod drums;
 mod fx;
+pub mod strip;
 mod voice;
 
 use studio_core::{DrumKit, Patch, SAMPLE_RATE};

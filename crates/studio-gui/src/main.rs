@@ -6,6 +6,7 @@ mod audio;
 #[macro_use]
 mod log;
 mod editor;
+mod curves;
 mod effects;
 mod view;
 mod waveform;
@@ -88,6 +89,11 @@ pub struct State {
     pub live_editor: LiveShape,
     /// The track whose effects are open.
     pub fx_open: Option<String>,
+    /// The curve being drawn: track and parameter.
+    pub curve_open: Option<(String, String)>,
+    curve_grab: Option<usize>,
+    /// Curves changed and not saved yet.
+    curves_unsaved: std::collections::BTreeSet<(String, String)>,
     /// Hear that track without them, to compare.
     pub fx_bypass: bool,
     /// Seconds from and to that the editor shows (f64 bits), for the playhead thread.
@@ -187,7 +193,7 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
-            fx_open: None, fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
+            fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
@@ -228,9 +234,9 @@ impl State {
                 path: dir.join("stems").join("drums.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
-                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 2 },
+                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 2 },
             Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
-                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 1 },
+                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 1 },
         ];
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
@@ -273,6 +279,7 @@ impl State {
         log!("select song {} {:?} ({} tracks)", song.id, song.title, song.tracks.len());
         self.close_editor();
         self.close_effects();
+        self.curve_open = None;
 
         self.sel = Some(id);
         self.load_gen += 1;
@@ -305,7 +312,7 @@ impl State {
     fn sync_lanes(&mut self) {
         self.sync_editor();
         // Or once it has a mix of its own: the player then goes through its fader and effects.
-        let whole = self.fx_open.as_deref() == Some(AUDIO_LAYER);
+        let whole = self.fx_open.as_deref() == Some(AUDIO_LAYER) || self.curve_open.as_ref().is_some_and(|c| c.0 == AUDIO_LAYER);
         let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty() || s.is_mixed() || whole).cloned();
         let layers = song.as_ref().map(|s| s.layers()).unwrap_or_default();
         let same = layers.len() == self.lanes.len() && layers.iter().zip(&self.lanes).all(|(a, b)| a.path == b.path && a.name == b.name);
@@ -350,18 +357,25 @@ impl State {
 
     pub fn apply_gains(&self) {
         let Some(a) = &self.audio else { return };
+        let song = self.song();
+        let grid = song.map_or(Beats { bpm: 120.0, first: 0.0, per_bar: 4 }, |s| s.grid());
         match self.mix {
-            Mix::Full => { a.set_gain(0, [1.0, 1.0]); a.set_fx(0, &Fx::default(), 1.0); }
-            // The mixer still holds the lanes from before: their gains would hit the wrong tracks.
+            Mix::Full => for i in [0, audio::MASTER_STRIP] { a.set_strip(i, &TrackMix::default(), true, &[], &grid); },
+            // The mixer still holds the lanes from before: their faders would move the wrong tracks.
             _ if self.lanes_changed => {}
             _ => {
+                let set = |i: usize, name: &str, mix: TrackMix, heard: bool| {
+                    let mut mix = mix;
+                    let mut curves = song.map(|s| s.curves(name)).unwrap_or_default();
+                    if self.fx_bypass && self.fx_open.as_deref() == Some(name) {
+                        mix.fx = Fx::default();
+                        curves.retain(|c| c.param == "volume" || c.param == "pan");
+                    }
+                    a.set_strip(i, &mix, heard, &curves, &grid);
+                };
                 let mix: Vec<TrackMix> = self.lanes.iter().map(|l| l.mix).collect();
-                for (i, g) in mix_gains(&mix).into_iter().enumerate() { a.set_gain(i, g); }
-                let beat = self.song().map_or(0.5, |s| 60.0 / s.grid().bpm);
-                for (i, l) in self.lanes.iter().enumerate() {
-                    let bypass = self.fx_bypass && self.fx_open.as_ref() == Some(&l.name);
-                    a.set_fx(i, &if bypass { Fx::default() } else { l.mix.fx }, beat);
-                }
+                for ((i, l), heard) in self.lanes.iter().enumerate().zip(heard(&mix)) { set(i, &l.name, l.mix, heard); }
+                set(audio::MASTER_STRIP, MASTER, song.map(|s| s.master).unwrap_or_default(), true);
             }
         }
     }
@@ -453,15 +467,27 @@ impl State {
 
     /// Change track `i` of the mix: heard at once, saved a moment later.
     pub fn change_mix(&mut self, i: usize, f: impl FnOnce(&mut TrackMix)) {
-        let Some(lane) = self.lanes.get_mut(i) else { return };
-        f(&mut lane.mix);
-        let (mix, name) = (lane.mix, lane.name.clone());
-        self.apply_gains();
+        let Some(name) = self.lanes.get(i).map(|l| l.name.clone()) else { return };
+        self.change_mix_of(&name, f);
+    }
+
+    /// The same by name; `MASTER` is the whole mix.
+    pub fn change_mix_of(&mut self, name: &str, f: impl FnOnce(&mut TrackMix)) {
         let Some(id) = self.sel.clone() else { return };
-        if let Some(t) = self.songs.iter_mut().find(|s| s.id == id).and_then(|s| s.mix_mut(&name)) { *t = mix; }
-        // A slider sends many changes: one save per 0.4 s, with the latest state.
+        let Some(mix) = self.songs.iter_mut().find(|s| s.id == id).and_then(|s| s.mix_mut(name)) else { return };
+        f(mix);
+        let mix = *mix;
+        if let Some(l) = self.lanes.iter_mut().find(|l| l.name == name) { l.mix = mix; }
+        self.mix_changed();
+    }
+
+    /// Heard at once, saved a moment later: a slider sends many changes, one save per 0.4 s.
+    fn mix_changed(&mut self) {
+        // A song played as one file gets a lane when it has a mix of its own.
+        if self.lanes.is_empty() { self.sync_lanes(); }
+        self.apply_gains();
         if self.mix_unsaved.is_none() && !self.mock {
-            self.mix_unsaved = Some(id);
+            self.mix_unsaved = self.sel.clone();
             let inbox = self.inbox.clone();
             std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(400)); inbox.push(Msg::SaveMix); });
         }
@@ -474,12 +500,21 @@ impl State {
             let keep_mute = self.lanes[i].midi.is_some();
             self.change_mix(i, |m| *m = TrackMix { mute: m.mute && keep_mute, ..Default::default() });
         }
+        self.change_mix_of(MASTER, |m| *m = TrackMix::default());
+        let curves: Vec<_> = self.song().map(|s| s.automation.clone()).unwrap_or_default();
+        for c in curves { self.set_curve(Automation { points: vec![], ..c }); }
     }
 
     fn save_mix(&mut self) {
         let Some(id) = self.mix_unsaved.take() else { return };
+        let curves = std::mem::take(&mut self.curves_unsaved);
         if let Some(song) = self.songs.iter().find(|s| s.id == id) {
-            api::edit_song(&self.inbox, &id, mix_edit(song), "saving the mix");
+            let curve = |(track, param): (String, String)| {
+                let points = song.automation.iter().find(|a| a.track == track && a.param == param).map(|a| a.points.clone()).unwrap_or_default();
+                Automation { track, param, points }
+            };
+            let edit = SongEdit { automation: Some(curves.into_iter().map(curve).collect()), ..mix_edit(song) };
+            api::edit_song(&self.inbox, &id, edit, "saving the mix");
         }
     }
 
@@ -487,8 +522,12 @@ impl State {
     fn keep_unsaved_mix(&self, new: &mut Song) {
         if self.mix_unsaved.as_ref() != Some(&new.id) { return; }
         let Some(old) = self.songs.iter().find(|s| s.id == new.id) else { return };
-        for l in old.layers() {
-            if let Some(m) = new.mix_mut(&l.name) { *m = l.mix; }
+        for (name, mix) in old.mixes() {
+            if let Some(m) = new.mix_mut(&name) { *m = mix; }
+        }
+        for (track, param) in &self.curves_unsaved {
+            let points = old.automation.iter().find(|a| a.track == *track && a.param == *param).map(|a| a.points.clone()).unwrap_or_default();
+            new.set_curve(Automation { track: track.clone(), param: param.clone(), points });
         }
     }
 
@@ -687,6 +726,7 @@ impl State {
             range: self.loop_range.filter(|_| self.export_loop).map(|(a, b)| [a, b]),
             name: None,
         };
+        self.save_mix();
         log!("export clicked: song {} as {:?}, mix={}, tracks={:?} -> {}", song.id, req.format, req.mix, req.tracks, req.dest_dir.display());
         self.export_busy = true;
         self.export_msg = None;
@@ -920,7 +960,7 @@ impl State {
 
 /// The song's whole mix, as an edit.
 fn mix_edit(song: &Song) -> SongEdit {
-    SongEdit { mix: Some(song.layers().into_iter().map(|l| (l.name, l.mix)).collect()), ..Default::default() }
+    SongEdit { mix: Some(song.mixes().into_iter().collect()), ..Default::default() }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {
@@ -1026,7 +1066,7 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
-            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 0 }
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: None, beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 0 }
     }
 
     /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.
@@ -1222,11 +1262,25 @@ mod tests {
         assert!(rt.state.lanes.is_empty());
         rt.click("fx-whole");
         rt.frame(0.8);
-        rt.click("fx-preset/lo-fi");
+        rt.click("fx-preset/old cassette");
         rt.frame(0.9);
         rt.click("fx-close");
         rt.frame(1.0);
-        assert!(rt.state.song().unwrap().audio_mix.fx.is_heard() && rt.state.lanes.len() == 1, "the lane stays: that is what plays");
+        assert!(rt.state.song().unwrap().master.fx.is_heard() && rt.state.lanes.len() == 1, "it plays through its fader now");
+        // A curve: opened, drawn, a point taken away again.
+        rt.click("auto/0");
+        rt.frame(1.1);
+        rt.click("curve-p/high_cut");
+        rt.frame(1.2);
+        rt.click("curve");
+        rt.frame(1.3);
+        let s = rt.state.song().unwrap();
+        assert_eq!((s.automation.len(), s.automation[0].param.as_str(), s.automation[0].points.len()), (1, "high_cut", 1));
+        let (beat, hz) = s.automation[0].points[0];
+        assert!((beat - 1.0).abs() < 0.6 && (1300.0..1500.0).contains(&hz), "the middle: {beat} {hz}");
+        rt.click("curve-clear");
+        rt.frame(1.4);
+        assert!(rt.state.song().unwrap().automation.is_empty());
     }
 
     #[test]

@@ -296,7 +296,7 @@ fn note_lane(song: &Song, m: &MidiTrack, h: f32, color: Color) -> El {
 }
 
 /// Song content (`inner`) under the grid and the playhead; drag = seek.
-fn time_box(key: String, song: &Song, inner: El, h: f32, s: &State) -> El {
+pub fn time_box(key: String, song: &Song, inner: El, h: f32, s: &State) -> El {
     let t = tok::theme(true);
     el().key(key).w_full().h(h).radius(4.0).fill(t.bg).cursor(rune::Cursor::Pointer)
         .child(inner)
@@ -344,6 +344,10 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
             .child({
                 let b = small(format!("fx/{i}"), "FX").label(format!("effects of {}", l.name)).on_press(move |s: &mut State| s.toggle_effects(i));
                 if l.mix.fx.is_heard() { b.fill(tok::accent(0, true)) } else { b }
+            })
+            .child({
+                let b = small(format!("auto/{i}"), "~").label(format!("changes of {} over time", l.name)).on_press(move |s: &mut State| s.toggle_curve(i));
+                if song.automation.iter().any(|a| a.track == l.name) { b.fill(tok::accent(0, true)) } else { b }
             }));
     row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
         .child(header)
@@ -403,9 +407,9 @@ fn song_view(s: &State) -> El {
     if !s.lanes.is_empty() {
         let b = btn("original".to_string(), if s.original { "Original ✓" } else { "Original" }).px(8.0).on_press(|s: &mut State| { let v = !s.original; s.set_original(v) });
         full_head = full_head.child(if s.original { b.fill(tok::accent(0, true)) } else { b });
-    } else {
-        full_head = full_head.child(btn("fx-whole".to_string(), "FX").px(8.0).on_press(|s: &mut State| s.open_effects(AUDIO_LAYER)));
     }
+    let master = btn("fx-whole".to_string(), "FX of the whole mix").px(8.0).on_press(|s: &mut State| s.open_effects(MASTER));
+    full_head = full_head.child(if song.master.fx.is_heard() { master.fill(tok::accent(0, true)) } else { master });
     let full = row().key("full-row").gap(4.0).h(96.0)
         .child(full_head)
         .child(time_box("full-wf".to_string(), song, wave("full", song, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true)), 96.0, s).grow(1.0).w(0.0));
@@ -450,6 +454,11 @@ fn song_view(s: &State) -> El {
         for i in 0..s.lanes.len() {
             if s.lanes[i].silent && !s.show_silent { continue; }
             tracks = tracks.child(lane_view(s, i, song));
+            if s.curve_open.as_ref().is_some_and(|c| c.0 == s.lanes[i].name)
+                && let Some(p) = crate::curves::panel(s, song, PALETTE[i % PALETTE.len()])
+            {
+                tracks = tracks.child(p);
+            }
         }
         let mut below = row().gap(8.0);
         if silent > 0 {
@@ -471,8 +480,9 @@ fn song_view(s: &State) -> El {
         let lane = s.lanes.iter().position(|l| l.midi.as_ref() == Some(&e.track)).unwrap_or(0);
         view = view.child(crate::editor::panel(s, song, e, PALETTE[lane % PALETTE.len()]));
     }
-    if let Some(i) = s.fx_open.as_ref().and_then(|n| s.lanes.iter().position(|l| &l.name == n)) {
-        view = view.child(crate::effects::panel(s, i, PALETTE[i % PALETTE.len()]));
+    if let Some(name) = &s.fx_open {
+        let color = s.lanes.iter().position(|l| &l.name == name).map_or(tok::accent(0, true), |i| PALETTE[i % PALETTE.len()]);
+        view = view.child(crate::effects::panel(s, song, name, color));
     }
     view.child(tracks)
 }

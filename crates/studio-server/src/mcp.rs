@@ -51,7 +51,9 @@ set_effects. Warmer voice = low +3..5, high -4..-6, warmth 0.3-0.5. Clearer = mi
 low_cut 100. Muddy = mid -3 at 300, low_cut up. Harsh = mid -3 at 3000. More present, steady = compressor \
 (threshold -24, ratio 3). Punchier drums = compressor (threshold -22, ratio 4) with slow attack (35), fast release (60). Closer = compressor, \
 less reverb. Farther = reverb, less high. Bigger = width 1.3, reverb. The same effects work on synth tracks. A \
-track that disappears behind another: cut the other one where they meet, or lower it. Change two or three \
+track that disappears behind another: cut the other one where they meet, or lower it. \n\n\
+THE WHOLE SONG: track \"master\" is the whole mix; set_effects with preset \"finished\" at the end of the work. \
+automate lets a setting change over the song.\n\nChange two or three \
 things, clearly enough to be heard, rather than everything a little.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -118,11 +120,25 @@ pub struct ShowArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AutomateArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Any track, or "master" for the whole mix. Left out: the one open in the app.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// "volume", "pan" or any effect number: "high_cut" (the filter to open and close), "low_cut", "echo", "reverb", "warmth"…
+    pub param: String,
+    /// [[bar, value], …]: straight lines between them. Bars count from 1 and may have fractions (bar 5, beat 3 of 4 = 5.5). Two points at the same bar jump. The value holds before the first and after the last. An empty list removes the curve: the fixed value counts again.
+    pub points: Vec<(f64, f32)>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EffectArgs {
     /// Song id or title. Left out: the song open in the app.
     #[serde(default)]
     pub song_id: Option<String>,
-    /// Any track: a stem ("vocals", "drums"…), a MIDI track, or "audio" for a song that is not split. Left out: the one open in the app.
+    /// Any track: a stem ("vocals", "drums"…), a MIDI track, or "master" for the whole mix (presets "finished", "loud"… make a song sound done). Left out: the one open in the app.
     #[serde(default)]
     pub track: Option<String>,
     /// Start from this preset (list_sounds, effects). Without it, from the effects it has.
@@ -414,6 +430,7 @@ fn notes(rows: Vec<Vec<f64>>) -> Result<Vec<Note>, String> {
 fn short(mut v: serde_json::Value) -> serde_json::Value {
     match &mut v {
         serde_json::Value::Object(m) => m.values_mut().for_each(|x| *x = short(x.take())),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| *x = short(x.take())),
         serde_json::Value::Number(n) => return json!((n.as_f64().unwrap_or(0.0) * 1e4).round() / 1e4),
         _ => {}
     }
@@ -551,7 +568,7 @@ impl StudioMcp {
         let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
         let w = which.clone().or(open).context("which track? None is open in the app")?;
         let w = song.midi.iter().find(|m| m.id == w).map_or(w, |m| m.name.clone());
-        let names: Vec<String> = song.layers().into_iter().map(|l| l.name).collect();
+        let names: Vec<String> = song.mixes().into_iter().map(|(n, _)| n).collect();
         if !names.contains(&w) {
             bail!("no track {w:?}; there are {names:?}");
         }
@@ -657,7 +674,7 @@ impl StudioMcp {
     async fn listen(&self, Parameters(a): Parameters<ListenArgs>) -> String {
         let song = ok!(self.song(&a.song_id).await);
         let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
-        let track = a.track.or(open).filter(|t| t != "mix");
+        let track = a.track.or(open).filter(|t| t != "mix" && t != MASTER);
         let range = a.from_bar.map(|b| (bar_secs(&song, b), a.bars.map_or(song.duration_secs, |n| bar_secs(&song, b + n.max(1)))));
         let mut out = short(ok!(self.state.describe_sound(&song.id, track.as_deref(), range).await));
         out["track"] = json!(track.unwrap_or("mix".into()));
@@ -698,7 +715,7 @@ impl StudioMcp {
     async fn set_effects(&self, Parameters(a): Parameters<EffectArgs>) -> String {
         let song = ok!(self.song(&a.song_id).await);
         let track = ok!(self.any_track(&song, &a.track));
-        let now = song.layers().into_iter().find(|l| l.name == track).map(|l| l.mix.fx).unwrap_or_default();
+        let now = song.mixes().into_iter().find(|(n, _)| *n == track).map(|(_, m)| m.fx).unwrap_or_default();
         let mut fx = if a.reset { Fx::default() } else { now };
         if let Some(p) = &a.preset {
             fx = ok!(Fx::preset(p).with_context(|| format!("no effect preset {p:?}: there are {:?}", Fx::presets().iter().map(|p| p.0).collect::<Vec<_>>())));
@@ -710,8 +727,21 @@ impl StudioMcp {
         }
         let after = ok!(self.state.edit_track_mix(&song.id, &track, |m| m.fx = fx).await);
         self.state.agent_changed(&song, &after, &format!("effects of {track}"));
-        let fx = after.layers().into_iter().find(|l| l.name == track).map(|l| l.mix.fx).unwrap_or_default();
+        let fx = after.mixes().into_iter().find(|(n, _)| *n == track).map(|(_, m)| m.fx).unwrap_or_default();
         text(json!({"track": track, "effects": short(json!(fx)), "heard": fx.is_heard()}))
+    }
+
+    #[tool(description = "Let a setting of a track change over the song: a filter that opens, a fade, echo on the last word only, more room in the chorus. Replaces the curve of that setting. Return to the normal value yourself with more points.")]
+    async fn automate(&self, Parameters(a): Parameters<AutomateArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let track = ok!(self.any_track(&song, &a.track));
+        let per_bar = song.grid().per_bar as f64;
+        let points = a.points.iter().map(|(bar, v)| ((bar - 1.0) * per_bar, *v)).collect();
+        let curve = Automation { track: track.clone(), param: a.param.clone(), points };
+        let after = ok!(self.state.edit_song(&song.id, SongEdit { automation: Some(vec![curve]), ..Default::default() }).await);
+        self.state.agent_changed(&song, &after, &format!("{} of {track} over time", a.param.replace('_', " ")));
+        let curves: Vec<_> = after.curves(&track).iter().map(|c| json!({c.param.clone(): c.points.iter().map(|(b, v)| json!([(b / per_bar + 1.0), v])).collect::<Vec<_>>()})).collect();
+        text(json!({"track": track, "curves [bar, value]": short(json!({"c": curves}))["c"]}))
     }
 
     #[tool(description = "Undo your last change (notes, sound, mix, title, tempo). What the user did since stays.")]
@@ -985,7 +1015,7 @@ impl StudioMcp {
         };
         let after = ok!(self.state.edit_track_mix(&before.id, &track, change).await);
         self.state.agent_changed(&before, &after, &if a.reset_all { "mix".into() } else { format!("mix of {track}") });
-        text(after.layers().iter().map(|l| json!({"name": l.name, "mix": short(json!(l.mix))})).collect::<Vec<_>>())
+        text(after.mixes().iter().map(|(name, mix)| json!({"name": name, "mix": short(json!(mix))})).collect::<Vec<_>>())
     }
 
     #[tool(description = "Rename a song.")]

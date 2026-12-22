@@ -109,6 +109,11 @@ sequencer is where you generate and edit by hand; your agent, next to it, does t
 - EQ, compressor, warmth, width, echo and reverb on every track, live, in exports and for agents.
 - *Left:* effects on the whole mix (mastering), automation over time, ducking (bass gives way to the kick).
 
+### To test: AI that reworks one track (user idea, 2026-12-22)
+Give a model one track and the rest of the song, and ask "make this bass heavier" or "play it on a cello". Effects are
+better for small changes; this is for real transformations. A short test first, on one bass track: does ACE-Step 1.5
+(listed, not installed) keep the melody and the timing, and does it fit next to the music model in 12 GB?
+
 ### Someday: more interfaces
 A command line and a web page, on the same server. Cheap because of the principle, not needed now.
 

@@ -344,6 +344,8 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4, mix: Default::default() }],
         midi: vec![],
         audio_mix: Default::default(),
+        master: Default::default(),
+        automation: vec![],
         beats: None,
         beats_measured: false,
         beats_by_hand: false,
@@ -750,5 +752,40 @@ async fn effects_are_saved_exported_heard_and_undone() {
     assert!(!state.song(&id).await.unwrap().is_mixed());
     assert!(state.describe_sound(&id, Some("drums"), None).await.unwrap() != heard);
     assert_eq!(http(&state, "PATCH", &format!("/api/songs/{id}"), r#"{"mix": {"drums": {"fx": {"warmht": 1}}}}"#).await.0.as_u16() / 100, 4);
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_mix_and_curves_are_exported_and_undone() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let url = format!("/api/songs/{id}");
+    http(&state, "PATCH", &url, r#"{"beats": {"bpm": 240, "first": 0, "per_bar": 4}}"#).await;
+    let before = state.song(&id).await.unwrap();
+    // The bass goes from silence to full over the first beat; the whole mix is turned down.
+    let body = r#"{"automation": [{"track": "bass", "param": "volume", "points": [[1, 9], [0, 0]]}], "mix": {"drums": {"mute": true}, "master": {"volume": 0.5}}}"#;
+    let (code, song) = http(&state, "PATCH", &url, body).await;
+    assert_eq!((code, &song["automation"][0]["points"]), (StatusCode::OK, &serde_json::json!([[0.0, 0.0], [1.0, 1.5]])), "in order, within limits");
+    let dest_dir = temp_dir();
+    let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original: false, tracks: Some(vec!["bass".into()]), range: None, daw: false, name: None };
+    let written = state.export(&id, req).await.unwrap().written;
+    let (mix, alone, bass) = (samples(&written[0]), samples(&written[1]), samples(&before.tracks[1].path));
+    assert_eq!(alone, bass, "a track alone keeps its own level");
+    let loud = |s: &[i16], from: usize| s[from..from + 2400].iter().map(|x| x.unsigned_abs()).max().unwrap() as f32;
+    // Half way up: 0.75 of the bass, halved.
+    for (at, want) in [(12_000 - 1200, 0.375), (36_000, 0.75)] {
+        let ratio = loud(&mix, at) / loud(&bass, at);
+        assert!((ratio - want).abs() < 0.05, "at {at}: {ratio}");
+    }
+    let after = state.song(&id).await.unwrap();
+    state.agent_changed(&before, &after, "fade");
+    state.undo(None, false).await.unwrap();
+    let back = state.song(&id).await.unwrap();
+    assert!(back.automation.is_empty() && !back.is_mixed());
+    state.undo(None, true).await.unwrap();
+    assert_eq!(state.song(&id).await.unwrap().automation, after.automation);
+    for bad in [r#"{"automation": [{"track": "kazoo", "param": "volume", "points": []}]}"#, r#"{"automation": [{"track": "bass", "param": "colour", "points": []}]}"#] {
+        assert_eq!(http(&state, "PATCH", &url, bad).await.0, StatusCode::BAD_REQUEST);
+    }
     std::fs::remove_dir_all(dest_dir).unwrap();
 }

@@ -194,15 +194,45 @@ impl Default for TrackMix {
     }
 }
 
+impl TrackMix {
+    /// [left, right], leaving mute and solo aside.
+    pub fn gains(&self) -> [f32; 2] {
+        [self.volume * (1.0 - self.pan).min(1.0), self.volume * (1.0 + self.pan).min(1.0)]
+    }
+}
+
+/// Which tracks are heard: not muted, and solo if any is.
+pub fn heard(mix: &[TrackMix]) -> Vec<bool> {
+    let any_solo = mix.iter().any(|m| m.solo);
+    mix.iter().map(|m| if any_solo { m.solo } else { !m.mute }).collect()
+}
+
+/// One setting of a track that changes over the song: straight lines between points. It takes the
+/// place of the fixed value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Automation {
+    /// Track name, or `MASTER`.
+    pub track: String,
+    /// "volume", "pan" or the key of an effect (`Fx::PARAMS`).
+    pub param: String,
+    /// (beat, value), in order. Empty: none.
+    pub points: Vec<(f64, f32)>,
+}
+
+impl Automation {
+    /// (min, max, moves by ratio) of what can be automated.
+    pub fn limits(param: &str) -> Option<(f32, f32, bool)> {
+        match param {
+            "volume" => Some((0.0, TrackMix::MAX_VOLUME, false)),
+            "pan" => Some((-1.0, 1.0, false)),
+            key => Fx::PARAMS.iter().find(|p| p.key == key).map(|p| (p.min, p.max, p.log)),
+        }
+    }
+}
+
 /// The [left, right] gain of each track. Playback and export both use this, so they sound the same.
 pub fn mix_gains(mix: &[TrackMix]) -> Vec<[f32; 2]> {
-    let any_solo = mix.iter().any(|m| m.solo);
-    mix.iter()
-        .map(|m| {
-            let volume = if if any_solo { m.solo } else { !m.mute } { m.volume } else { 0.0 };
-            [volume * (1.0 - m.pan).min(1.0), volume * (1.0 + m.pan).min(1.0)]
-        })
-        .collect()
+    mix.iter().zip(heard(mix)).map(|(m, heard)| if heard { m.gains() } else { [0.0; 2] }).collect()
 }
 
 /// One note, in beats of the song's grid (`Song::grid`): 0 is the first bar line, before it is negative.
@@ -260,6 +290,9 @@ pub struct MidiEdit {
     pub transpose: Option<i32>,
 }
 
+/// Name under which the whole mix has its fader and effects.
+pub const MASTER: &str = "master";
+
 /// Name of the whole, unsplit audio among a song's layers.
 pub const AUDIO_LAYER: &str = "audio";
 
@@ -279,6 +312,9 @@ pub struct SongEdit {
     /// By track name.
     #[serde(default)]
     pub mix: Option<std::collections::BTreeMap<String, TrackMix>>,
+    /// Each replaces the line of its track and parameter; without points it removes it.
+    #[serde(default)]
+    pub automation: Option<Vec<Automation>>,
     /// Correct the measured beat grid.
     #[serde(default)]
     pub beats: Option<Beats>,
@@ -309,6 +345,12 @@ pub struct Song {
     /// The mix of `audio` next to MIDI tracks, while the song is not split.
     #[serde(default)]
     pub audio_mix: TrackMix,
+    /// Volume and effects of the whole mix.
+    #[serde(default)]
+    pub master: TrackMix,
+    /// Settings that change over the song.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<Automation>,
     /// Empty until split. Same length and rate as `audio`.
     #[serde(default)]
     pub tracks: Vec<Track>,
@@ -342,10 +384,32 @@ impl Song {
         out
     }
 
+    /// Every fader by name: the layers and the whole mix.
+    pub fn mixes(&self) -> Vec<(String, TrackMix)> {
+        self.layers().into_iter().map(|l| (l.name, l.mix)).chain([(MASTER.to_string(), self.master)]).collect()
+    }
+
+    /// The curves of one track.
+    pub fn curves(&self, track: &str) -> Vec<Automation> {
+        self.automation.iter().filter(|a| a.track == track).cloned().collect()
+    }
+
+    /// Put, replace or (without points) remove a curve.
+    pub fn set_curve(&mut self, new: Automation) {
+        self.automation.retain(|a| a.track != new.track || a.param != new.param);
+        if !new.points.is_empty() {
+            self.automation.push(new);
+            self.automation.sort_by(|a, b| (&a.track, &a.param).cmp(&(&b.track, &b.param)));
+        }
+    }
+
     /// The mix of the layer called `name`.
     pub fn mix_mut(&mut self, name: &str) -> Option<&mut TrackMix> {
         if name == AUDIO_LAYER && self.tracks.is_empty() {
             return Some(&mut self.audio_mix);
+        }
+        if name == MASTER {
+            return Some(&mut self.master);
         }
         let stems = self.tracks.iter_mut().map(|t| (&t.name, &mut t.mix));
         stems.chain(self.midi.iter_mut().map(|m| (&m.name, &mut m.mix))).find(|(n, _)| *n == name).map(|(_, m)| m)
@@ -353,6 +417,9 @@ impl Song {
 
     /// The mix differs from `audio`: faders were moved, or a MIDI track is heard.
     pub fn is_mixed(&self) -> bool {
+        if self.master != TrackMix::default() || !self.automation.is_empty() {
+            return true;
+        }
         let layers = self.layers();
         let stems = layers.len() - self.midi.len();
         layers[..stems].iter().any(|l| l.mix != TrackMix::default())

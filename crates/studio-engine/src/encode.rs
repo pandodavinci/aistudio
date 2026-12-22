@@ -4,7 +4,8 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::path::{Path, PathBuf};
-use studio_core::{ExportFormat, Fx};
+use studio_core::{Automation, Beats, ExportFormat, TrackMix};
+use studio_synth::strip;
 
 /// Tags written where the format supports them (MP3 for now).
 pub struct Tags<'a> {
@@ -67,37 +68,45 @@ fn cut_loop(samples: &[i16], channels: usize, rate: u32, range: [f64; 2]) -> Res
     Ok(out)
 }
 
-/// A track of a mix: its file, effects and [left, right] gain.
+/// A track of a mix: its file and everything that shapes it.
 pub struct Source {
     pub path: PathBuf,
-    pub fx: Fx,
-    pub gains: [f32; 2],
+    pub mix: TrackMix,
+    pub heard: bool,
+    pub curves: Vec<Automation>,
 }
 
-/// Mix stereo WAVs of the same rate into one file, as the player does. `beat`: seconds, for echoes.
-pub fn encode_mix(sources: &[Source], beat: f64, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
+/// Mix stereo WAVs of the same rate into one file, as the player does. `master`: of the whole mix.
+pub fn encode_mix(sources: &[Source], master: Option<&Source>, grid: &Beats, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
+    let sum = mixdown(sources, master, grid)?;
+    let samples: Vec<i16> = sum.iter().flatten().map(|s| (s * 32768.0).round() as i16).collect(); // `as` clips, like the player
+    let samples = part.of(samples, 2, studio_core::SAMPLE_RATE)?;
+    write(&samples, 2, studio_core::SAMPLE_RATE, dst, format, tags)
+}
+
+/// The sound of a mix, -1..1 and beyond.
+pub fn mixdown(sources: &[Source], master: Option<&Source>, grid: &Beats) -> Result<Vec<[f32; 2]>> {
     let mut sum: Vec<[f32; 2]> = Vec::new();
-    let mut rate = studio_core::SAMPLE_RATE;
-    for s in sources.iter().filter(|s| s.gains != [0.0, 0.0]) {
-        let (samples, channels, r) = read_i16(&s.path)?;
-        if channels != 2 {
-            bail!("{} is not stereo", s.path.display());
+    for s in sources.iter().filter(|s| s.heard && (s.mix.volume > 0.0 || s.curves.iter().any(|c| c.param == "volume"))) {
+        let (samples, channels, rate) = read_i16(&s.path)?;
+        if channels != 2 || rate != studio_core::SAMPLE_RATE {
+            bail!("{} is not 48 kHz stereo", s.path.display());
         }
-        rate = r;
         let mut audio: Vec<[f32; 2]> = samples.chunks_exact(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect();
-        studio_synth::chain::apply(&mut audio, &s.fx, beat);
+        strip::apply(&mut audio, strip::Settings::new(&s.mix, true, &s.curves, grid));
         sum.resize(sum.len().max(audio.len()), [0.0; 2]);
         for (out, f) in sum.iter_mut().zip(&audio) {
-            out[0] += f[0] * s.gains[0];
-            out[1] += f[1] * s.gains[1];
+            out[0] += f[0];
+            out[1] += f[1];
         }
     }
     if sum.is_empty() {
         bail!("nothing to hear in the mix: every track is muted or at zero volume");
     }
-    let samples: Vec<i16> = sum.iter().flatten().map(|s| (s * 32768.0).round() as i16).collect(); // `as` clips, like the player
-    let samples = part.of(samples, 2, rate)?;
-    write(&samples, 2, rate, dst, format, tags)
+    if let Some(m) = master {
+        strip::apply(&mut sum, strip::Settings::new(&m.mix, true, &m.curves, grid));
+    }
+    Ok(sum)
 }
 
 fn write(samples: &[i16], channels: u16, rate: u32, dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {

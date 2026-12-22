@@ -330,7 +330,11 @@ impl AppState {
                         n.duration *= now.bpm / grid.bpm;
                     }
                     match s.midi.iter_mut().find(|m| m.id == new.id) {
-                        Some(m) => *m = MidiTrack { mix: m.mix, ..new },
+                        Some(m) => {
+                            let (was, is) = (m.name.clone(), new.name.clone());
+                            *m = MidiTrack { mix: m.mix, ..new };
+                            s.automation.iter_mut().filter(|a| a.track == was).for_each(|a| a.track = is.clone());
+                        }
                         None if must_exist => bail!("the MIDI track was deleted"),
                         None => s.midi.push(new),
                     }
@@ -347,7 +351,9 @@ impl AppState {
         let mut path = PathBuf::new();
         let song = self
             .change_song(song_id, |s| {
-                path = s.midi.remove(midi_index(s, track)?).path;
+                let gone = s.midi.remove(midi_index(s, track)?);
+                path = gone.path;
+                s.automation.retain(|a| a.track != gone.name);
                 Ok(())
             })
             .await?;
@@ -455,6 +461,9 @@ impl AppState {
                         *m = *mix;
                     }
                 }
+                for c in &change.curves {
+                    s.set_curve(c.clone());
+                }
                 Ok(())
             })
             .await?;
@@ -518,6 +527,10 @@ impl AppState {
             }
             for (name, mix) in edit.mix.into_iter().flatten() {
                 *mix_of(song, &name)? = mix.clamped();
+            }
+            for a in edit.automation.into_iter().flatten() {
+                let a = checked_curve(song, a)?;
+                song.set_curve(a);
             }
             if let Some(b) = edit.beats {
                 if !(20.0..=400.0).contains(&b.bpm) || !(1..=16).contains(&b.per_bar) || !b.first.is_finite() {
@@ -732,6 +745,8 @@ impl AppState {
             tracks: Vec::new(),
             midi: Vec::new(),
             audio_mix: Default::default(),
+            master: Default::default(),
+            automation: Vec::new(),
             beats,
             beats_measured: true,
             beats_by_hand: false,
@@ -775,6 +790,8 @@ impl AppState {
             tracks: retarget(sep.tracks, &dir),
             midi: Vec::new(),
             audio_mix: Default::default(),
+            master: Default::default(),
+            automation: Vec::new(),
             beats,
             beats_measured: true,
             beats_by_hand: false,
@@ -903,8 +920,8 @@ impl AppState {
         }
         // An unchanged mix is the original, which sounds better than the sum of its parts.
         let mixdown = (song.is_mixed() && !req.original).then(|| {
-            let gains = mix_gains(&layers.iter().map(|l| l.mix).collect::<Vec<_>>());
-            layers.iter().zip(gains).map(|(l, gains)| Source { path: l.path.clone(), fx: l.mix.fx, gains }).collect::<Vec<_>>()
+            let heard = heard(&layers.iter().map(|l| l.mix).collect::<Vec<_>>());
+            layers.iter().zip(heard).map(|(l, heard)| Source { path: l.path.clone(), mix: l.mix, heard, curves: song.curves(&l.name) }).collect::<Vec<_>>()
         });
         let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         if req.mix {
@@ -919,10 +936,12 @@ impl AppState {
         }
         std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
         tracing::info!("export {} as {ext}: {} files -> {}", song.id, jobs.len(), req.dest_dir.display());
-        let (beat, original) = (60.0 / song.grid().bpm, req.original);
+        let (grid, original) = (song.grid(), req.original);
+        let master = Source { path: PathBuf::new(), mix: song.master, heard: true, curves: song.curves(MASTER) };
+        let song_curves = song.automation.clone();
         let (format, title, started) = (req.format, song.title.clone(), std::time::Instant::now());
         let mut written = tokio::task::spawn_blocking(move || {
-            let (mixdown, layers) = (&mixdown, &layers);
+            let (mixdown, layers, master, song_curves) = (&mixdown, &layers, &master, &song_curves);
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs
                     .iter()
@@ -931,14 +950,15 @@ impl AppState {
                         scope.spawn(move || {
                             let tags = studio_engine::encode::Tags { title: &title, comment: "made with studio" };
                             match &mixdown {
-                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, beat, dst, format, &tags, part),
-                                _ => match layers.iter().find(|l| l.name == *name && l.mix.fx.is_heard() && !original) {
+                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, Some(master), &grid, dst, format, &tags, part),
+                                _ => match layers.iter().find(|l| l.name == *name && !original).map(|l| (l, effect_curves(song_curves, name))) {
                                     // A track alone: with its effects, at its own level.
-                                    Some(l) => {
-                                        let alone = Source { path: src.clone(), fx: l.mix.fx, gains: [1.0; 2] };
-                                        studio_engine::encode::encode_mix(&[alone], beat, dst, format, &tags, part)
+                                    Some((l, curves)) if l.mix.fx.is_heard() || !curves.is_empty() => {
+                                        let mix = TrackMix { fx: l.mix.fx, ..Default::default() };
+                                        let alone = Source { path: src.clone(), mix, heard: true, curves };
+                                        studio_engine::encode::encode_mix(&[alone], None, &grid, dst, format, &tags, part)
                                     }
-                                    None => studio_engine::encode::encode(src, dst, format, &tags, part),
+                                    _ => studio_engine::encode::encode(src, dst, format, &tags, part),
                                 },
                             }
                             .map(|_| dst.clone())
@@ -998,6 +1018,8 @@ struct Change {
     title: Option<String>,
     beats: Option<Beats>,
     mix: Vec<(String, TrackMix)>,
+    /// Without points: there was none.
+    curves: Vec<Automation>,
     /// None: the track did not exist.
     midi: Vec<(String, Option<MidiTrack>)>,
 }
@@ -1019,11 +1041,18 @@ impl Change {
         for f in from.midi.iter().filter(|f| !to.midi.iter().any(|m| m.id == f.id)) {
             midi.push((f.id.clone(), None));
         }
-        let now = from.layers();
-        let mix = to.layers().into_iter().filter(|l| now.iter().any(|n| n.name == l.name && n.mix != l.mix)).map(|l| (l.name, l.mix)).collect();
+        let now = from.mixes();
+        let mix = to.mixes().into_iter().filter(|(name, mix)| now.iter().any(|(n, m)| n == name && m != mix)).collect();
+        // Moving the grid moves the curves with it.
+        let mut curves: Vec<Automation> = vec![];
+        if beats.is_none() {
+            curves.extend(to.automation.iter().filter(|a| !from.automation.contains(a)).cloned());
+            let gone = from.automation.iter().filter(|f| !to.automation.iter().any(|t| t.track == f.track && t.param == f.param));
+            curves.extend(gone.map(|f| Automation { points: vec![], ..f.clone() }));
+        }
         let title = (from.title != to.title).then(|| to.title.clone());
-        let c = Change { song_id: to.id.clone(), what: what.into(), title, beats, mix, midi };
-        (c.title.is_some() || c.beats.is_some() || !c.mix.is_empty() || !c.midi.is_empty()).then_some(c)
+        let c = Change { song_id: to.id.clone(), what: what.into(), title, beats, mix, curves, midi };
+        (!c.curves.is_empty() || c.title.is_some() || c.beats.is_some() || !c.mix.is_empty() || !c.midi.is_empty()).then_some(c)
     }
 }
 
@@ -1052,6 +1081,27 @@ async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = 
     }
 }
 
+/// The curves of a track that shape its sound; its place in the mix (volume, pan) is not part of it.
+pub fn effect_curves(all: &[Automation], track: &str) -> Vec<Automation> {
+    all.iter().filter(|a| a.track == track && a.param != "volume" && a.param != "pan").cloned().collect()
+}
+
+/// Points in order and inside the limits. Err: no such track or parameter.
+fn checked_curve(song: &Song, mut a: Automation) -> Result<Automation> {
+    if !song.mixes().iter().any(|(n, _)| *n == a.track) {
+        bail!("the song has no track {:?}", a.track);
+    }
+    let Some((min, max, _)) = Automation::limits(&a.param) else {
+        bail!("{:?} can't change over time: volume, pan or one of {:?}", a.param, Fx::PARAMS.iter().map(|p| p.key).collect::<Vec<_>>());
+    };
+    if a.points.len() > 2000 || a.points.iter().any(|(b, v)| !b.is_finite() || !v.is_finite()) {
+        bail!("bad curve: at most 2000 points, all of them numbers");
+    }
+    a.points.iter_mut().for_each(|p| p.1 = p.1.clamp(min, max));
+    a.points.sort_by(|x, y| x.0.total_cmp(&y.0));
+    Ok(a)
+}
+
 fn stem<'a>(song: &'a Song, name: &str) -> Result<&'a Track> {
     let hint = if song.is_split() { "" } else { " (split it first)" };
     song.tracks.iter().find(|t| t.name == name).with_context(|| format!("the song has no track {name:?}{hint}"))
@@ -1068,6 +1118,9 @@ fn move_grid(song: &mut Song, new: Beats) {
     for n in song.midi.iter_mut().flat_map(|m| &mut m.notes) {
         n.start = new.at(old.secs(n.start));
         n.duration *= new.bpm / old.bpm;
+    }
+    for p in song.automation.iter_mut().flat_map(|a| &mut a.points) {
+        p.0 = new.at(old.secs(p.0));
     }
     song.beats = Some(new);
 }
@@ -1265,6 +1318,8 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
             tracks: Vec::new(),
             midi: Vec::new(),
             audio_mix: Default::default(),
+            master: Default::default(),
+            automation: Vec::new(),
             beats: None,
             beats_measured: false,
             beats_by_hand: false,
@@ -1308,6 +1363,8 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
                 tracks: retarget(p.tracks, &dir),
                 midi: Vec::new(),
                 audio_mix: Default::default(),
+            master: Default::default(),
+            automation: Vec::new(),
                 beats: None,
                 beats_measured: false,
             beats_by_hand: false,

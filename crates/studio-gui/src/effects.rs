@@ -20,7 +20,8 @@ impl State {
             self.fx_open = Some(track.to_string());
             self.sync_lanes();
         }
-        let name = self.lanes.iter().find(|l| l.name == track || l.midi.as_deref() == Some(track)).map(|l| l.name.clone());
+        let lane = self.lanes.iter().find(|l| l.name == track || l.midi.as_deref() == Some(track)).map(|l| l.name.clone());
+        let name = if track == MASTER { Some(track.to_string()) } else { lane };
         let Some(name) = name else { return };
         log!("effects of {name} opened");
         self.fx_open = Some(name);
@@ -35,10 +36,12 @@ impl State {
         self.apply_gains();
     }
 
-    fn change_fx(&mut self, i: usize, f: impl FnOnce(&mut Fx)) {
+    /// Of the track whose panel is open.
+    fn change_fx(&mut self, f: impl FnOnce(&mut Fx)) {
         // Turning a knob while comparing: hear what it does.
         self.fx_bypass = false;
-        self.change_mix(i, |m| f(&mut m.fx));
+        let Some(name) = self.fx_open.clone() else { return };
+        self.change_mix_of(&name, |m| f(&mut m.fx));
     }
 }
 
@@ -71,44 +74,47 @@ fn curve(fx: &Fx, color: Color) -> El {
     col().gap(2.0).child(el().w(W).h(H).radius(4.0).fill(t.bg).child(canvas(shape.view_box(W, H)).w(W).h(H))).child(marks)
 }
 
-pub fn panel(s: &State, i: usize, color: Color) -> El {
+pub fn panel(s: &State, song: &Song, name: &str, color: Color) -> El {
     let t = tok::theme(true);
-    let l = &s.lanes[i];
-    let fx = l.mix.fx;
+    let fx = song.mixes().into_iter().find(|(n, _)| n == name).map(|(_, m)| m.fx).unwrap_or_default();
+    let whole = name == MASTER;
+    let moving: Vec<String> = song.curves(name).iter().filter(|c| c.param != "volume" && c.param != "pan").map(|c| c.param.replace('_', " ")).collect();
     let head = row().gap(8.0).items_center()
-        .child(text(format!("Effects · {}", l.name)).font(type_::BODY).color(color))
+        .child(text(if whole { "Effects · the whole mix".to_string() } else { format!("Effects · {name}") }).font(type_::BODY).color(color))
+        .child(label(if moving.is_empty() { String::new() } else { format!("changing over time: {}", moving.join(", ")) }))
         .child(el().grow(1.0))
         .child(chip("fx-bypass".into(), if s.fx_bypass { "Off: comparing" } else { "Compare without" }, s.fx_bypass)
             .on_press(|s: &mut State| { s.fx_bypass = !s.fx_bypass; s.apply_gains(); }))
-        .child(btn("fx-reset".into(), "Remove effects").on_press(move |s: &mut State| s.change_fx(i, |f| *f = Fx::default())))
+        .child(btn("fx-reset".into(), "Remove effects").on_press(|s: &mut State| s.change_fx(|f| *f = Fx::default())))
         .child(btn("fx-close".into(), "Done").on_press(|s: &mut State| s.close_effects()));
     let mut presets = row().gap(6.0).items_center().child(label("Presets").w(60.0));
-    for (name, preset) in Fx::presets() {
+    for (name, preset) in if whole { Fx::master_presets() } else { Fx::presets() } {
         presets = presets.child(chip(format!("fx-preset/{name}"), name, fx == preset).px(6.0)
-            .on_press(move |s: &mut State| s.change_fx(i, |f| *f = preset)));
+            .on_press(move |s: &mut State| s.change_fx(|f| *f = preset)));
     }
     let group = |title: &str, keys: &[&str]| {
         let mut knobs = row().gap(10.0);
         for p in Fx::PARAMS.iter().filter(|p| keys.contains(&p.key)) {
-            knobs = knobs.child(knob_with(format!("fx-k/{}", p.key), p, (p.get)(&fx), move |s, v, _| s.change_fx(i, |f| *(p.get_mut)(f) = settle(p.key, v))));
+            knobs = knobs.child(knob_with(format!("fx-k/{}", p.key), p, (p.get)(&fx), move |s, v, _| s.change_fx(|f| *(p.get_mut)(f) = settle(p.key, v))));
         }
         col().gap(4.0).child(text(title.to_string()).font(type_::LABEL).color(color)).child(knobs)
     };
     col().key("effects").gap(10.0).padding(10.0).radius(6.0).fill(t.card).border(1.0, color.alpha(0.6))
         .child(head).child(presets)
         .child(row().gap(16.0).child(curve(&fx, color))
-            .child(col().gap(10.0).child(group("EQUALIZER", &["low_cut", "low", "mid"])).child(group("", &["mid_hz", "high"]))))
-        .child(row().gap(28.0).child(group("COMPRESSOR", &["threshold", "ratio", "attack", "release"])).child(group("COLOUR", &["warmth", "width"])))
+            .child(col().gap(10.0).child(group("EQUALIZER", &["low_cut", "low", "mid"])).child(group("", &["mid_hz", "high", "high_cut"]))))
+        .child(row().gap(28.0).child(group("COMPRESSOR", &["threshold", "ratio", "attack", "release"])).child(group("COLOUR", &["warmth", "width", "level"])))
         .child(row().gap(28.0).child(group("ECHO", &["echo", "echo_beats", "echo_repeat"])).child(group("REVERB", &["reverb", "reverb_size"])))
 }
 
 /// Gains stick to 0, width to 1, echoes to quarters of a beat: hard to hit by hand.
 fn settle(key: &str, v: f32) -> f32 {
     match key {
-        "low" | "mid" | "high" if v.abs() < 0.6 => 0.0,
+        "low" | "mid" | "high" | "level" if v.abs() < 0.5 => 0.0,
         "threshold" if v > -1.0 => 0.0,
         "width" if (v - 1.0).abs() < 0.05 => 1.0,
         "low_cut" if v < 22.0 => 20.0,
+        "high_cut" if v > 18_500.0 => 20_000.0,
         "echo" | "reverb" | "warmth" if v < 0.02 => 0.0,
         "echo_beats" => (v * 4.0).round() / 4.0,
         _ => v,

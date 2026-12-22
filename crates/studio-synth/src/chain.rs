@@ -18,6 +18,7 @@ struct Biquad {
 
 enum Shape {
     LowCut,
+    HighCut,
     LowShelf,
     Bell,
     HighShelf,
@@ -27,6 +28,7 @@ impl Biquad {
     fn set(&mut self, shape: Shape, hz: f32, db: f32) {
         self.on = match shape {
             Shape::LowCut => hz > 21.0,
+            Shape::HighCut => hz < 19_500.0,
             _ => db.abs() > 0.05,
         };
         let w = TAU * hz.min(RATE * 0.45) / RATE;
@@ -36,6 +38,7 @@ impl Biquad {
         let g = 10f32.powf(db / 40.0);
         let (b, a) = match shape {
             Shape::LowCut => ([(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha]),
+            Shape::HighCut => ([(1.0 - cos) / 2.0, 1.0 - cos, (1.0 - cos) / 2.0], [1.0 + alpha, -2.0 * cos, 1.0 - alpha]),
             Shape::Bell => ([1.0 + alpha * g, -2.0 * cos, 1.0 - alpha * g], [1.0 + alpha / g, -2.0 * cos, 1.0 - alpha / g]),
             Shape::LowShelf | Shape::HighShelf => {
                 let s = 2.0 * g.sqrt() * alpha;
@@ -71,18 +74,25 @@ impl Biquad {
     }
 }
 
-fn eq(fx: &Fx, filters: &mut [Biquad; 4]) {
+fn eq(fx: &Fx, filters: &mut [Biquad; 5]) {
     filters[0].set(Shape::LowCut, fx.low_cut, 0.0);
     filters[1].set(Shape::LowShelf, 180.0, fx.low);
     filters[2].set(Shape::Bell, fx.mid_hz, fx.mid);
     filters[3].set(Shape::HighShelf, 5000.0, fx.high);
+    filters[4].set(Shape::HighCut, fx.high_cut, 0.0);
 }
 
 /// What the EQ does at a frequency, in dB: for drawing its curve.
 pub fn eq_curve(fx: &Fx, hz: &[f32]) -> Vec<f32> {
-    let mut filters = [Biquad::default(); 4];
+    let mut filters = [Biquad::default(); 5];
     eq(fx, &mut filters);
     hz.iter().map(|h| filters.iter().map(|f| f.db_at(*h)).sum()).collect()
+}
+
+/// Untouched up to 0.7, then rounded off: never past 0.98.
+fn rounded(y: f32) -> f32 {
+    let over = y.abs() - 0.7;
+    if over > 0.0 { y.signum() * (0.7 + 0.28 * (over / 0.28).tanh()) } else { y }
 }
 
 /// Longest echo, in seconds.
@@ -91,12 +101,13 @@ const MAX_ECHO: f32 = 4.0;
 pub struct Chain {
     fx: Fx,
     beat: f64,
-    filters: [Biquad; 4],
+    filters: [Biquad; 5],
     /// Compressor: the level it follows, in dB of reduction.
     reduction: f32,
     attack: f32,
     release: f32,
     makeup: f32,
+    level: f32,
     /// What the warmth adds below hearing is taken out again.
     dc: [f32; 2],
     echo: [Line; 2],
@@ -116,6 +127,7 @@ impl Chain {
             attack: 0.0,
             release: 0.0,
             makeup: 1.0,
+            level: 1.0,
             dc: [0.0; 2],
             echo: [line(), line()],
             echo_dull: [0.0; 2],
@@ -135,6 +147,7 @@ impl Chain {
         // What a usual loud moment (-12 dB) loses comes back, so that the track stays about as loud.
         let lost = (-12.0 - fx.threshold).max(0.0) * (1.0 - 1.0 / fx.ratio);
         self.makeup = 10f32.powf(lost / 20.0);
+        self.level = 10f32.powf(fx.level / 20.0);
         self.echo_len = (fx.echo_beats * beat as f32).clamp(0.02, MAX_ECHO) * RATE;
         for r in &mut self.rooms {
             r.room = 0.72 + 0.25 * fx.reverb_size;
@@ -159,11 +172,7 @@ impl Chain {
             self.reduction += (want - self.reduction) * if want > self.reduction { self.attack } else { self.release };
             let gain = 10f32.powf(-self.reduction / 20.0) * self.makeup;
             // Attacks that slip through a slow compressor are lifted too: rounded off near full level.
-            f = f.map(|x| {
-                let y = x * gain;
-                let over = y.abs() - 0.7;
-                if over > 0.0 { y.signum() * (0.7 + 0.28 * (over / 0.28).tanh()) } else { y }
-            });
+            f = f.map(|x| rounded(x * gain));
         }
         if fx.warmth > 0.001 {
             // Tape-like: bends one side of the wave a little more (even overtones), rounds off peaks.
@@ -194,6 +203,9 @@ impl Chain {
             for c in 0..2 {
                 f[c] = f[c] * (1.0 - 0.3 * fx.reverb) + self.rooms[c].run(mono) * fx.reverb * 1.5;
             }
+        }
+        if fx.level.abs() > 0.05 {
+            f = f.map(|x| rounded(x * self.level));
         }
         f
     }
@@ -300,7 +312,7 @@ mod tests {
         apply(&mut r, &fx(|f| (f.reverb, f.reverb_size) = (0.5, 0.8)), 0.5);
         assert!(rms_db(&r[30_000..40_000]) > -75.0 && r.iter().flatten().all(|x| x.abs() < 1.0));
         // Nothing explodes at the extremes.
-        for (name, preset) in Fx::presets() {
+        for (name, preset) in Fx::presets().into_iter().chain(Fx::master_presets()) {
             let mut x = sine(110.0, 0.8, 1.0);
             apply(&mut x, &preset, 0.5);
             let peak = x.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()));
