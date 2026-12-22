@@ -14,7 +14,7 @@ use crate::state::{Conflict, NotFound, Shared};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
-        .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
+        .route("/api/health", get(|| async { Json(json!({"ok": true, "soundfont": studio_engine::synth::soundfont().is_some()})) }))
         .route("/api/songs", get(songs))
         .route("/api/songs/{id}", get(song).patch(edit_song).delete(delete_song))
         .route("/api/songs/{id}/split", post(split))

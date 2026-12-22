@@ -3016,6 +3016,7 @@ dependencies = [
  "serde",
  "serde_json",
  "studio-core",
+ "studio-synth",
  "tungstenite 0.30.0",
  "ureq",
 ]

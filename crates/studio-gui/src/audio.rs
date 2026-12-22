@@ -1,6 +1,6 @@
 //! Own mixer on cpal. The stream lives on a dedicated thread (cpal streams are not `Send` everywhere).
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SizedSample};
+use cpal::{FromSample, Sample, SizedSample};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +16,8 @@ pub struct Shared {
     /// [left, right] per track.
     gains: [[AtomicU32; 2]; MAX_TRACKS],
     tracks: Mutex<Vec<Arc<Vec<i16>>>>,
+    /// A single sound over everything, playing or not: samples and position.
+    preview: Mutex<Option<(Vec<i16>, usize)>>,
     /// Repeat between these source frames; an end of 0 = off.
     loop_from: AtomicU64,
     loop_to: AtomicU64,
@@ -46,6 +48,7 @@ impl Audio {
             len: AtomicU64::new(0),
             gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(Vec::new()),
+            preview: Mutex::new(None),
             loop_from: AtomicU64::new(0),
             loop_to: AtomicU64::new(0),
         })
@@ -83,6 +86,8 @@ impl Audio {
     pub fn set_gain(&self, i: usize, g: [f32; 2]) {
         if i < MAX_TRACKS { for (a, g) in self.sh.gains[i].iter().zip(g) { a.store(g.to_bits(), Relaxed); } }
     }
+    /// Play interleaved stereo 48 kHz once, over whatever plays.
+    pub fn preview(&self, sound: Vec<i16>) { *self.sh.preview.lock().unwrap() = Some((sound, 0)); }
     /// Repeat [from, to] seconds, or not.
     pub fn set_loop(&self, range: Option<(f64, f64)>) {
         let frames = |s: f64| (s * SRC_RATE).round() as u64;
@@ -138,14 +143,29 @@ fn mix_at(tracks: &[Arc<Vec<i16>>], gains: &[[f32; 2]; MAX_TRACKS], pos: f64) ->
     out
 }
 
+/// Add the preview sound, if there is one, to what is already in `out`.
+fn add_preview<T: SizedSample + FromSample<f32>>(sh: &Shared, out: &mut [T], channels: usize, step: f64) where f32: FromSample<T> {
+    let Ok(mut preview) = sh.preview.try_lock() else { return };
+    let Some((sound, at)) = &mut *preview else { return };
+    for (i, frame) in out.chunks_mut(channels.max(1)).enumerate() {
+        let k = *at + (i as f64 * step) as usize;
+        let Some(lr) = sound.get(2 * k..2 * k + 2) else { break };
+        for (c, s) in frame.iter_mut().enumerate().take(2) {
+            *s = T::from_sample((f32::from_sample(*s) + lr[c] as f32 / 32768.0).clamp(-1.0, 1.0));
+        }
+    }
+    *at += ((out.len() / channels.max(1)) as f64 * step) as usize;
+    if *at * 2 >= sound.len() { *preview = None; }
+}
+
 fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: usize)
-    -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static {
+    -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo) + Send + 'static where f32: FromSample<T> {
     let step = SRC_RATE / rate;
     move |out: &mut [T], _| {
         let silent = T::from_sample(0.0f32);
         let guard = sh.tracks.try_lock().ok();
         let playing = sh.playing.load(Relaxed);
-        let (Some(tracks), true) = (guard, playing) else { out.fill(silent); return; };
+        let (Some(tracks), true) = (guard, playing) else { out.fill(silent); add_preview(&sh, out, channels, step); return; };
         let gains: [[f32; 2]; MAX_TRACKS] =
             std::array::from_fn(|i| std::array::from_fn(|c| f32::from_bits(sh.gains[i][c].load(Relaxed)) / 32768.0));
         let len = sh.len.load(Relaxed) as f64;
@@ -180,6 +200,7 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
             }
         }
         sh.advance(from, pos, ended);
+        add_preview(&sh, out, channels, step);
     }
 }
 
@@ -194,6 +215,7 @@ mod tests {
             len: AtomicU64::new(len),
             gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(vec![Arc::new(vec![16384i16; 2 * len as usize])]),
+            preview: Mutex::new(None),
             loop_from: AtomicU64::new(0),
             loop_to: AtomicU64::new(0),
         })
@@ -212,6 +234,23 @@ mod tests {
         a.sh.advance(from, 480_000.0, true);
         assert_eq!(a.sh.pos_secs(), 0.0);
         assert!(a.sh.playing.load(Relaxed));
+    }
+
+    #[test]
+    fn a_preview_plays_once_without_playback() {
+        let sh = shared(100);
+        sh.playing.store(false, Relaxed);
+        Audio { sh: sh.clone() }.preview(vec![8192; 2 * 100]);
+        let mut call = cb::<f32>(sh.clone(), SRC_RATE, 2);
+        let t = cpal::StreamInstant::ZERO;
+        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp { callback: t, playback: t });
+        let mut out = vec![0f32; 2 * 80];
+        call(&mut out, &info);
+        assert!(out.iter().all(|s| (s - 0.25).abs() < 1e-4));
+        call(&mut out, &info);
+        assert!(out[2 * 19] > 0.2 && out[2 * 21] == 0.0);
+        call(&mut out, &info);
+        assert!(out.iter().all(|s| *s == 0.0) && sh.pos_frames() == 0.0);
     }
 
     #[test]

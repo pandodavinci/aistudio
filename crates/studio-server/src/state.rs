@@ -698,6 +698,8 @@ impl AppState {
     /// Encode a song's mix and/or tracks into `req.dest_dir`. CPU only, so it runs at once
     /// (not in the GPU queue), one thread per file.
     pub async fn export(&self, song_id: &str, req: ExportRequest) -> Result<ExportResult> {
+        // Notes that are being played again right now belong in the export.
+        drop(self.midi.lock().await);
         let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
         let ext = req.format.ext();
         let mut base = req.name.clone().filter(|n| !n.trim().is_empty()).map(|n| slug(&n)).unwrap_or_else(|| slug(&song.title));

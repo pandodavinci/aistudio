@@ -5,6 +5,7 @@ mod api;
 mod audio;
 #[macro_use]
 mod log;
+mod editor;
 mod view;
 mod waveform;
 
@@ -82,6 +83,12 @@ pub struct State {
     pub live_playhead: LiveShape,
     pub live_progress: LiveShape,
     pub live_time: LiveText,
+    pub editor: Option<editor::Editor>,
+    pub live_editor: LiveShape,
+    /// Seconds from and to that the editor shows (f64 bits), for the playhead thread.
+    editor_view: Arc<[std::sync::atomic::AtomicU64; 2]>,
+    editor_save_due: bool,
+    pub soundfont: bool,
     pub mock: bool,
     /// When Generate was last clicked, until the server answers.
     pub sending: Option<Instant>,
@@ -168,6 +175,7 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
+            editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
             cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
@@ -198,7 +206,13 @@ impl State {
             model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null, retake_of: None };
         // Notes to look at; their sound is the bass stem.
         let notes = (0..200).map(|i| Note { start: i as f64 * 2.0, duration: 1.5, pitch: 48 + (i * 7 % 24) as u8, velocity: 60 + (i % 60) as u8 }).collect();
-        let mock_midi = vec![MidiTrack { id: "mm".into(), name: "synth lead".into(), program: 80, drums: false, synth: None, kit: None, notes, path: dir.join("stems").join("bass.wav"), mix: Default::default() }];
+        let mock_midi = vec![MidiTrack { id: "mm".into(), name: "synth lead".into(), program: 80, drums: false, synth: None, kit: None, notes, path: dir.join("stems").join("bass.wav"), mix: Default::default() },
+            MidiTrack { id: "md".into(), name: "beat".into(), program: 0, drums: true, synth: None, kit: DrumKit::preset("808"),
+                notes: (0..64).flat_map(|i| {
+                    let hit = move |pitch, velocity| Note { start: i as f64 * 0.25, duration: 0.25, pitch, velocity };
+                    [(i % 8 == 0).then(|| hit(36, 110)), (i % 8 == 4).then(|| hit(38, 100)), (i % 2 == 0).then(|| hit(42, if i % 4 == 0 { 110 } else { 55 })), (i % 32 == 30).then(|| hit(46, 90))]
+                }).flatten().collect(),
+                path: dir.join("stems").join("drums.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
                 audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
@@ -219,8 +233,10 @@ impl State {
         self.my_generate = Some("j1".into());
         self.caption = TextEdit::new("dark synthwave with arpeggios");
         self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
+        self.soundfont = true;
         let pick = if std::env::var("STUDIO_GUI_MOCK_SONG").as_deref() == Ok("2") { "m2" } else { "m1" };
         self.select(pick.into());
+        match std::env::var("STUDIO_GUI_MOCK_EDITOR").as_deref() { Ok("drums") => self.open_editor("md", true), Ok(_) => self.open_editor("mm", true), _ => {} }
     }
 
     pub fn song(&self) -> Option<&Song> {
@@ -241,6 +257,7 @@ impl State {
     pub fn select(&mut self, id: String) {
         let Some(song) = self.songs.iter().find(|s| s.id == id).cloned() else { return };
         log!("select song {} {:?} ({} tracks)", song.id, song.title, song.tracks.len());
+        self.close_editor();
         self.stop();
         self.sel = Some(id);
         self.load_gen += 1;
@@ -270,6 +287,7 @@ impl State {
     /// Make the lanes match the selected song: its stems and MIDI tracks (an unsplit song without
     /// MIDI has none, just the full mix). Audio already loaded is kept; new files are loaded.
     fn sync_lanes(&mut self) {
+        self.sync_editor();
         let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty()).cloned();
         let layers = song.as_ref().map(|s| s.layers()).unwrap_or_default();
         let same = layers.len() == self.lanes.len() && layers.iter().zip(&self.lanes).all(|(a, b)| a.path == b.path && a.name == b.name);
@@ -456,19 +474,19 @@ impl State {
         api::transcribe(&self.inbox, id, &l.name);
     }
 
-    /// Next sound of the list for a MIDI lane.
-    pub fn next_instrument(&mut self, i: usize) {
-        let (Some(song), Some(id)) = (self.song(), self.lanes.get(i).and_then(|l| l.midi.as_ref())) else { return };
-        let Some(m) = song.midi.iter().find(|m| &m.id == id) else { return };
-        let at = INSTRUMENTS.iter().position(|(p, _)| *p == m.program).map_or(0, |i| (i + 1) % INSTRUMENTS.len());
-        log!("instrument of {} -> {}", m.name, INSTRUMENTS[at].1);
-        api::change_midi(&self.inbox, &song.id, id, Some(MidiEdit { program: Some(INSTRUMENTS[at].0), ..Default::default() }));
+    /// Play the edited track with a sampled instrument.
+    pub fn use_program(&mut self, program: u8) {
+        self.save_editor();
+        let (Some(song), Some(e)) = (&self.sel, &mut self.editor) else { return };
+        if e.saving { return; }
+        e.saving = true;
+        api::save_midi(&self.inbox, song, &e.track, MidiEdit { program: Some(program), ..Default::default() });
     }
 
     pub fn delete_midi(&mut self, i: usize) {
         let (Some(song), Some(id)) = (&self.sel, self.lanes.get(i).and_then(|l| l.midi.as_ref())) else { return };
         log!("delete MIDI track {}", self.lanes[i].name);
-        api::change_midi(&self.inbox, song, id, None);
+        api::delete_midi(&self.inbox, song, id);
     }
 
     pub fn start_rename(&mut self) {
@@ -500,6 +518,7 @@ impl State {
         self.stop();
         if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
         self.sel = None;
+        self.editor = None;
         self.full = None;
         self.lanes.clear();
         self.mix = Mix::None;
@@ -576,6 +595,7 @@ impl State {
         if self.export_busy { log!("export clicked while exporting: ignored"); return; }
         let dir = self.export_dir.text.trim().to_string();
         if dir.is_empty() { self.export_msg = Some(Err("choose a destination folder".into())); return; }
+        self.save_editor();
         let tracks: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| n != AUDIO_LAYER).filter(|n| !self.export_skip.contains(n)).collect();
         let req = ExportRequest {
             dest_dir: PathBuf::from(expand_home(&dir)),
@@ -776,6 +796,14 @@ impl State {
                 log!("notice: {}", self.notice);
             },
             Msg::SaveMix => self.save_mix(),
+            Msg::SaveEditor => self.save_editor(),
+            Msg::EditorSaved(track, r) => self.editor_saved(&track, r),
+            Msg::MidiAdded(song) => self.midi_added(song),
+            Msg::Soundfont(on) => self.soundfont = on,
+            Msg::TurnPage => {
+                let at = self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs());
+                self.edit(|e| e.show_time(at));
+            }
             Msg::EditFailed(e) => { log!("notice: {e}"); self.notice = e; }
             Msg::Exported(id, r) => {
                 self.export_busy = false;
@@ -824,13 +852,16 @@ fn setup(s: &mut State, waker: rune::Waker) {
     }
     // ~60 fps playhead / clock driver, reading the audio thread's atomic position.
     let (ph, pg, lt, inbox) = (s.live_playhead.clone(), s.live_progress.clone(), s.live_time.clone(), s.inbox.clone());
+    let (ed, view) = (s.live_editor.clone(), s.editor_view.clone());
     let sh = s.audio.as_ref().map(|a| a.sh.clone());
     let Some(sh) = sh else { return };
     std::thread::spawn(move || {
         let (mut last, mut last_len, mut was_playing) = (f64::NAN, f64::NAN, false);
+        let (mut last_view, mut turned) = ((0.0, 0.0), Instant::now());
         loop {
             std::thread::sleep(std::time::Duration::from_millis(16));
             let pos = sh.pos_secs();
+            let last_pos = last;
             let len = sh.len_secs();
             let playing = sh.playing.load(std::sync::atomic::Ordering::Relaxed);
             if pos != last || len != last_len {
@@ -840,6 +871,17 @@ fn setup(s: &mut State, waker: rune::Waker) {
                 ph.set(playhead_shape(frac));
                 pg.set(progress_shape(frac));
                 lt.set(mm(pos));
+            }
+            let shown = [0, 1].map(|i: usize| f64::from_bits(view[i].load(std::sync::atomic::Ordering::Relaxed)));
+            if shown[1] > shown[0] && (pos != last_pos || (shown[0], shown[1]) != last_view) {
+                last_view = (shown[0], shown[1]);
+                let at = (pos - shown[0]) / (shown[1] - shown[0]);
+                ed.set(editor::head_shape(at as f32));
+                // Follow the music, one page at a time.
+                if playing && !(0.0..1.0).contains(&at) && turned.elapsed().as_millis() > 150 {
+                    turned = Instant::now();
+                    inbox.push(Msg::TurnPage);
+                }
             }
             if was_playing && !playing { inbox.push(Msg::Ended); }
             was_playing = playing;
@@ -864,6 +906,9 @@ fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             if !tx.key_repeat() { log!("space: toggle play"); s.toggle_play(); }
             true
         }
+        Key::Delete | Key::Backspace if s.editor.is_some() => { s.edit(|e| e.delete_selected()); true }
+        Key::Command('z') if s.editor.is_some() => { let redo = e.mods.shift; s.edit(|e| if redo { e.redo() } else { e.undo() }); true }
+        Key::Command('y') if s.editor.is_some() => { s.edit(|e| e.redo()); true }
         _ => false,
     }
 }

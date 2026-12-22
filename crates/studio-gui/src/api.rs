@@ -51,6 +51,16 @@ pub enum Msg {
     SaveMix,
     /// Renaming, saving the mix or deleting did not work ("rename failed: …"). Success comes as an event.
     EditFailed(String),
+    /// Time to save what the editor changed.
+    SaveEditor,
+    /// The server has the editor's changes of this track, or refused them.
+    EditorSaved(String, Result<(), String>),
+    /// The song with the MIDI track we asked for (the last one).
+    MidiAdded(Song),
+    /// Playback left the part the editor shows.
+    TurnPage,
+    /// Whether the server can play General MIDI programs.
+    Soundfont(bool),
     /// Export of this song finished: written files, or the error.
     Exported(String, Result<ExportResult, String>),
 }
@@ -81,7 +91,8 @@ fn get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
 
 /// Send `method` (POST, PATCH or DELETE) and wait: the answer, or the server's error text.
 fn send<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: &serde_json::Value, timeout_secs: u64) -> Result<T, String> {
-    crate::log!("{method} {path} {body}");
+    let short = |s: String| if s.len() > 600 { format!("{}… ({} bytes)", s.chars().take(600).collect::<String>(), s.len()) } else { s };
+    crate::log!("{method} {path} {}", short(body.to_string()));
     let (agent, url) = (agent(timeout_secs), format!("{}{path}", base()));
     let res = match method {
         "PATCH" => agent.patch(url).send_json(body),
@@ -92,7 +103,7 @@ fn send<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: &serde_j
         Ok(mut r) => {
             let status = r.status().as_u16();
             let text = r.body_mut().read_to_string().unwrap_or_default();
-            crate::log!("{method} {path} -> {status} {text}");
+            crate::log!("{method} {path} -> {status} {}", short(text.clone()));
             if status < 300 {
                 serde_json::from_str::<T>(&text).map_err(|e| e.to_string())
             } else {
@@ -138,12 +149,23 @@ pub fn edit_song(inbox: &Arc<Inbox>, id: &str, edit: SongEdit, what: &'static st
 pub fn transcribe(inbox: &Arc<Inbox>, song_id: &str, track: &str) {
     post(inbox, format!("/api/songs/{song_id}/transcribe"), TranscribeRequest { track: track.into() }, 10, |r| Msg::Asked(Ask::Transcribe, r));
 }
-/// Change (Some) or delete (None) a MIDI track.
-pub fn change_midi(inbox: &Arc<Inbox>, song_id: &str, id: &str, edit: Option<MidiEdit>) {
-    let (inbox, path) = (inbox.clone(), format!("/api/songs/{song_id}/midi/{id}"));
+pub fn save_midi(inbox: &Arc<Inbox>, song_id: &str, track: &str, edit: MidiEdit) {
+    let (inbox, track, path) = (inbox.clone(), track.to_string(), format!("/api/songs/{song_id}/midi/{track}"));
     std::thread::spawn(move || {
-        let (method, body) = match edit { Some(e) => ("PATCH", serde_json::to_value(e).unwrap()), None => ("DELETE", serde_json::Value::Null) };
-        if let Err(e) = send::<Song>(method, &path, &body, 60) { inbox.push(Msg::EditFailed(format!("changing the MIDI track failed: {e}"))); }
+        let res = send::<Song>("PATCH", &path, &serde_json::to_value(edit).unwrap(), 60);
+        inbox.push(Msg::EditorSaved(track, res.map(|_| ())));
+    });
+}
+pub fn add_midi(inbox: &Arc<Inbox>, song_id: &str, edit: MidiEdit) {
+    post(inbox, format!("/api/songs/{song_id}/midi"), edit, 60, |r| match r {
+        Ok(song) => Msg::MidiAdded(song),
+        Err(e) => Msg::EditFailed(format!("adding the track failed: {e}")),
+    });
+}
+pub fn delete_midi(inbox: &Arc<Inbox>, song_id: &str, track: &str) {
+    let (inbox, path) = (inbox.clone(), format!("/api/songs/{song_id}/midi/{track}"));
+    std::thread::spawn(move || if let Err(e) = send::<Song>("DELETE", &path, &serde_json::Value::Null, 10) {
+        inbox.push(Msg::EditFailed(format!("deleting the track failed: {e}")));
     });
 }
 pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
@@ -199,8 +221,9 @@ fn refresh(inbox: &Inbox) {
 /// Health check + WebSocket events; reconnects quietly forever.
 pub fn spawn_net(inbox: Arc<Inbox>) {
     std::thread::spawn(move || loop {
-        if get::<serde_json::Value>("/api/health").is_ok() {
+        if let Ok(health) = get::<serde_json::Value>("/api/health") {
             inbox.push(Msg::Online(true));
+            inbox.push(Msg::Soundfont(health["soundfont"] == true));
             refresh(&inbox);
             let ws = tungstenite::connect(format!("ws://{}/api/events", &base()[7..]));
             if let Err(e) = &ws { crate::log!("events websocket failed: {e}"); }

@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod backend;
 pub mod beats;
+pub mod drum_hits;
 pub mod encode;
 pub mod flash;
 pub mod gpu;

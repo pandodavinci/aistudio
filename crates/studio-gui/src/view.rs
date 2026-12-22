@@ -11,13 +11,13 @@ const PALETTE: [Color; 6] = [
 const GREEN: Color = Color { r: 0.3, g: 0.85, b: 0.45, a: 1.0 };
 const RED: Color = Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 };
 
-fn btn(key: String, label: &str) -> El {
+pub fn btn(key: String, label: &str) -> El {
     let t = tok::theme(true);
     el().key(key).role("button").label(label.to_string()).focusable(true).px(10.0).py(5.0).radius(6.0)
         .fill(t.card).border(1.0, t.card_border).hover(t.hover).press(t.press).center()
         .child(text(label).font(type_::LABEL).color(t.text))
 }
-fn label(s: impl Into<String>) -> El { text(s.into()).font(type_::LABEL).color(tok::theme(true).text_secondary) }
+pub fn label(s: impl Into<String>) -> El { text(s.into()).font(type_::LABEL).color(tok::theme(true).text_secondary) }
 
 fn field(e: &rune::TextEdit, key: &str, ph: &str) -> El {
     let t = tok::theme(true);
@@ -305,6 +305,9 @@ fn time_box(key: String, song: &Song, inner: El, h: f32, s: &State) -> El {
         .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0)))
 }
 
+/// A button for tight places.
+pub fn small(key: String, lab: &str) -> El { btn(key, lab).px(5.0).py(0.0) }
+
 fn lane_view(s: &State, i: usize, song: &Song) -> El {
     let t = tok::theme(true);
     let l = &s.lanes[i];
@@ -315,13 +318,12 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
         b
     };
     let midi = l.midi.as_ref().and_then(|id| song.midi.iter().find(|m| &m.id == id));
-    let small = |key: String, lab: &str| btn(key, lab).px(5.0).py(0.0);
     let mut name = row().gap(4.0).items_center().child(text(l.name.clone()).font(type_::LABEL).color(color).truncate().grow(1.0).w(0.0));
     if let Some(m) = midi {
-        if !m.drums {
-            let sound = crate::INSTRUMENTS.iter().find(|(p, _)| *p == m.program).map_or(format!("sound {}", m.program), |(_, n)| n.to_string());
-            name = name.child(small(format!("sound/{i}"), &sound).on_press(move |s: &mut State| s.next_instrument(i)));
-        }
+        let id = m.id.clone();
+        name = name.child(small(format!("edit/{i}"), "Edit").on_press(move |s: &mut State| s.open_editor(&id, false)));
+        let id = m.id.clone();
+        name = name.child(small(format!("sound/{i}"), "Sound").on_press(move |s: &mut State| s.open_editor(&id, true)));
         name = name.child(small(format!("del-midi/{i}"), "×").label(format!("delete {}", l.name)).on_press(move |s: &mut State| s.delete_midi(i)));
     } else if l.name != "drums" && l.name != AUDIO_LAYER {
         name = name.child(small(format!("to-midi/{i}"), "→ MIDI").on_press(move |s: &mut State| s.transcribe(i)));
@@ -450,15 +452,23 @@ fn song_view(s: &State) -> El {
         if song.is_mixed() { below = below.child(btn("reset-mix".to_string(), "Reset mix").on_press(|s: &mut State| s.reset_mix())); }
         tracks = tracks.child(below);
     }
+    tracks = tracks.child(row().gap(8.0)
+        .child(btn("new-synth".to_string(), "+ Synth track").on_press(|s: &mut State| s.new_midi(false)))
+        .child(btn("new-drums".to_string(), "+ Drum machine").on_press(|s: &mut State| s.new_midi(true))));
     let mut view = col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
         .scroll(ScrollSpec { stick_bottom: false })
         .child(title);
     if s.export_open { view = view.child(export_panel(s, song)); }
-    view.child(ruler(s, song)).child(full).child(tracks)
+    view = view.child(ruler(s, song)).child(full);
+    if let Some(e) = &s.editor {
+        let lane = s.lanes.iter().position(|l| l.midi.as_ref() == Some(&e.track)).unwrap_or(0);
+        view = view.child(crate::editor::panel(s, song, e, PALETTE[lane % PALETTE.len()]));
+    }
+    view.child(tracks)
 }
 
 /// A toggle chip: highlighted when on.
-fn chip(key: String, lab: &str, on: bool) -> El {
+pub fn chip(key: String, lab: &str, on: bool) -> El {
     let b = btn(key, lab).px(8.0);
     if on { b.fill(tok::accent(0, true)) } else { b }
 }

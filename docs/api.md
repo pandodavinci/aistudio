@@ -9,7 +9,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 
 | Method | Path | Body → Response |
 |---|---|---|
-| GET | `/api/health` | → `{"ok":true}` |
+| GET | `/api/health` | → `{"ok": true, "soundfont": bool}` (can play General MIDI programs) |
 | GET | `/api/songs` | → `[Song]` newest first |
 | GET | `/api/songs/{id}` | → `Song` |
 | PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "beats"?: {"bpm", "first", "per_bar"}, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo"}}}` → `Song`. A given track's mix is replaced whole |
