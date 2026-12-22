@@ -27,7 +27,10 @@ and effects work without.
 With Claude Code or another agent next to it, once:
   claude mcp add studio -- "<this folder>/studio$EXE" mcp
 
-Windows and macOS warn at the first start, because this program is not signed.
+Windows warns at the first start, because this program is not signed. macOS refuses to open it: allow it once in
+Terminal, then start it:
+  xattr -dr com.apple.quarantine "<this folder>"
+
 Windows and macOS builds are made automatically and have not been tried by hand yet.
 EOF
 echo "$OUT: $(du -sh "$OUT" | cut -f1)"

@@ -2,8 +2,8 @@
 
 What Studio does, where it is in the code, and how it was checked. Update it in the same commit as the feature.
 
-✅ checked · 🟡 partly checked · ⬜ not checked. All checks were on Linux with an RTX 3060, by hand on a running Studio
-or in `cargo test`. No sound has been judged by ear, except by the user.
+✅ checked · 🟡 partly checked · ⬜ not checked. Unless macOS is named, checks were on Linux with an RTX 3060, by hand on
+a running Studio or in `cargo test`. No sound has been judged by ear, except by the user.
 
 ## Songs
 
@@ -13,7 +13,7 @@ or in `cargo test`. No sound has been judged by ear, except by the user.
 | Install the engine and weights on first use; resume an interrupted download | `flash.rs` `ensure_ready`, `download.py` | 🟡 not interrupted for real |
 | Retake: keep the start, generate a new ending | `backend.rs` `retake` | ✅ real model |
 | Import audio (FLAC, WAV, MP3, OGG, M4A) | `state.rs` `run_import`, `stems.py` | ✅; ⬜ dropping a file on the window |
-| Split into vocals, drums, bass, guitar, piano, other | `state.rs` `run_split`, `stems.py` | ✅ about 30 s for 4 minutes |
+| Split into vocals, drums, bass, guitar, piano, other | `state.rs` `run_split`, `stems.py` | ✅ about 30 s for 4 minutes; ✅ macOS |
 | Rename; delete for good (refused while a job uses the song) | `state.rs` `edit_song`, `delete_song` | ✅ |
 | Cancel any job at any point; recover from an engine crash | `state.rs` `cancel`, `backend.rs` `compute` | ✅ real model and a fake engine |
 | Songs stored as FLAC; old WAV songs are converted and compared first | `file.rs`, `state.rs` `compress_library` | ✅ |
@@ -45,7 +45,7 @@ or in `cargo test`. No sound has been judged by ear, except by the user.
 | Drum step grid | `editor.rs` `drag_steps` | ✅ |
 | Synth and drum machine with presets; every parameter can be changed | `studio-synth`, `sound.rs` | ✅ measured |
 | Own samples in the drum machine, from a file or cut from a song | `samples.rs` | ✅ |
-| A track to notes | `transcribe.rs`, `midi.py` | ✅ finds 98–100 % of known notes, about 1 in 10 extra |
+| A track to notes | `transcribe.rs`, `midi.py` | ✅ finds 98–100 % of known notes, about 1 in 10 extra; ✅ runs on macOS |
 | Drums to notes: kick, snare, hats | `drum_hits.rs` | ✅ kick and snare; 50–70 % of hats |
 | General MIDI instruments, with a SoundFont in `soundfonts/` or on the system | `synth.rs` | 🟡 |
 
@@ -85,7 +85,7 @@ means the one open in the app.
 | The GPU is freed when idle, on exit and after a crash | `state.rs`, `process.rs` | ✅ Linux; ⬜ Windows |
 | A folder to give away, with nothing else to install | `package.sh` | 🟡 ⬜ on an empty computer |
 | Tests on Linux for every code change; a release, started by hand, tests and builds for Linux, Windows and macOS, then tags and publishes; without the Mac version if only that fails | `tests.yml`, `release.yml` | 🟡 the release has not been run in this form |
-| The app used by hand on Windows or macOS | | ⬜ |
+| The app used by hand on Windows or macOS | | 🟡 macOS 27 on Apple silicon: generate, split, notes, export, every panel at the smallest window size; ⬜ Windows |
 
 The interface has no automated check of its layout. Snapshots are taken by hand.
 

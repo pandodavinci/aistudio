@@ -22,7 +22,9 @@ Download it from the [Releases page](https://github.com/spacebench/aistudio/rele
 - **Making songs** needs an NVIDIA card with 12 GB, or a Mac with Apple silicon and 16 GB.
 - **The first song** downloads about 9 GB and takes a while. After that, loading the model takes about 1.5 minutes, and
   songs are made faster than they play (measured on an RTX 3060).
-- **Windows and macOS** warn at the first start, because the program is not signed.
+- **Windows** warns at the first start, because the program is not signed.
+- **macOS** refuses to open it, for the same reason. Allow the folder once in Terminal, then start `studio-gui`:
+  `xattr -dr com.apple.quarantine /path/to/studio-mac`
 
 ## Use it with an AI agent
 
