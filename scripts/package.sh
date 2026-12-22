@@ -9,6 +9,9 @@ OUT="dist/$NAME"
 rm -rf "$OUT"
 mkdir -p "$OUT/worker/music"
 cp "target/release/studio-gui$EXE" "target/release/studiod$EXE" "target/release/studio$EXE" "$OUT/"
+cp LICENSE "$OUT/"
+# uv (MIT or Apache-2.0, https://github.com/astral-sh/uv) installs the Python parts; Studio looks for it beside itself.
+cp "$(command -v "uv$EXE")" "$OUT/uv$EXE"
 cp worker/stems.py worker/midi.py worker/pyproject.toml worker/uv.lock "$OUT/worker/"
 cp worker/music/download.py worker/music/pyproject.toml worker/music/uv.lock "$OUT/worker/music/"
 cat > "$OUT/READ ME FIRST.txt" <<EOF
@@ -16,14 +19,15 @@ SpaceBench AI Studio
 
 Start "studio-gui$EXE". It starts its own server and stops it when you close it.
 
-Needed once, for making and splitting songs (the editor, synth and effects work without):
-  uv      https://docs.astral.sh/uv/     installs the Python parts by itself
-  ffmpeg  https://ffmpeg.org/            to import audio files
-The first song downloads the model (about 9 GB) and needs an NVIDIA card with 12 GB, or a Mac with Apple silicon.
+Nothing else to install. Keep this folder in a normal place, such as your home or documents folder: the parts for
+making and splitting songs are added to it the first time you use them. That first time is long: about 9 GB for the
+music model. Making songs needs an NVIDIA card with 12 GB, or a Mac with Apple silicon and 16 GB. The editor, synth
+and effects work without.
 
-With Claude Code or another agent next to it:
+With Claude Code or another agent next to it, once:
   claude mcp add studio -- "<this folder>/studio$EXE" mcp
 
+Windows and macOS warn at the first start, because this program is not signed.
 Windows and macOS builds are made automatically and have not been tried by hand yet.
 EOF
 echo "$OUT: $(du -sh "$OUT" | cut -f1)"

@@ -17,7 +17,7 @@ constraints = [{ name = "apache-tvm-ffi", marker = "sys_platform == 'win32'", sp
 [[package]]
 name = "acemusic"
 version = "0.3.3"
-source = { git = "https://github.com/ACE-Music/ACE-Music-V1-Flash.git#9354d79f0c4bb25ceb14e4a96ebf69d5f9c74c3c" }
+source = { url = "https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/9354d79f0c4bb25ceb14e4a96ebf69d5f9c74c3c.tar.gz" }
 dependencies = [
     { name = "loguru", marker = "(python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 's390x' and sys_platform == 'linux')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13' and platform_machine != 's390x' and sys_platform == 'linux'" },
@@ -30,6 +30,7 @@ dependencies = [
     { name = "tinytag", marker = "(python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 's390x' and sys_platform == 'linux')" },
     { name = "transformers", marker = "(python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 's390x' and sys_platform == 'linux')" },
 ]
+sdist = { hash = "sha256:3204bd00740b41c0db10a24199dea189e5a0469e0864d8e97b321aeca9cb735e" }
 
 [package.optional-dependencies]
 mlx = [
@@ -54,6 +55,45 @@ vllm = [
     { name = "vllm", version = "0.33.0", source = { url = "https://github.com/aivrar/vllm-windows-build/releases/download/v0.33.0-win-cu130/vllm-0.33.0-cp313-cp313-win_amd64.whl" }, marker = "python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
     { name = "vllm", version = "0.34.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 's390x' and sys_platform == 'linux'" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "bitsandbytes", marker = "extra == 'encoder-quant'", specifier = ">=0.50" },
+    { name = "compressed-tensors", marker = "extra == 'pytorch'", specifier = ">=0.17" },
+    { name = "diffusers", marker = "extra == 'step15'", specifier = "==0.43.0" },
+    { name = "diffusers", marker = "extra == 'step15-rocm'", specifier = "==0.43.0" },
+    { name = "espeakng-loader", marker = "extra == 'audiocpp'", specifier = "==0.2.4" },
+    { name = "flash-linear-attention", marker = "sys_platform != 'darwin' and extra == 'pytorch'", specifier = ">=0.6" },
+    { name = "loguru", specifier = ">=0.7" },
+    { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.5" },
+    { name = "mlx-dspark", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = "==0.21.3" },
+    { name = "mlx-lm", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.2" },
+    { name = "numpy", specifier = ">=2.3" },
+    { name = "py3langid", specifier = ">=0.3,<0.4" },
+    { name = "pypinyin", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.53,<1" },
+    { name = "pypinyin", marker = "extra == 'singing'", specifier = ">=0.53,<1" },
+    { name = "pypinyin", marker = "extra == 'step10'", specifier = ">=0.53,<1" },
+    { name = "pyyaml", specifier = ">=6.0" },
+    { name = "safetensors", specifier = ">=0.8" },
+    { name = "scipy", specifier = ">=1.18" },
+    { name = "soundfile", specifier = ">=0.13" },
+    { name = "tiktoken", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.14" },
+    { name = "tiktoken", marker = "extra == 'yue2'", specifier = ">=0.14" },
+    { name = "tiktoken", marker = "extra == 'yue2-rocm'", specifier = ">=0.14" },
+    { name = "tinytag", specifier = ">=2.3" },
+    { name = "torch", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = "==2.14.0" },
+    { name = "torch", marker = "extra == 'pytorch'", specifier = ">=2.14" },
+    { name = "torch", marker = "extra == 'step15'", specifier = ">=2.14" },
+    { name = "torch", marker = "extra == 'yue2'", specifier = ">=2.14" },
+    { name = "torchaudio", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = "==2.11.0" },
+    { name = "torchvision", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = "==0.29.0" },
+    { name = "tornado", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = ">=6.1" },
+    { name = "transformers", specifier = ">=5.20" },
+    { name = "triton-windows", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = "==3.8.0.post29" },
+    { name = "vllm", marker = "sys_platform == 'linux' and extra == 'vllm'", specifier = ">=0.34" },
+    { name = "vllm", marker = "sys_platform == 'win32' and extra == 'vllm'", specifier = "==0.33.0" },
+]
+provides-extras = ["audiocpp", "mlx", "pytorch", "yue2", "step15", "step10", "singing", "yue2-rocm", "step15-rocm", "encoder-quant", "vllm"]
 
 [[package]]
 name = "agent-detector"
@@ -3222,13 +3262,21 @@ dependencies = [
     { name = "acemusic", extra = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "acemusic", extra = ["pytorch", "vllm"], marker = "(python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine != 's390x' and sys_platform == 'linux')" },
     { name = "huggingface-hub", marker = "(python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32') or (platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 's390x' and sys_platform == 'linux')" },
+    { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "torchaudio", version = "2.11.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "torchvision", version = "0.29.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
+    { name = "vllm", version = "0.33.0", source = { url = "https://github.com/aivrar/vllm-windows-build/releases/download/v0.33.0-win-cu130/vllm-0.33.0-cp313-cp313-win_amd64.whl" }, marker = "python_full_version >= '3.13' and platform_machine == 'AMD64' and sys_platform == 'win32'" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "acemusic", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", git = "https://github.com/ACE-Music/ACE-Music-V1-Flash.git" },
-    { name = "acemusic", extras = ["pytorch", "vllm"], marker = "sys_platform != 'darwin'", git = "https://github.com/ACE-Music/ACE-Music-V1-Flash.git" },
+    { name = "acemusic", extras = ["mlx"], marker = "platform_machine == 'arm64' and sys_platform == 'darwin'", url = "https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/9354d79f0c4bb25ceb14e4a96ebf69d5f9c74c3c.tar.gz" },
+    { name = "acemusic", extras = ["pytorch", "vllm"], marker = "sys_platform != 'darwin'", url = "https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/9354d79f0c4bb25ceb14e4a96ebf69d5f9c74c3c.tar.gz" },
     { name = "huggingface-hub", specifier = ">=0.25" },
+    { name = "torch", marker = "sys_platform == 'win32'", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "torchaudio", marker = "sys_platform == 'win32'", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "torchvision", marker = "sys_platform == 'win32'", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "vllm", marker = "sys_platform == 'win32'", url = "https://github.com/aivrar/vllm-windows-build/releases/download/v0.33.0-win-cu130/vllm-0.33.0-cp313-cp313-win_amd64.whl" },
 ]
 
 [[package]]

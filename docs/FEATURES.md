@@ -132,7 +132,7 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | `scripts/run.sh [app\|server\|gui]`; app mode attaches to a running server and leaves it running, otherwise stops the server it started when the GUI closes | `scripts/run.sh` | ✅ server mode and app-attach |
 | Same for Windows | `scripts/run.ps1` | ⬜ never run |
 | The app started alone starts the server next to it, which stops when the app closes (`--with-app`) | `api.rs` `start_server`; `state.rs` `last_app_closed` | ✅ live on Linux |
-| A folder to give away | `scripts/package.sh` | ✅ started from there on Linux |
+| A folder to give away, with nothing else to install: `uv` lies in it, ffmpeg comes with the worker's packages, the engine is fetched without git | `scripts/package.sh`; `stems.rs` `uv`; `worker/stems.py` `ensure_ffmpeg` | ✅ on Linux, import and split from the package with no uv, ffmpeg or git around (Python packages already downloaded). ⬜ a complete first install on an empty computer; Windows; macOS |
 | Tests and builds for Linux, Windows, macOS on GitHub; a version tag puts the three on the Releases page | `.github/workflows/build.yml` | [Runs](https://github.com/spacebench/aistudio/actions/workflows/build.yml) |
 | `studiod --port N --idle-unload MIN` (env `STUDIO_PORT`, `STUDIO_IDLE_UNLOAD`); prints the `claude mcp add` line | `main.rs` `Args` | ✅ |
 | Idle unload: free the GPU after N minutes with no job (default 10) | `state.rs` `idle_unloader` | ✅ 1 min test: VRAM 11588 → 836 MiB |
@@ -251,7 +251,7 @@ Everything else was verified by:
   - LAME is LGPL and statically linked. Revisit before distributing binaries.
   - basic-pitch is Apache-2.0: `midi.py` downloads its model from PyPI, checksum verified.
   - audio-separator is MIT; the htdemucs weights are downloaded on first use.
-- **Import needs ffmpeg** (the worker's converter), which is not bundled on Windows or macOS.
+- **The first use needs the internet** and a Studio folder that can be written to: the Python parts are installed into it.
 - **The GUI has no automated layout regression check.** Snapshots are taken by hand.
 - **The migration code runs on every start** (it's a no-op once `generations/` and `projects/` are gone).
 

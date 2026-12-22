@@ -39,6 +39,11 @@ pub(crate) fn uv() -> PathBuf {
     if let Ok(uv) = std::env::var("STUDIO_UV") {
         return uv.into();
     }
+    // The one that comes with a downloaded Studio.
+    let name = if cfg!(windows) { "uv.exe" } else { "uv" };
+    if let Some(p) = std::env::current_exe().ok().map(|e| e.with_file_name(name)).filter(|p| p.is_file()) {
+        return p;
+    }
     let home_uv = directories::BaseDirs::new().map(|b| {
         b.home_dir().join(".local/bin").join(if cfg!(windows) { "uv.exe" } else { "uv" })
     });

@@ -7,6 +7,12 @@ dependencies = [
     "acemusic[pytorch,vllm]; sys_platform != 'darwin'",
     "acemusic[mlx]; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "huggingface-hub>=0.25",
+    # The Windows builds for NVIDIA cards, from the addresses under [tool.uv.sources]: those count only for
+    # packages named here.
+    "vllm; sys_platform == 'win32'",
+    "torch; sys_platform == 'win32'",
+    "torchvision; sys_platform == 'win32'",
+    "torchaudio; sys_platform == 'win32'",
 ]
 
 [tool.uv]
@@ -17,7 +23,8 @@ environments = [
 constraint-dependencies = ["apache-tvm-ffi>=0.1.16; sys_platform == 'win32'"]
 
 [tool.uv.sources]
-acemusic = { git = "https://github.com/ACE-Music/ACE-Music-V1-Flash.git" }
+# An archive, not a git address: users need no git.
+acemusic = { url = "https://github.com/ACE-Music/ACE-Music-V1-Flash/archive/9354d79f0c4bb25ceb14e4a96ebf69d5f9c74c3c.tar.gz" }
 vllm = { url = "https://github.com/aivrar/vllm-windows-build/releases/download/v0.33.0-win-cu130/vllm-0.33.0-cp313-cp313-win_amd64.whl", marker = "sys_platform == 'win32'" }
 torch = { index = "pytorch-cu130", marker = "sys_platform == 'win32'" }
 torchvision = { index = "pytorch-cu130", marker = "sys_platform == 'win32'" }

@@ -34,6 +34,22 @@ def default_model_dir() -> Path:
     return Path.home() / ".local" / "share" / "spacebench" / "aistudio" / "models" / "separator"
 
 
+def ensure_ffmpeg(tools: Path):
+    """Importing and the splitter library call `ffmpeg`. Without one on the computer, use the one that came
+    with the worker, under the name they expect."""
+    if shutil.which("ffmpeg"):
+        return
+    import imageio_ffmpeg
+    exe = tools / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    bundled = Path(imageio_ffmpeg.get_ffmpeg_exe())
+    if not exe.is_file() or exe.stat().st_size != bundled.stat().st_size:
+        tools.mkdir(parents=True, exist_ok=True)
+        part = exe.with_name(f"{os.getpid()}-{exe.name}")
+        shutil.copy2(bundled, part)
+        os.replace(part, exe)
+    os.environ["PATH"] = str(tools) + os.pathsep + os.environ.get("PATH", "")
+
+
 def convert(src: Path, dst: Path):
     r = subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ar", str(SR), "-ac", "2",
@@ -76,6 +92,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     model_dir = Path(a.model_dir) if a.model_dir else default_model_dir()
     model_dir.mkdir(parents=True, exist_ok=True)
+    ensure_ffmpeg(model_dir.parent / "tools")
 
     source = out / a.source
     if Path(a.input).resolve() != source:

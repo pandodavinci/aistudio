@@ -58,6 +58,9 @@ jobs:
           exit "$code"
       - name: Build
         run: cargo build --release --locked -p studio-server -p studio-gui -p studio-cli
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: false
       - name: Package
         run: scripts/package.sh "studio-${{ matrix.name }}" "${{ matrix.exe }}"
       # One file per system. A tar keeps the programs executable, which a plain upload does not.

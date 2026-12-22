@@ -12,6 +12,8 @@ dependencies = [
     "numpy",
     "soundfile",
     "audioread",
+    # Brings an ffmpeg program along, for computers without one.
+    "imageio-ffmpeg>=0.6",
 ]
 
 [tool.uv]

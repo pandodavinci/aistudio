@@ -37,6 +37,10 @@ A music studio on your own computer. The app and an AI agent (Claude Code, over 
 - Songs are stored as FLAC, without loss: a split 4-minute song takes about 100 MB instead of 320. Songs from
   before are converted when the server starts, and every sample is compared before an old file is deleted.
 
+**To install**
+- Download, unpack, start `studio-gui`. Nothing else to install; the first song downloads about 9 GB.
+- MIT license.
+
 **Tried on**
 - Linux with an NVIDIA card: everything.
 - Windows and macOS: tested and built automatically on GitHub. Nobody has used the app there yet, and making and

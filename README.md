@@ -52,7 +52,8 @@ Details, code pointers and how each feature was verified: [docs/FEATURES.md](doc
 tested and built on GitHub, but nobody has used the app there yet.
 
 **Download:** ready-made versions for the three systems are on the
-[Releases page](https://github.com/spacebench/aistudio/releases); start `studio-gui`. They are not signed, so Windows and
+[Releases page](https://github.com/spacebench/aistudio/releases); unpack, start `studio-gui`,
+nothing else to install. The first song downloads about 9 GB. They are not signed, so Windows and
 macOS warn before the first start. What each version can do: [CHANGELOG.md](CHANGELOG.md).
 
 ```
@@ -67,6 +68,8 @@ other agents ──MCP (/mcp)────┤
 
 ## Requirements
 
+For the downloads: only the hardware below. The rest of the list is for building Studio yourself.
+
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Hardware | NVIDIA GPU, 12 GB (tested: RTX 3060) | NVIDIA GPU, 12 GB | Apple Silicon, 16 GB+ (engine uses MLX) |
@@ -78,7 +81,7 @@ other agents ──MCP (/mcp)────┤
   - Windows: MSVC Build Tools.
   - macOS: Xcode Command Line Tools.
 - **[uv](https://docs.astral.sh/uv/)**: the stem-separation worker's Python environment.
-- **ffmpeg** on `PATH`: needed to import audio files.
+- **ffmpeg**: nothing to do. Studio uses yours, or gets its own with the worker's environment.
 - **Linux only**: ALSA headers. That's `libasound2-dev` on Debian/Ubuntu, `alsa-lib-devel` on Fedora.
 - **The music engine and weights:** downloaded automatically on first generation into Studio's data folder (plan for ~10 GB for the 8-bit weights + Python runtime).
 
@@ -136,6 +139,13 @@ claude mcp add --transport http studio http://127.0.0.1:7777/mcp
 # or, to have the agent start the server by itself (after `cargo build --release`):
 claude mcp add studio -- "$PWD/target/release/studio" mcp
 ```
+
+**Claude Desktop** has to be told once where Studio is: Settings → Developer → Edit Config, add this with the path of your
+Studio folder, and restart Claude. On Windows, write each `\` of the path twice.
+```json
+{ "mcpServers": { "studio": { "command": "C:\\Users\\you\\studio-windows\\studio.exe", "args": ["mcp"] } } }
+```
+From then on: open Studio, open Claude, and ask it to help you make a song.
 
 Tools:
 - Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `describe_song`, `rename_song`, `set_sections`, `arrange_song`, `export`, `game_layers`
