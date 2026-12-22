@@ -611,6 +611,9 @@ pub struct ExportRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportResult {
     pub written: Vec<PathBuf>,
+    /// What the user should know about it, e.g. a layer without any sound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 /// `"Dark synthwave, 100 bpm!"` → `"dark-synthwave-100-bpm"` (file-name safe, max 40 chars).

@@ -843,6 +843,12 @@ async fn game_layers_add_up_to_the_song() {
     assert!(calm[..8000].iter().zip(&bass[9600..]).all(|(a, b)| (a - b).abs() <= 1));
     let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&written[2]).unwrap()).unwrap();
     assert_eq!((&info["loop_samples"], &info["layers"][1]["tracks"][0]), (&9600.into(), &"drums".into()));
+    let quiet = GameExport { range: [0.41, 0.49], ..req.clone() };
+    let mut wav = hound::WavWriter::create(&song.tracks[0].path, hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int }).unwrap();
+    (0..48_000).for_each(|_| wav.write_sample(0i16).unwrap());
+    wav.finalize().unwrap();
+    let notes = state.export_game(&id, quiet).await.unwrap().notes;
+    assert!(notes.len() == 1 && notes[0].contains("danger") && notes[0].contains("drums"), "{notes:?}");
     // OGG keeps the exact length, or loops would drift apart.
     let ogg = state.export_game(&id, GameExport { format: ExportFormat::Ogg, ..req }).await.unwrap().written;
     // The last page says how many samples there are.

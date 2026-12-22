@@ -20,6 +20,9 @@ struct Args {
     /// Unload the music model after this many idle minutes; 0 = keep it loaded (env STUDIO_IDLE_UNLOAD).
     #[arg(long, env = "STUDIO_IDLE_UNLOAD", default_value_t = 10)]
     idle_unload: u64,
+    /// Stop when the last open app closes. The app passes this when it starts the server itself.
+    #[arg(long)]
+    with_app: bool,
 }
 
 /// Ctrl-C, or SIGTERM on Unix (kill, systemd, closing a terminal tab).
@@ -94,7 +97,14 @@ async fn main() -> Result<()> {
     if args.idle_unload > 0 {
         tracing::info!("the music model loads on the first generation and unloads after {} idle min", args.idle_unload);
     }
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    let (watched, with_app) = (state.clone(), args.with_app);
+    let stop = async move {
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = watched.last_app_closed(), if with_app => tracing::info!("the app was closed"),
+        }
+    };
+    axum::serve(listener, app).with_graceful_shutdown(stop).await?;
     tracing::info!("stopping: freeing the GPU…");
     state.shutdown().await;
     tracing::info!("stopped; GPU freed");

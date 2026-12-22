@@ -85,6 +85,10 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `extract_midi` | a stem's notes as a MIDI track → `job_id` |
 | `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track` | compose; notes are `[start_beat, duration, pitch, velocity]` |
 | `list_sounds`, `set_sound` | presets and parameters of the synth and drum machine; design a track's sound |
+| `automate` | a setting that changes over the song |
+| `set_sections`, `arrange_song` | name the parts, put them in a new order |
+| `game_layers` | layers that loop together, from calm to boss |
+| `add_sample` | a drum sound from a file or a song |
 | `set_effects` | EQ, compressor, warmth, width, echo, reverb on any track |
 | `set_mix` | one track's volume, pan, mute, solo; live in the GUI |
 | `rename_song`, `cancel_job` | as named (deleting is left to the user, in the GUI) |
@@ -156,9 +160,13 @@ exports the original file, not the sum of the stems.
   table, and its use in `studio-synth`. Rendering is deterministic: no files, no OS audio features.
 - **The editor owns its copy** while something is unsaved or being saved (one save at a time); otherwise it
   shows what the server says, so an agent's changes appear.
-- **Effects are part of a track's mix** (`TrackMix::fx`), so saving, undo, agents and export get them for free.
-  `chain.rs` works sample by sample: the audio callback runs it live, the export and `listen` run the same code
-  over the file. The callback only ever tries its lock, and nothing is allocated there.
+- **A strip per track** (`strip.rs`): effects, fader and curves, frame by frame. The audio callback runs one per track and
+  one for the whole mix (`MASTER`); `encode::mixdown` runs the same for exports and for `listen`. New settings are built
+  outside the callback and swapped in; what they replace is freed outside too.
+- **Effects are part of `TrackMix`**, so saving, undo and agents get them for free. Curves (`Automation`) are kept per song,
+  by track name.
+- **Sections are in bars**, from beat 0 of the grid. Arranging makes a new song: frames, notes and curves are cut at the
+  same bar lines, so everything stays together.
 - **Loops** blend their last 10 ms into what precedes their start, in the player and in `encode.rs` alike.
 - **Retake:** `retake.npz` (the engine's checkpoint) and `retake.json` (its options) sit next to
   `audio.wav`; the raw audio the engine wants is rebuilt from the WAV.

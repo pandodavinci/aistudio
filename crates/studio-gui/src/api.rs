@@ -259,8 +259,27 @@ fn refresh(inbox: &Inbox) {
     }
 }
 
-/// Health check + WebSocket events; reconnects quietly forever.
-pub fn spawn_net(inbox: Arc<Inbox>) {
+/// Start the server that lies next to the app, unless there is none. It stops when the app closes.
+fn start_server() {
+    let name = if cfg!(windows) { "studiod.exe" } else { "studiod" };
+    let Some(path) = std::env::current_exe().ok().map(|e| e.with_file_name(name)).filter(|p| p.is_file()) else { return };
+    let mut cmd = std::process::Command::new(&path);
+    cmd.arg("--with-app").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200); // no window, own group
+    match cmd.spawn() {
+        Ok(mut child) => {
+            crate::log!("started {} (pid {})", path.display(), child.id());
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => crate::log!("could not start {}: {e}", path.display()),
+    }
+}
+
+/// Health check + WebSocket events; reconnects quietly forever. `start`: start a server if none runs.
+pub fn spawn_net(inbox: Arc<Inbox>, mut start: bool) {
     std::thread::spawn(move || loop {
         if let Ok(health) = get::<serde_json::Value>("/api/health") {
             inbox.push(Msg::Online(true));
@@ -283,7 +302,13 @@ pub fn spawn_net(inbox: Arc<Inbox>) {
             inbox.push(Msg::Online(false));
         } else {
             inbox.push(Msg::Online(false));
+            // Once: a server that stops later was stopped by someone.
+            if std::mem::take(&mut start) {
+                start_server();
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
         }
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(if start { 200 } else { 1500 }));
     });
 }

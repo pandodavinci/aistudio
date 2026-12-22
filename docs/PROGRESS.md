@@ -105,6 +105,9 @@ Read this first when resuming. Update it and commit after every finished piece.
 ## Effects on every track (2026-12-22)
 - ROADMAP 8b. Presets tuned by measurement on real vocals and drums.
 
+## Finishing, sections, games, samples, sharing (2026-12-22)
+- Whole-mix effects and curves; sections and arranging; game layers; samples; self-starting app; package and CI files.
+
 ## Next action
-- The user works with Claude Code beside the app and says what is missing or awkward.
-- Presets are tuned by numbers so far, not by ear.
+- Review by another model (start with FEATURES.md, "How to review"). Then its findings.
+- The user makes a complete song and works with Claude Code beside the app.

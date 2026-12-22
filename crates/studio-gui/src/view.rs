@@ -473,7 +473,7 @@ fn song_view(s: &State) -> El {
         .child(btn("new-drums".to_string(), "+ Drum machine").on_press(|s: &mut State| s.new_midi(true))));
     let mut view = col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(title);
+        .child(title.key("song-head"));
     if s.export_open { view = view.child(export_panel(s, song)); }
     if song.beats.is_some() { view = view.child(crate::sections::strip(s, song)); }
     view = view.child(ruler(s, song)).child(full);
@@ -485,7 +485,7 @@ fn song_view(s: &State) -> El {
         let color = s.lanes.iter().position(|l| &l.name == name).map_or(tok::accent(0, true), |i| PALETTE[i % PALETTE.len()]);
         view = view.child(crate::effects::panel(s, song, name, color));
     }
-    view.child(tracks)
+    view.child(tracks.key("tracks"))
 }
 
 /// A toggle chip: highlighted when on.
@@ -581,7 +581,7 @@ fn player_bar(s: &State) -> El {
 
 /// What an agent just changed, with Undo: nothing it does is hidden or final.
 fn agent_bar(s: &State) -> El {
-    let Some(c) = &s.agent else { return el() };
+    let Some(c) = &s.agent else { return el().key("agent-none") };
     let t = tok::theme(true);
     let song = s.songs.iter().find(|x| x.id == c.song_id).filter(|x| s.sel.as_ref() != Some(&x.id)).map(|x| format!(" in {}", x.title)).unwrap_or_default();
     let said = if c.undone { format!("Undone: {}{song}", c.what) } else { format!("Your agent changed: {}{song}", c.what) };
@@ -599,7 +599,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     col().w_full().h_full().fill(t.bg)
         .child(generate_panel(s))
         .child(row().grow(1.0).min_h(0.0).child(sidebar(s))
-            .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(player_bar(s)).child(agent_bar(s)).child(song_view(s))))
+            .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(player_bar(s).key("player")).child(agent_bar(s)).child(song_view(s).key("song-view"))))
         .on_drop_files(|s: &mut State, files, _| for f in files {
             log!("file dropped: {}", f.display());
             api::import_path(&s.inbox, f, true)

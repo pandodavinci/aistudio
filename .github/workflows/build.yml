@@ -1,0 +1,56 @@
+# Tests and builds Studio on the three systems. The results can be downloaded from the run's page.
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      # One system failing says nothing about the others.
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux, exe: "" }
+          - { os: windows-latest, name: windows, exe: ".exe" }
+          - { os: macos-latest, name: mac, exe: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+      - name: Audio headers (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev ffmpeg
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.name }}-
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        run: cargo build --release --locked -p studio-server -p studio-gui -p studio-cli
+      - name: Package
+        run: scripts/package.sh "studio-${{ matrix.name }}" "${{ matrix.exe }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: studio-${{ matrix.name }}
+          path: dist/studio-${{ matrix.name }}
+          if-no-files-found: error

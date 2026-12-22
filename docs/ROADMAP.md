@@ -107,7 +107,14 @@ sequencer is where you generate and edit by hand; your agent, next to it, does t
 
 ### 8b. Effects (built 2026-12-22)
 - EQ, compressor, warmth, width, echo and reverb on every track, live, in exports and for agents.
-- *Left:* effects on the whole mix (mastering), automation over time, ducking (bass gives way to the kick).
+- Also built: effects on the whole mix, and curves for any setting.
+- *Left:* ducking (bass gives way to the kick).
+
+### 8c. Finishing and using a song (built 2026-12-22)
+- Sections and new arrangements; music for games in layers; own samples in the drum machine; the app starts its own
+  server; a package folder; a build for three systems on GitHub.
+- *Left:* moving things inside a section, a sampler for melodies, trying the layers in a real game engine.
+- Decided against: comparing versions side by side (user: too complex).
 
 ### To test: AI that reworks one track (user idea, 2026-12-22)
 Give a model one track and the rest of the song, and ask "make this bass heavier" or "play it on a cello". Effects are
@@ -122,8 +129,8 @@ A command line and a web page, on the same server. Cheap because of the principl
 - Show what models take, with a "Remove model" action.
 
 ### 10. Sharing it
-- A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
-- Settings; design pass. (Done: `studio mcp`, which starts studiod on demand.)
+- Compiles for Windows; **first run on a real Windows and Mac**; Job Objects; bundled ffmpeg and uv; an installer.
+- Settings; design pass.
 
 ### Later
 - More models: ACE-Step 1.5 "add a layer", per-track regenerate, better separation (BS-RoFormer). Same pinned

@@ -367,6 +367,17 @@ impl AppState {
         *self.view.lock().unwrap() = view.map(|v| (v, std::time::Instant::now()));
     }
 
+    /// Returns when an app was open and none has been for a few seconds (it may be reconnecting).
+    pub async fn last_app_closed(&self) {
+        let (mut seen, mut gone) = (false, 0);
+        while !seen || gone < 5 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let open = self.apps.load(std::sync::atomic::Ordering::SeqCst) > 0;
+            seen |= open;
+            gone = if open { 0 } else { gone + 1 };
+        }
+    }
+
     /// What the app shows now (the position moves on while it plays). None: no app is open.
     pub fn view(&self) -> Option<View> {
         let (mut v, since) = self.view.lock().unwrap().clone()?;
@@ -665,11 +676,11 @@ impl AppState {
                 (dir.join(file), name.clone(), tracks.iter().map(source).collect())
             })
             .collect();
-        tokio::task::spawn_blocking(move || {
-            work.iter().try_for_each(|(path, name, sources)| {
+        let peaks = tokio::task::spawn_blocking(move || {
+            work.iter().map(|(path, name, sources)| {
                 let tags = studio_engine::encode::Tags { title: &format!("{title} ({name})"), comment: "made with studio" };
                 studio_engine::encode::encode_mix(sources, None, &grid, path, format, &tags, Part::Loop([from, to]))
-            })
+            }).collect::<Result<Vec<f32>>>()
         })
         .await??;
         let files: Vec<serde_json::Value> = layers
@@ -688,8 +699,10 @@ impl AppState {
             std::fs::write(req.dest_dir.join(&file), text)?;
             written.push(req.dest_dir.join(file));
         }
+        let silent = layers.iter().zip(&peaks).filter(|(_, p)| **p < 0.002);
+        let notes = silent.map(|((name, _, tracks), _)| format!("the layer {name:?} is silent: nothing from {} in this part of the song", tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "))).collect();
         tracing::info!("game layers of {id}: {} files -> {}", written.len(), req.dest_dir.display());
-        Ok(ExportResult { written })
+        Ok(ExportResult { written, notes })
     }
 
     /// Songs from before beat grids existed get theirs, one after the other.
@@ -1199,13 +1212,13 @@ impl AppState {
                         scope.spawn(move || {
                             let tags = studio_engine::encode::Tags { title: &title, comment: "made with studio" };
                             match &mixdown {
-                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, Some(master), &grid, dst, format, &tags, part),
+                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, Some(master), &grid, dst, format, &tags, part).map(|_| ()),
                                 _ => match layers.iter().find(|l| l.name == *name && !original).map(|l| (l, effect_curves(song_curves, name))) {
                                     // A track alone: with its effects, at its own level.
                                     Some((l, curves)) if l.mix.fx.is_heard() || !curves.is_empty() => {
                                         let mix = TrackMix { fx: l.mix.fx, ..Default::default() };
                                         let alone = Source { path: src.clone(), mix, heard: true, curves };
-                                        studio_engine::encode::encode_mix(&[alone], None, &grid, dst, format, &tags, part)
+                                        studio_engine::encode::encode_mix(&[alone], None, &grid, dst, format, &tags, part).map(|_| ())
                                     }
                                     _ => studio_engine::encode::encode(src, dst, format, &tags, part),
                                 },
@@ -1223,7 +1236,7 @@ impl AppState {
             written.push(path);
         }
         tracing::info!("export {} done in {:.1}s", song.id, started.elapsed().as_secs_f32());
-        Ok(ExportResult { written })
+        Ok(ExportResult { written, notes: vec![] })
     }
 
     /// The music engine sizes itself to the whole GPU; separation needs ~1.5 GB. Called by a

@@ -156,14 +156,14 @@ pub fn strip(s: &State, song: &Song) -> El {
         }
         if done < 0.999 { line = line.child(el().grow(1.0 - done).w(0.0)); }
     }
-    let mut out = col().gap(4.0).child(row().gap(4.0).h(20.0).child(head).child(line));
+    let mut out = col().key("sections").gap(4.0).child(row().key("section-line").gap(4.0).h(20.0).child(head).child(line));
     if let Some(sec) = s.section.and_then(|i| song.sections.get(i)) {
         let mut tools = row().gap(5.0).items_center().child(label(format!("{} · {} bars", sec.name, sec.bars)).w(HEADER_W));
         for name in NAMES {
             tools = tools.child(chip(format!("section-name/{name}"), name, sec.kind() == name).px(6.0).py(1.0)
                 .on_press(move |s: &mut State| s.edit_sections(|all, i| all[i].name = name.to_string())));
         }
-        out = out.child(tools
+        out = out.child(tools.key("section-tools")
             .child(small("section-split".into(), "Split at playhead").on_press(|s: &mut State| s.split_section()))
             .child(small("section-join".into(), "Join with next").on_press(|s: &mut State| s.edit_sections(|all, i| if i + 1 < all.len() {
                 let next = all.remove(i + 1);
@@ -233,6 +233,7 @@ fn game(s: &State, song: &Song) -> El {
         last = last.child(text(format!("✓ {n} files")).font(type_::LABEL).color(Color { r: 0.3, g: 0.85, b: 0.45, a: 1.0 }))
             .child(small("game-folder".into(), "Open folder").on_press(move |_: &mut State| api::open_folder(&d)));
     }
+    if !s.export_note.is_empty() && s.export_msg.is_some() { last = last.child(text(s.export_note.clone()).font(type_::LABEL).color(Color { r: 0.95, g: 0.7, b: 0.3, a: 1.0 })); }
     if let Some(Err(e)) = &s.export_msg { last = last.child(text(e.clone()).font(type_::LABEL).color(Color { r: 0.95, g: 0.4, b: 0.4, a: 1.0 })); }
     col().key("game-panel").gap(8.0).padding(10.0).radius(6.0).fill(t.card).border(1.0, tok::accent(0, true).alpha(0.6))
         .child(row().items_center().child(label("Music that follows the game: every level adds tracks to the ones before. One looping file per level, always in time.").grow(1.0))

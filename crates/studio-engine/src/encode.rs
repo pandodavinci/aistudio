@@ -77,11 +77,13 @@ pub struct Source {
 }
 
 /// Mix stereo WAVs of the same rate into one file, as the player does. `master`: of the whole mix.
-pub fn encode_mix(sources: &[Source], master: Option<&Source>, grid: &Beats, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
+/// Returns the peak level, 0..1.
+pub fn encode_mix(sources: &[Source], master: Option<&Source>, grid: &Beats, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<f32> {
     let sum = mixdown(sources, master, grid)?;
     let samples: Vec<i16> = sum.iter().flatten().map(|s| (s * 32768.0).round() as i16).collect(); // `as` clips, like the player
     let samples = part.of(samples, 2, studio_core::SAMPLE_RATE)?;
-    write(&samples, 2, studio_core::SAMPLE_RATE, dst, format, tags)
+    write(&samples, 2, studio_core::SAMPLE_RATE, dst, format, tags)?;
+    Ok(samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0) as f32 / 32768.0)
 }
 
 /// The sound of a mix, -1..1 and beyond.

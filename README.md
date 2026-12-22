@@ -25,9 +25,13 @@ It has three parts:
 6. **Mix, loop, retake:** volume, pan, mute, solo and effects (EQ, compressor, warmth,
    width, echo, reverb) saved with the song; a beat grid measured from the
    audio; loop any part; keep a song up to the playhead and generate a new ending.
+   Any setting can change over the song, and the whole mix has effects of its own.
+   - **Sections:** intro, verse, chorus… found, named and put in a new order.
+   - **For games:** one song as layers that loop together, from calm to boss (OGG, with a how-to).
 7. **Notes, synth and drum machine:** turn a stem (drums too) into notes, write your own in a note editor or
    step grid, or let an agent compose. Played by a built-in waveform synth and drum machine, every
-   parameter adjustable, the same on every OS. No sample files needed.
+   parameter adjustable, the same on every OS. No sample files needed, but your own
+   samples can be used in the drum machine.
 8. **MCP for agents:** everything above, live in the open app.
 9. **Server modes:** app (server + GUI), server only (MCP), or GUI only. The GPU is freed after
    10 idle minutes and on exit.
@@ -130,8 +134,9 @@ claude mcp add studio -- "$PWD/target/release/studio" mcp
 ```
 
 Tools:
-- Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `export`
-- Mix and notes: `set_mix`, `set_effects`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`, `list_sounds`, `set_sound`
+- Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `describe_song`, `rename_song`, `set_sections`, `arrange_song`, `export`, `game_layers`
+- See and play: `get_view`, `show`, `play`, `pause`, `set_loop`, `listen`, `undo`, `redo`
+- Mix and notes: `set_mix`, `set_effects`, `automate`, `add_sample`, `write_beat`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`, `list_sounds`, `set_sound`
 - Jobs and GPU: `get_job`, `cancel_job`, `list_models`, `unload_models`
 
 Jobs are asynchronous: start a job, then poll `get_job`. To call one tool by hand:

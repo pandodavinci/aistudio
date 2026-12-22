@@ -5,9 +5,19 @@ verified**, and **what was not**. It is updated in the same commit as the featur
 planned is only in [ROADMAP.md](ROADMAP.md). Design and rules the code relies on:
 [ARCHITECTURE.md](ARCHITECTURE.md). HTTP contract: [api.md](api.md). History: [PROGRESS.md](PROGRESS.md).
 
-Reviewing: `cargo test` first (no GPU needed), then "Known limitations" below, so known things are not
-reported again. The riskiest code: `state.rs` (queue, locks, library), `backend.rs` + `flash.rs` (engine
-process), `audio.rs` (real-time callback).
+## How to review
+
+1. `cargo test` (81 tests, under a minute, no GPU, weights or sound card).
+2. Read "Core principle" and "Concurrency rules" in ARCHITECTURE.md: most of the code follows from them.
+3. Read "Known limitations" below, so that known things are not reported again.
+4. Where a bug would hurt most:
+   - `state.rs`: the job queue, the locks (`gpu`, `midi`, `songs`), the library on disk, undo.
+   - `backend.rs`, `flash.rs`, `process.rs`: the engine process, its crash and its cleanup.
+   - `audio.rs`, `strip.rs`, `chain.rs`: the audio callback. It must never block, allocate or free.
+   - `editor.rs`, `main.rs`: what is unsaved, against what the server or an agent changes meanwhile.
+5. Written fast and least proven: section finding (`structure.rs`), arranging (`state.rs` `arrange`), game layers
+   (`export_game`), curves (`curves.rs`), everything on Windows and macOS. **No sound has been judged by ear** by
+   anyone but the user, and presets were tuned by measurement.
 
 ## What it is
 
@@ -23,7 +33,7 @@ Models are pluggable backends (`MusicBackend`). The default one is **ACE Music V
 open-source `acemusic` engine with the Hugging Face weights, both installed by Studio on first use.
 Studio drives it over its JSON-Lines stdio protocol and never modifies it.
 
-Size: about 10,000 lines (Rust + Python, tests included).
+Size: about 14,700 lines (Rust + Python, tests included).
 
 ## Code map
 
@@ -84,19 +94,19 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 ### 5. Export
 | Feature | Where | Status |
 |---|---|---|
-| Export a song's full mix and/or chosen tracks as **FLAC** (flacenc, pure Rust), **MP3** 320 kbps CBR (LAME via `mp3lame-encoder`, ID3 title) or **WAV**; one thread per file; no ffmpeg | `encode.rs`; `state.rs` `export`; `POST /api/songs/{id}/export` | ✅ FLAC decoded PCM md5 = source; MP3 decodes, 320 kbps; 4-min song, 7 files: FLAC 3.3 s, MP3 4.9 s |
+| Export a song's full mix and/or chosen tracks as **FLAC** (flacenc, pure Rust), **MP3** 320 kbps CBR (LAME via `mp3lame-encoder`, ID3 title), **OGG** Vorbis (`vorbis_rs`) or **WAV**; one thread per file; no ffmpeg | `encode.rs`; `state.rs` `export`; `POST /api/songs/{id}/export` | ✅ FLAC decoded PCM md5 = source; MP3 decodes, 320 kbps; 4-min song, 7 files: FLAC 3.3 s, MP3 4.9 s |
 | New format = one `ExportFormat` variant + one encoder fn | `studio-core` `ExportFormat` | design only |
 | GUI export panel: format chips, Full mix + per-track chips, folder (default `~/Music/Studio`, native folder picker), result + Open folder | `view.rs` `export_panel`; `main.rs` `export_now` | ✅ autotest + snapshot; ✅ used by the user (7 MP3s) |
 
 ### 6. MCP (for other agents)
 Streamable HTTP at `http://127.0.0.1:7777/mcp` (rmcp), or stdio through `studio mcp`, which starts the
-server if needed. Where: `mcp.rs` in `studio-server` and in `studio-cli`. 32 tools. The instructions the
+server if needed. Where: `mcp.rs` in `studio-server` and in `studio-cli`. 37 tools. The instructions the
 server sends with them explain how to work with someone who knows no music theory, and turn words ("warmer",
 "punchier") into settings. A song or track left out means the one open in the app.
 - What the user sees: `get_view`, `show`, `play`, `pause`, `set_loop`. `show` and `play` open the app if it is closed.
 - Ears: `describe_song` (chords and energy per bar), `listen` (how a track sounds, in numbers and words).
-- Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `delete_song`, `set_beat_grid`, `export`
-- Mix, notes, sounds: `set_mix`, `set_effects`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `write_beat` (drums as text: `x...x...`), `delete_midi_track`, `list_sounds`, `set_sound`
+- Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `delete_song`, `set_beat_grid`, `set_sections`, `arrange_song`, `export`, `game_layers`
+- Mix, notes, sounds: `set_mix`, `set_effects`, `automate`, `add_sample`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `write_beat` (drums as text: `x...x...`), `delete_midi_track`, `list_sounds`, `set_sound`
 - Taking back: `undo`, `redo`, for everything an agent changes but `delete_song`, which wants the exact title.
 - Jobs and GPU: `get_job` (can wait), `cancel_job`, `list_models`, `unload_models`
 
@@ -120,6 +130,9 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 |---|---|---|
 | `scripts/run.sh [app\|server\|gui]`; app mode attaches to a running server and leaves it running, otherwise stops the server it started when the GUI closes | `scripts/run.sh` | ✅ server mode and app-attach |
 | Same for Windows | `scripts/run.ps1` | ⬜ never run |
+| The app started alone starts the server next to it, which stops when the app closes (`--with-app`) | `api.rs` `start_server`; `state.rs` `last_app_closed` | ✅ live on Linux |
+| A folder to give away | `scripts/package.sh` | ✅ started from there on Linux |
+| Tests and builds for Linux, Windows, macOS on GitHub | `.github/workflows/build.yml` | ⬜ not run yet |
 | `studiod --port N --idle-unload MIN` (env `STUDIO_PORT`, `STUDIO_IDLE_UNLOAD`); prints the `claude mcp add` line | `main.rs` `Args` | ✅ |
 | Idle unload: free the GPU after N minutes with no job (default 10) | `state.rs` `idle_unloader` | ✅ 1 min test: VRAM 11588 → 836 MiB |
 | Graceful stop on Ctrl-C, SIGTERM (Unix), console close (Windows): unload, then exit | `main.rs` `shutdown_signal` | ✅ Ctrl-C/SIGINT (stop in ~4.5 s); ⬜ Windows |
@@ -146,6 +159,11 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | Saved mix: volume, pan, mute, solo per track; "Reset mix"; export writes "Your mix" (or the original) | `main.rs` `change_mix`; `encode.rs` `encode_mix`; `studio-core` `mix_gains` | ✅ live: MCP pan + GUI mute, exported file compared with a separate mixdown |
 | Effects on every track, recorded or synth: low cut, 3-band EQ, compressor, warmth (saturation), stereo width, echo in time with the song, reverb; 10 presets, 16 numbers; EQ curve; compare with and without | `studio-core` `Fx`; `studio-synth` `chain.rs`; `effects.rs` | ✅ `cargo test`: the EQ matches its curve within 0.3 dB, echo on the beat, playback = export to the sample. Presets measured on real vocals and drums. ⬜ by ear |
 | The same on a song that is not split ("FX" on the full mix) | `effects.rs` `open_effects` | ✅ `cargo test` |
+| Effects on the whole mix, with presets that finish a song ("finished", "loud"…) | `Song::master`; `effects.rs` | ✅ live; undo and export in `cargo test` |
+| Any setting can change over the song: a curve under the track ("~"), or `automate` | `strip.rs`; `curves.rs`; `state.rs` `checked_curve` | ✅ filter opening on a real bass measured live; playback = export to the sample |
+| Sections: found, named, split, joined; a click loops one | `structure.rs` `find`; `sections.rs` | 🟡 exact on a made-up song; a first guess on real ones (dense songs: verse or chorus is unclear) |
+| A new arrangement of the sections, as a new song: tracks, notes, effects and curves move along | `state.rs` `arrange`; `arrange.rs` `cut` | ✅ `cargo test`; a 3:25 version of a real song in 0.8 s |
+| Music for games: tracks in layers from calm to intense, heard in the app, exported as loops of exactly the same length (OGG, WAV, FLAC) with a `.json` and a how-to; warns about silent layers | `state.rs` `export_game`; `sections.rs` `game` | ✅ live; lengths checked in the files. ⬜ in a game engine |
 | Beat grid measured from the audio; bar lines on every lane; shift the bar by a beat | `beats.rs` `measure`; `view.rs` `ruler`, `grid_overlay`; `main.rs` `shift_bars` | ✅ 5 real songs, mix and drums agree within 0.06 BPM; `cargo test` on synthetic songs. Which beat starts the bar is a guess |
 | A/B loop: drag on the ruler, snaps to beats | `main.rs` `drag_loop`; `audio.rs` `set_loop` | ✅ dragged in the real app; no step at the seam in `cargo test`. ⬜ confirmed by ear |
 | Seamless loop export | `encode.rs` `cut_loop` | ✅ `cargo test` |
@@ -153,6 +171,7 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | MIDI tracks: made in the app ("+ Synth track", "+ Drum machine"), by an agent, or from a stem; note lanes | `state.rs` `write_midi`; `synth.rs` `render`; `view.rs` `note_lane` | ✅ live; `cargo test` |
 | Built-in synth: two oscillators, FM, sub, noise, filter with sweep, envelope, vibrato, drive, chorus, delay in time, reverb; 12 presets, 19 numbers and 2 waves, all editable. The same on every OS | `studio-synth`; `studio-core` `sound.rs` (`Patch`) | ✅ pitch, level and silence in `cargo test`; 4 min with 2,000 notes in ~1.3 s. ⬜ by ear |
 | Built-in drum machine: 12 synthesised pieces, each with level, tune and decay; kit punch, snap, drive, tone, reverb; 6 kits | `studio-synth` `drums.rs`; `DrumKit` | ✅ `cargo test`. ⬜ by ear |
+| Own samples in the drum machine: from a file, or cut out of a song | `studio-synth` `samples.rs`; `studio-engine` `samples.rs`; `editor.rs` `piece_source` | ✅ cut from a real song live; `cargo test` |
 | Sampled General MIDI instruments instead, where the machine has a SoundFont | `synth.rs` `soundfont` | ✅ optional: the live check ran without one |
 | Note editor: add, move, stretch, delete, strength, snap, "Tidy up" (quantise), repeat bars, undo/redo; follows playback; hears each note at once | `editor.rs` | ✅ logic in `cargo test`; snapshot |
 | Drum step grid, 16 per bar: click or paint | `editor.rs` `drag_steps` | ✅ painted, repeated and saved in the real app |
@@ -183,21 +202,21 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 
 ### 12. Platforms
 - **Linux:** everything above.
-- **Windows:** the code has `cfg(windows)` twins (process groups, taskkill, console close, `Scripts\python.exe`, `%LOCALAPPDATA%`), but nothing has been built or run there. Import conversion needs ffmpeg on PATH.
+- **Windows:** the code has `cfg(windows)` twins (process groups, taskkill, console close, `Scripts\python.exe`, `%LOCALAPPDATA%`), and the whole workspace, tests included, **compiles for Windows** (checked with a cross-compiler). Nothing has been run there. Import conversion needs ffmpeg on PATH.
 - **macOS (Apple silicon):** the engine's default backend there is MLX, using the same weights.
   - The worker environment resolves for macOS (`uv lock`: PyTorch from PyPI).
   - With no nvidia-smi, VRAM checks are skipped, so the music model is always unloaded before a split.
   - Nothing has been run on a Mac.
 
 ## Automated tests
-`cargo test`: 70 tests in under 30 s, no GPU or weights.
-- `studio-server/src/tests.rs` (21, with a fake model; one more in `mcp.rs`): queue, cancel, unload, HTTP codes, export, mix, MIDI
-  tracks, retake, library move and migration.
+`cargo test`: 81 tests in under a minute, no GPU or weights.
+- `studio-server` (26, with a fake model): queue, cancel, unload, HTTP codes, export, mix, effects, curves, MIDI, samples,
+  retake, agent undo, the app's view, sections, arranging, game layers, library move and migration.
 - `studio-engine/tests/engine.rs` (6, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
-- `studio-core` (1): drum patterns as text.
-- `studio-engine` units (10): chords and sound measurements, beat grid, loop seam, `.mid` bytes, drum listener.
-- `studio-synth` (11): every effect, levels, pitch, drums, repeatable output.
-- `studio-gui` (20): effects, the editors, following an agent, Space, buttons, saving the mix, loops, lanes changing during playback, seek and loop in the audio callback.
+- `studio-engine` units (12): chords, sound measurements, beats, sections, cutting, loops, `.mid` bytes, drum listener.
+- `studio-synth` (15): every effect, curves, samples, levels, pitch, repeatable output.
+- `studio-gui` (21): editors, effects, sections, following an agent, unsaved changes, the audio callback (playback =
+  export to the sample). `studio-core` (1): drum patterns as text.
 
 Everything else was verified by:
 - running the real binaries against a copy of the library;
@@ -219,7 +238,10 @@ Everything else was verified by:
 - **An agent and the editor on the same track at the same time:** the last save wins.
 - **Beat grids assume a constant tempo.**
 - **Disk:** a split 4-minute song takes ~320 MB (7 WAVs), more with MIDI tracks.
-- **Effects are per track**: none on the whole mix of a split song yet, and nothing changes over time (no automation).
+- **Curves have straight lines only**, and a setting with a curve ignores its fixed value (the fader does nothing).
+- **Arranging cuts on bar lines**: a word or note held across a cut is cut, with a 12 ms fade.
+- **Game layers leave out the effects of the whole mix**: they can't be divided over layers.
+- **Agents can add, not delete, samples**, and undo does not cover new songs or samples.
 - **Export runs inside the HTTP request.** It isn't queued; the GUI uses a 600 s timeout.
 - **The engine is used as a black box** through its stdio protocol (protocol v1). A runtime
   `acemusic` update could change it.

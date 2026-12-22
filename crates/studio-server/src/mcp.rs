@@ -913,6 +913,9 @@ impl StudioMcp {
             let (from, to) = range.unwrap_or((bar_secs(&song, 1), bar_secs(&song, last + 1)));
             let done = ok!(self.state.export_game(&song.id, GameExport { dest_dir: dir.into(), range: [from, to], format, name: None }).await);
             out["written"] = json!(done.written);
+            if !done.notes.is_empty() {
+                out["careful"] = json!(done.notes);
+            }
         }
         text(out)
     }

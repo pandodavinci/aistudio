@@ -152,6 +152,8 @@ pub struct State {
     pub export_busy: bool,
     /// Last export outcome: Ok((file count, folder)) or the error.
     pub export_msg: Option<Result<(usize, PathBuf), String>>,
+    /// What is odd about the last export.
+    pub export_note: String,
     last_seek_log: Option<Instant>,
     autotest: Autotest,
     autotest_fired: bool,
@@ -208,7 +210,7 @@ impl State {
             section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false, samples: vec![],
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
-            sending: None, my_generate: None, split_sending: None, last_seek_log: None,
+            sending: None, my_generate: None, split_sending: None, last_seek_log: None, export_note: String::new(),
             cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
@@ -966,10 +968,12 @@ impl State {
             Msg::EditFailed(e) => { log!("notice: {e}"); self.notice = e; }
             Msg::Exported(id, r) => {
                 self.export_busy = false;
+                self.export_note.clear();
                 let msg = match r {
                     Ok(r) => {
                         log!("exported {} files: {:?}", r.written.len(), r.written);
                         let dir = r.written.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
+                        if !r.notes.is_empty() { self.export_note = r.notes.join("; "); }
                         Ok((r.written.len(), dir))
                     }
                     Err(e) => { log!("export failed: {e}"); Err(e) }
@@ -999,12 +1003,12 @@ fn setup(s: &mut State, waker: rune::Waker) {
     let headless = std::env::args().any(|a| matches!(a.as_str(), "--snap" | "--tree" | "--script"));
     if headless {
         log!("headless render: audio and timers off");
-        if !s.mock { api::spawn_net(s.inbox.clone()); }
+        if !s.mock { api::spawn_net(s.inbox.clone(), false); }
         return;
     }
     if s.ensure_audio().is_some() { s.refresh_mix(); }
     if !s.mock {
-        api::spawn_net(s.inbox.clone());
+        api::spawn_net(s.inbox.clone(), true);
         // 1 Hz redraw so elapsed times keep moving during long silent stages (model loading).
         let inbox = s.inbox.clone();
         std::thread::spawn(move || loop { std::thread::sleep(std::time::Duration::from_secs(1)); inbox.push(Msg::Tick); });
