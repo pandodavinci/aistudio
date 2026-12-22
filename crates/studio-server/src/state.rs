@@ -20,6 +20,8 @@ pub struct AppState {
     queue: mpsc::UnboundedSender<String>,
     /// Who may use the GPU: held by the worker for a whole job, and by an unload.
     gpu: tokio::sync::Mutex<()>,
+    /// Held while a MIDI track is changed and rendered.
+    midi: tokio::sync::Mutex<()>,
     /// The job the worker is running, and the token that cancels it.
     running: Mutex<Option<(String, CancellationToken)>>,
     /// When the last job finished (or the server started): drives the idle unload.
@@ -79,6 +81,7 @@ impl AppState {
             events,
             queue,
             gpu: Default::default(),
+            midi: Default::default(),
             running: Default::default(),
             last_activity: Mutex::new(std::time::Instant::now()),
         });
@@ -155,6 +158,14 @@ impl AppState {
                 if !(0.0..song.duration_secs).contains(from_secs) {
                     bail!("from_secs must be between 0 and {:.1}", song.duration_secs);
                 }
+            }
+            JobSpec::Transcribe { song_id: id, track } => {
+                let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
+                stem(&song, track)?;
+                if track == "drums" {
+                    bail!("drums have no pitch to write down as notes");
+                }
+                song_id = Some(id.clone());
             }
             JobSpec::Split { song_id: id } => {
                 let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
@@ -265,6 +276,65 @@ impl AppState {
         }
     }
 
+    /// Add a MIDI track (`track` None) or change one, by id or name, and play it into its WAV.
+    pub async fn write_midi(&self, song_id: &str, track: Option<&str>, edit: MidiEdit, mix: Option<TrackMix>) -> Result<(Song, String)> {
+        // One at a time: rendering happens outside the library lock.
+        let _one = self.midi.lock().await;
+        let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
+        let mut new = match track {
+            Some(t) => song.midi[midi_index(&song, t)?].clone(),
+            None => {
+                if edit.name.is_none() || edit.notes.is_none() {
+                    bail!("a new MIDI track needs a name and notes");
+                }
+                MidiTrack { id: new_id(), name: String::new(), program: 0, drums: false, notes: vec![], path: PathBuf::new(), mix: Default::default() }
+            }
+        };
+        let mut taken: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| *n != new.name).collect();
+        taken.extend(STEMS.map(String::from)); // it may be split later
+        taken.push(AUDIO_LAYER.into());
+        apply_midi_edit(&mut new, edit, &taken)?;
+        let old = std::mem::replace(&mut new.path, paths::songs_dir().join(song_id).join("midi").join(format!("{}.wav", new_id())));
+        std::fs::create_dir_all(new.path.parent().unwrap())?;
+        let (to_play, grid, secs) = (new.clone(), song.grid(), song.duration_secs);
+        let played = tokio::task::spawn_blocking(move || studio_engine::synth::render(&to_play, &grid, secs, &to_play.path)).await?;
+        let (path, id) = (new.path.clone(), new.id.clone());
+        let saved = match played {
+            Err(e) => Err(e),
+            Ok(()) => {
+                self.change_song(song_id, |s| {
+                    // If the grid moved meanwhile, the notes keep their time.
+                    let now = s.grid();
+                    for n in &mut new.notes {
+                        n.start = now.at(grid.secs(n.start));
+                        n.duration *= now.bpm / grid.bpm;
+                    }
+                    match s.midi.iter_mut().find(|m| m.id == new.id) {
+                        Some(m) => *m = MidiTrack { mix: m.mix, ..new },
+                        None if track.is_some() => bail!("the MIDI track was deleted"),
+                        None => s.midi.push(MidiTrack { mix: mix.unwrap_or_default(), ..new }),
+                    }
+                    Ok(())
+                })
+                .await
+            }
+        };
+        let _ = std::fs::remove_file(if saved.is_ok() { old } else { path });
+        Ok((saved?, id))
+    }
+
+    pub async fn delete_midi(&self, song_id: &str, track: &str) -> Result<Song> {
+        let mut path = PathBuf::new();
+        let song = self
+            .change_song(song_id, |s| {
+                path = s.midi.remove(midi_index(s, track)?).path;
+                Ok(())
+            })
+            .await?;
+        let _ = std::fs::remove_file(path);
+        Ok(song)
+    }
+
     /// Songs from before beat grids existed get theirs, one after the other.
     pub async fn measure_missing_beats(self: Shared) {
         let missing: Vec<Song> = self.songs.read().await.iter().filter(|s| !s.beats_measured).cloned().collect();
@@ -315,14 +385,20 @@ impl AppState {
                 song.title = title.chars().take(200).collect();
             }
             for (name, mix) in edit.mix.into_iter().flatten() {
-                track_mut(song, &name)?.mix = mix.clamped();
+                *mix_of(song, &name)? = mix.clamped();
             }
             if let Some(b) = edit.beats {
                 if !(20.0..=400.0).contains(&b.bpm) || !(1..=16).contains(&b.per_bar) || !b.first.is_finite() {
                     bail!("a beat grid needs a bpm of 20-400 and 1-16 beats per bar");
                 }
                 // The first bar line of the song, wherever the given one is.
-                song.beats = Some(Beats { first: b.first.rem_euclid(b.per_bar as f64 * 60.0 / b.bpm), ..b });
+                let (old, new) = (song.grid(), Beats { first: b.first.rem_euclid(b.per_bar as f64 * 60.0 / b.bpm), ..b });
+                // Notes keep sounding when they did.
+                for n in song.midi.iter_mut().flat_map(|m| &mut m.notes) {
+                    n.start = new.at(old.secs(n.start));
+                    n.duration *= new.bpm / old.bpm;
+                }
+                song.beats = Some(new);
                 song.beats_measured = true;
             }
             tracing::info!("song {} edited: {:?}", song.id, song.title);
@@ -334,9 +410,9 @@ impl AppState {
     /// Change part of one track's mix.
     pub async fn edit_track_mix(&self, id: &str, track: &str, change: impl FnOnce(&mut TrackMix)) -> Result<Song> {
         self.change_song(id, |song| {
-            let t = track_mut(song, track)?;
-            change(&mut t.mix);
-            t.mix = t.mix.clamped();
+            let mix = mix_of(song, track)?;
+            change(mix);
+            *mix = mix.clamped();
             Ok(())
         })
         .await
@@ -385,6 +461,7 @@ impl AppState {
             let res = match job.spec {
                 JobSpec::Generate(req) => self.run_generate(&id, req, &cancel).await,
                 JobSpec::Retake { song_id, from_secs, seed } => self.run_retake(&id, &song_id, from_secs, seed, &cancel).await,
+                JobSpec::Transcribe { song_id, track } => self.run_transcribe(&id, &song_id, &track, &cancel).await,
                 JobSpec::Import(req) => self.run_import(&id, req, &cancel).await,
                 JobSpec::Split { song_id } => self.run_split(&id, &song_id, &cancel).await,
             };
@@ -525,6 +602,8 @@ impl AppState {
             audio,
             duration_secs: made.duration_secs,
             tracks: Vec::new(),
+            midi: Vec::new(),
+            audio_mix: Default::default(),
             beats,
             beats_measured: true,
             can_retake,
@@ -565,6 +644,8 @@ impl AppState {
             audio,
             duration_secs: sep.duration_secs,
             tracks: retarget(sep.tracks, &dir),
+            midi: Vec::new(),
+            audio_mix: Default::default(),
             beats,
             beats_measured: true,
             can_retake: false,
@@ -572,6 +653,30 @@ impl AppState {
         };
         self.put_song(song).await?;
         Ok(id)
+    }
+
+    async fn run_transcribe(self: &Shared, job_id: &str, song_id: &str, track: &str, cancel: &CancellationToken) -> Result<String> {
+        let song = self.song(song_id).await.context("the song was deleted")?;
+        let work = studio_engine::transcribe::transcribe(&stem(&song, track)?.path, track, self.progress(job_id, false));
+        let heard = or_cancelled(cancel, work).await?;
+        if heard.is_empty() {
+            bail!("no notes found in {track}");
+        }
+        let grid = song.grid();
+        let note = |n: studio_engine::transcribe::HeardNote| {
+            Note { start: grid.at(n.start), duration: (n.end - n.start) * grid.bpm / 60.0, pitch: n.pitch, velocity: n.velocity }
+        };
+        // General MIDI: fingered bass, voice, steel guitar, piano, strings.
+        let program = match track { "bass" => 33, "vocals" => 54, "guitar" => 25, "piano" => 0, _ => 48 };
+        let edit = MidiEdit {
+            name: Some(format!("{track} notes")),
+            program: Some(program),
+            notes: Some(heard.into_iter().map(note).collect()),
+            ..Default::default()
+        };
+        // Muted: it doubles the stem it came from.
+        self.write_midi(song_id, None, edit, Some(TrackMix { mute: true, ..Default::default() })).await?;
+        Ok(song_id.to_string())
     }
 
     async fn run_split(self: &Shared, job_id: &str, song_id: &str, cancel: &CancellationToken) -> Result<String> {
@@ -597,20 +702,23 @@ impl AppState {
         if req.range.is_some() {
             base += "-loop";
         }
-        let tracks: Vec<&Track> = song
-            .tracks
+        let layers = song.layers();
+        // Every stem and MIDI track; the whole audio is the mix's business.
+        let all: Vec<&Layer> = layers.iter().filter(|l| l.name != AUDIO_LAYER).collect();
+        let tracks: Vec<&Layer> = all
             .iter()
+            .copied()
             .filter(|t| req.tracks.as_ref().is_none_or(|w| w.iter().any(|n| n == &t.name)))
             .collect();
         if let Some(want) = &req.tracks
-            && let Some(bad) = want.iter().find(|n| !song.tracks.iter().any(|t| &t.name == *n))
+            && let Some(bad) = want.iter().find(|n| !all.iter().any(|t| &t.name == *n))
         {
             bail!("the song has no track {bad:?}{}", if song.is_split() { "" } else { " (split it first)" });
         }
         // An unchanged mix is the original, which sounds better than the sum of its parts.
         let mixdown = (song.is_mixed() && !req.original).then(|| {
-            let gains = mix_gains(&song.tracks.iter().map(|t| t.mix).collect::<Vec<_>>());
-            song.tracks.iter().map(|t| t.path.clone()).zip(gains).collect::<Vec<_>>()
+            let gains = mix_gains(&layers.iter().map(|l| l.mix).collect::<Vec<_>>());
+            layers.iter().map(|l| l.path.clone()).zip(gains).collect::<Vec<_>>()
         });
         let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         if req.mix {
@@ -618,7 +726,7 @@ impl AppState {
             jobs.push((song.audio.clone(), req.dest_dir.join(format!("{base}{suffix}.{ext}")), "full mix".into()));
         }
         for t in tracks {
-            jobs.push((t.path.clone(), req.dest_dir.join(format!("{base}-{}.{ext}", t.name)), t.name.clone()));
+            jobs.push((t.path.clone(), req.dest_dir.join(format!("{base}-{}.{ext}", slug(&t.name))), t.name.clone()));
         }
         if jobs.is_empty() {
             bail!("nothing to export: choose the full mix or at least one track");
@@ -693,9 +801,67 @@ async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = 
     }
 }
 
-fn track_mut<'a>(song: &'a mut Song, name: &str) -> Result<&'a mut Track> {
+fn stem<'a>(song: &'a Song, name: &str) -> Result<&'a Track> {
     let hint = if song.is_split() { "" } else { " (split it first)" };
-    song.tracks.iter_mut().find(|t| t.name == name).with_context(|| format!("the song has no track {name:?}{hint}"))
+    song.tracks.iter().find(|t| t.name == name).with_context(|| format!("the song has no track {name:?}{hint}"))
+}
+
+fn mix_of<'a>(song: &'a mut Song, name: &str) -> Result<&'a mut TrackMix> {
+    let hint = if song.is_split() { "" } else { " (split it first)" };
+    song.mix_mut(name).with_context(|| format!("the song has no track {name:?}{hint}"))
+}
+
+/// By id or name.
+fn midi_index(song: &Song, track: &str) -> Result<usize> {
+    let found = song.midi.iter().position(|m| m.id == track || m.name == track);
+    found.ok_or_else(|| NotFound(format!("the song has no MIDI track {track:?}")).into())
+}
+
+const MAX_NOTES: usize = 20_000;
+
+/// Apply an edit to a track's data (not its sound yet). `taken`: names it can't have.
+fn apply_midi_edit(track: &mut MidiTrack, edit: MidiEdit, taken: &[String]) -> Result<()> {
+    if let Some(name) = edit.name {
+        let name: String = name.trim().chars().take(40).collect();
+        let name = if name.is_empty() { "notes".to_string() } else { name };
+        let numbered = (2..).map(|n| format!("{name} {n}"));
+        track.name = std::iter::once(name.clone()).chain(numbered).find(|n| !taken.contains(n)).unwrap();
+    }
+    if let Some(p) = edit.program {
+        if p > 127 {
+            bail!("program must be 0-127 (General MIDI)");
+        }
+        track.program = p;
+    }
+    track.drums = edit.drums.unwrap_or(track.drums);
+    if let Some(new) = edit.notes {
+        for n in &new {
+            if !(n.start.is_finite() && n.duration.is_finite() && n.duration > 0.0 && n.pitch < 128 && (1..128).contains(&n.velocity)) {
+                bail!("bad note {n:?}: needs a duration above 0, a pitch of 0-127 and a velocity of 1-127");
+            }
+        }
+        match edit.range {
+            Some([from, to]) => {
+                track.notes.retain(|n| !(from..to).contains(&n.start));
+                track.notes.extend(new);
+            }
+            None => track.notes = new,
+        }
+    }
+    if let Some(by) = edit.transpose {
+        for n in &mut track.notes {
+            n.pitch = u8::try_from(n.pitch as i32 + by).ok().filter(|p| *p < 128).context("transposed out of the MIDI range")?;
+        }
+    }
+    if track.notes.len() > MAX_NOTES {
+        bail!("too many notes ({}, at most {MAX_NOTES})", track.notes.len());
+    }
+    let round = |x: f64| (x * 1e4).round() / 1e4;
+    for n in &mut track.notes {
+        (n.start, n.duration) = (round(n.start), round(n.duration).max(1e-4));
+    }
+    track.notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.pitch.cmp(&b.pitch)));
+    Ok(())
 }
 
 fn title_from(caption: &str) -> String {
@@ -728,6 +894,9 @@ fn read_song(dir: &Path) -> Option<Song> {
     for t in &mut song.tracks {
         t.path = resolve(&t.path, dir, "stems");
     }
+    for m in &mut song.midi {
+        m.path = resolve(&m.path, dir, "midi");
+    }
     Some(song)
 }
 
@@ -752,6 +921,9 @@ pub(crate) fn write_song(dir: &Path, song: &Song) -> Result<()> {
     stored.audio = relative(&song.audio);
     for t in &mut stored.tracks {
         t.path = relative(&t.path);
+    }
+    for m in &mut stored.midi {
+        m.path = relative(&m.path);
     }
     let (tmp, dst) = (dir.join("song.json.tmp"), dir.join("song.json"));
     let mut file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
@@ -822,6 +994,8 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
             audio: dir.join(AUDIO_FILE),
             duration_secs: g.duration_secs,
             tracks: Vec::new(),
+            midi: Vec::new(),
+            audio_mix: Default::default(),
             beats: None,
             beats_measured: false,
             can_retake: false,
@@ -862,6 +1036,8 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
                 audio: dir.join(AUDIO_FILE),
                 duration_secs: p.duration_secs,
                 tracks: retarget(p.tracks, &dir),
+                midi: Vec::new(),
+                audio_mix: Default::default(),
                 beats: None,
                 beats_measured: false,
                 can_retake: false,

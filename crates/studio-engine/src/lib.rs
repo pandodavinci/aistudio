@@ -8,6 +8,8 @@ pub mod flash;
 pub mod gpu;
 pub mod process;
 pub mod stems;
+pub mod synth;
+pub mod transcribe;
 
 pub use backend::{Cancelled, MusicBackend, catalog};
 pub use flash::{FlashConfig, FlashEngine, FlashEvent};

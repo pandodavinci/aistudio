@@ -342,6 +342,8 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         audio: dir.join("audio.wav"),
         duration_secs: 0.5,
         tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4, mix: Default::default() }],
+        midi: vec![],
+        audio_mix: Default::default(),
         beats: None,
         beats_measured: false,
         can_retake: false,
@@ -530,4 +532,89 @@ async fn beat_grids_are_measured_and_can_be_corrected() {
     let (_, fixed) = http(&state, "PATCH", &url, r#"{"beats": {"bpm": 120, "first": 2.5, "per_bar": 4}}"#).await;
     assert_eq!(fixed["beats"]["first"], 0.5, "the first bar line of the song");
     assert_eq!(http(&state, "PATCH", &url, r#"{"beats": {"bpm": 0, "first": 0, "per_bar": 4}}"#).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// The synth needs a SoundFont; machines without one skip these.
+fn no_soundfont() -> bool {
+    let none = studio_engine::synth::soundfont().is_none();
+    if none {
+        eprintln!("skipped: no SoundFont on this machine");
+    }
+    none
+}
+
+fn midi_files(id: &str) -> usize {
+    std::fs::read_dir(data_dir().join("songs").join(id).join("midi")).map_or(0, |d| d.count())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn midi_tracks_are_played_mixed_and_exported() {
+    if no_soundfont() {
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let url = format!("/api/songs/{id}");
+    http(&state, "PATCH", &url, r#"{"beats": {"bpm": 240, "first": 0, "per_bar": 4}}"#).await;
+
+    // A note from 0.25 s on (4 beats a second), named like a stem.
+    let new = r#"{"name": "drums", "program": 80, "notes": [{"start": 1, "duration": 0.5, "pitch": 69, "velocity": 110}]}"#;
+    let (code, song) = http(&state, "POST", &format!("{url}/midi"), new).await;
+    assert_eq!(code, StatusCode::OK, "{song}");
+    let track = &song["midi"][0];
+    assert_eq!(track["name"], "drums 2", "names are unique");
+    let played = samples(Path::new(track["path"].as_str().unwrap()));
+    assert_eq!(played.len(), 24_000 * 2, "as long as the song");
+    let loudest = |s: &[i16]| s.iter().map(|x| x.unsigned_abs()).max().unwrap();
+    assert!(loudest(&played[..23_000]) < 10 && loudest(&played[24_000..36_000]) > 1000, "silent, then the note");
+
+    // The exported mix now has it on top of the stems, and it can be exported alone.
+    let dest_dir = temp_dir();
+    let req = |tracks| ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original: false, tracks, range: None, name: Some("x".into()) };
+    let written = state.export(&id, req(None)).await.unwrap().written;
+    assert_eq!(written.len(), 4);
+    let (mix, stem) = (samples(&written[0]), samples(&written[1]));
+    let expected = |i: usize| (2 * stem[i] as i32 + played[i] as i32).clamp(-32768, 32767);
+    assert!((0..mix.len()).all(|i| (mix[i] as i32 - expected(i)).abs() <= 1));
+    state.edit_track_mix(&id, "drums 2", |m| m.mute = true).await.unwrap();
+    assert!(!state.song(&id).await.unwrap().is_mixed(), "a muted MIDI track leaves the original as the mix");
+
+    // Rewrite one bar, transpose, move the grid: the notes keep their time, the mix is kept.
+    let track = format!("{url}/midi/drums%202");
+    let bar2 = r#"{"range": [4, 8], "notes": [{"start": 5, "duration": 1, "pitch": 60, "velocity": 90}], "transpose": 12}"#;
+    let (_, song) = http(&state, "PATCH", &track, bar2).await;
+    let pitches: Vec<_> = song["midi"][0]["notes"].as_array().unwrap().iter().map(|n| n["pitch"].clone()).collect();
+    assert_eq!((pitches, &song["midi"][0]["mix"]["mute"]), (vec![81.into(), 72.into()], &true.into()));
+    let (_, song) = http(&state, "PATCH", &url, r#"{"beats": {"bpm": 120, "first": 0.25, "per_bar": 4}}"#).await;
+    assert_eq!(song["midi"][0]["notes"][0], serde_json::json!({"start": 0.0, "duration": 0.25, "pitch": 81, "velocity": 110}));
+
+    assert_eq!(midi_files(&id), 1, "old renderings are removed");
+    assert_eq!(http(&state, "PATCH", &track, r#"{"transpose": 100}"#).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(http(&state, "PATCH", &format!("{url}/midi/nope"), "{}").await.0, StatusCode::NOT_FOUND);
+    // It survives a restart, and goes away with its file.
+    let again = load_songs(&data_dir().join("songs")).into_iter().find(|s| s.id == id).unwrap();
+    assert!(again.midi[0].path.is_file());
+    assert_eq!(http(&state, "DELETE", &track, "").await.0, StatusCode::OK);
+    assert_eq!(midi_files(&id), 0);
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsplit_song_can_have_midi_tracks() {
+    if no_soundfont() {
+        return;
+    }
+    let (state, fake) = server();
+    fake.finish.store(true, SeqCst);
+    let id = finished(&state, &state.submit(generate("x")).await.unwrap().id).await.song_id.unwrap();
+    let note = |start| Note { start, duration: 0.5, pitch: 60, velocity: 100 };
+    let edit = MidiEdit { name: Some("keys".into()), notes: Some(vec![note(0.5), note(-9.0), note(99.0)]), ..Default::default() };
+    let (song, _) = state.write_midi(&id, None, edit, None).await.unwrap();
+    assert_eq!(song.layers().iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["audio", "keys"]);
+    assert_eq!(song.midi[0].notes.len(), 3, "notes outside the song are kept, just not heard");
+    state.edit_track_mix(&id, "audio", |m| m.volume = 0.5).await.unwrap();
+    assert!(state.submit(JobSpec::Transcribe { song_id: id.clone(), track: "bass".into() }).await.is_err());
+    let bad = MidiEdit { name: Some("bad".into()), notes: Some(vec![Note { duration: f64::NAN, ..note(0.0) }]), ..Default::default() };
+    assert!(state.write_midi(&id, None, bad, None).await.is_err());
+    assert_eq!(midi_files(&id), 1);
 }

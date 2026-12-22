@@ -18,6 +18,11 @@ use waveform::Loaded;
 
 pub const LANE_H: f32 = 64.0;
 pub const HEADER_W: f32 = 190.0;
+/// Sounds offered for MIDI tracks (General MIDI program, name). Agents can use all 128.
+pub const INSTRUMENTS: [(u8, &str); 14] = [
+    (0, "piano"), (4, "e-piano"), (16, "organ"), (25, "guitar"), (27, "e-guitar"), (33, "bass"), (38, "synth bass"),
+    (48, "strings"), (54, "voice"), (61, "brass"), (73, "flute"), (80, "lead"), (89, "pad"), (11, "vibes"),
+];
 pub const HIDE_BELOW: f32 = 0.05;
 /// Width of the view box of the playhead / progress shapes (they stretch to the element).
 pub const VB_W: f32 = 1000.0;
@@ -28,6 +33,8 @@ pub struct Lane {
     pub path: PathBuf,
     pub loaded: Option<Loaded>,
     pub mix: TrackMix,
+    /// Id of the MIDI track this lane plays; None = audio.
+    pub midi: Option<String>,
     /// Peak below HIDE_BELOW: hidden unless "show silent tracks" is on.
     pub silent: bool,
 }
@@ -55,6 +62,8 @@ pub struct State {
     /// Play the untouched song.audio instead of the stems.
     pub original: bool,
     pub mix: Mix,
+    /// The mixer does not hold the current lanes yet.
+    lanes_changed: bool,
     pub play_when_ready: bool,
     pub load_gen: u64,
     pub lane_gen: u64,
@@ -149,7 +158,7 @@ impl State {
             inbox: Arc::new(Inbox::default()),
             online: false, model_state: None, music_models: vec![], model_sel: None, model_menu: false,
             songs: vec![], jobs: vec![], sel: None, full: None, lanes: vec![], show_silent: false,
-            original: false, mix: Mix::None, play_when_ready: false, load_gen: 0, lane_gen: 0,
+            original: false, mix: Mix::None, lanes_changed: false, play_when_ready: false, load_gen: 0, lane_gen: 0,
             caption: TextEdit::new(""), lyrics: TextEdit::new(""), duration: TextEdit::new(""),
             bpm: TextEdit::new(""), key: TextEdit::new(""),
             then_split: false, import_path: TextEdit::new(""), import_split: true,
@@ -185,11 +194,14 @@ impl State {
         let gen_src = |t: &str| SongSource::Generated {
             request: GenerateRequest { caption: t.into(), ..Default::default() },
             model: "ace-flash".into(), seed: None, plan: serde_json::Value::Null, retake_of: None };
+        // Notes to look at; their sound is the bass stem.
+        let notes = (0..200).map(|i| Note { start: i as f64 * 2.0, duration: 1.5, pitch: 48 + (i * 7 % 24) as u8, velocity: 60 + (i % 60) as u8 }).collect();
+        let mock_midi = vec![MidiTrack { id: "mm".into(), name: "synth lead".into(), program: 80, drums: false, notes, path: dir.join("stems").join("bass.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
-                audio: src.clone(), duration_secs: dur, tracks, beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
+                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
             Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
-                audio: src, duration_secs: dur, tracks: vec![], beats: None, beats_measured: true, can_retake: false, created_at: 1 },
+                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, can_retake: false, created_at: 1 },
         ];
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
@@ -247,26 +259,40 @@ impl State {
         } else {
             std::thread::spawn(move || inbox.push(Msg::FullLoaded(g, waveform::load(&path, waveform::BUCKETS))));
         }
-        self.reload_lanes();
+        self.sync_lanes();
         self.live_time.set("0:00");
         self.live_playhead.set(playhead_shape(0.0));
         self.live_progress.set(progress_shape(0.0));
     }
 
-    /// (Re)build the lanes from the selected song's tracks and load their audio.
-    fn reload_lanes(&mut self) {
-        self.lane_gen += 1;
-        let tracks = self.song().map(|s| s.tracks.clone()).unwrap_or_default();
-        self.lanes = tracks.iter().map(|t| Lane {
-            name: t.name.clone(), path: t.path.clone(), loaded: None, mix: t.mix,
-            silent: t.peak < HIDE_BELOW,
+    /// Make the lanes match the selected song: its stems and MIDI tracks (an unsplit song without
+    /// MIDI has none, just the full mix). Audio already loaded is kept; new files are loaded.
+    fn sync_lanes(&mut self) {
+        let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty()).cloned();
+        let layers = song.as_ref().map(|s| s.layers()).unwrap_or_default();
+        let same = layers.len() == self.lanes.len() && layers.iter().zip(&self.lanes).all(|(a, b)| a.path == b.path && a.name == b.name);
+        if same {
+            for (l, new) in self.lanes.iter_mut().zip(layers) { l.mix = new.mix; }
+            self.apply_gains();
+            return;
+        }
+        let mut old = std::mem::take(&mut self.lanes);
+        self.lanes = layers.into_iter().map(|l| {
+            let song = song.as_ref().unwrap();
+            Lane {
+                loaded: old.iter_mut().find(|o| o.path == l.path).and_then(|o| o.loaded.take()),
+                midi: song.midi.iter().find(|m| m.name == l.name).map(|m| m.id.clone()),
+                silent: song.tracks.iter().any(|t| t.name == l.name && t.peak < HIDE_BELOW),
+                name: l.name, path: l.path, mix: l.mix,
+            }
         }).collect();
-        let paths: Vec<PathBuf> = self.lanes.iter().map(|l| l.path.clone()).collect();
-        for (i, path) in paths.into_iter().enumerate() {
+        self.lanes_changed = true;
+        self.lane_gen += 1;
+        let missing: Vec<(usize, PathBuf)> = self.lanes.iter().enumerate().filter(|(_, l)| l.loaded.is_none()).map(|(i, l)| (i, l.path.clone())).collect();
+        for (i, path) in missing {
             let (g, inbox) = (self.lane_gen, self.inbox.clone());
             if self.mock {
-                let r = waveform::load(&path, waveform::BUCKETS);
-                if let Ok(ld) = r { self.lanes[i].loaded = Some(ld); }
+                if let Ok(ld) = waveform::load(&path, waveform::BUCKETS) { self.lanes[i].loaded = Some(ld); }
             } else {
                 std::thread::spawn(move || inbox.push(Msg::TrackLoaded(g, i, waveform::load(&path, waveform::BUCKETS))));
             }
@@ -288,6 +314,8 @@ impl State {
         let Some(a) = &self.audio else { return };
         match self.mix {
             Mix::Full => a.set_gain(0, [1.0, 1.0]),
+            // The mixer still holds the lanes from before: their gains would hit the wrong tracks.
+            _ if self.lanes_changed => {}
             _ => {
                 let mix: Vec<TrackMix> = self.lanes.iter().map(|l| l.mix).collect();
                 for (i, g) in mix_gains(&mix).into_iter().enumerate() { a.set_gain(i, g); }
@@ -299,8 +327,10 @@ impl State {
     /// else the full mix. Keeps the position when switching.
     pub fn refresh_mix(&mut self) {
         let stems_ready = !self.lanes.is_empty() && self.lanes.iter().all(|l| l.loaded.is_some());
+        // While a changed track loads, what is playing goes on.
+        if !self.original && !stems_ready && self.mix == Mix::Stems && !self.lanes.is_empty() { return; }
         let want = if !self.original && stems_ready { Mix::Stems } else if self.full.is_some() { Mix::Full } else { Mix::None };
-        if want == Mix::None || want == self.mix { self.apply_gains(); return; }
+        if want == Mix::None || (want == self.mix && !(want == Mix::Stems && self.lanes_changed)) { self.apply_gains(); return; }
         let Some(a) = self.ensure_audio() else { return };
         let keep = self.mix != Mix::None;
         match want {
@@ -309,6 +339,7 @@ impl State {
         }
         log!("mixer now plays {:?} (keep position: {keep}, at {:.2}s)", want, a.sh.pos_secs());
         self.mix = want;
+        if want == Mix::Stems { self.lanes_changed = false; }
         self.apply_gains();
         if self.play_when_ready { self.play_when_ready = false; self.start_playback(); }
     }
@@ -380,10 +411,10 @@ impl State {
     pub fn change_mix(&mut self, i: usize, f: impl FnOnce(&mut TrackMix)) {
         let Some(lane) = self.lanes.get_mut(i) else { return };
         f(&mut lane.mix);
-        let mix = lane.mix;
+        let (mix, name) = (lane.mix, lane.name.clone());
         self.apply_gains();
         let Some(id) = self.sel.clone() else { return };
-        if let Some(t) = self.songs.iter_mut().find(|s| s.id == id).and_then(|s| s.tracks.get_mut(i)) { t.mix = mix; }
+        if let Some(t) = self.songs.iter_mut().find(|s| s.id == id).and_then(|s| s.mix_mut(&name)) { *t = mix; }
         // A slider sends many changes: one save per 0.4 s, with the latest state.
         if self.mix_unsaved.is_none() && !self.mock {
             self.mix_unsaved = Some(id);
@@ -394,7 +425,11 @@ impl State {
 
     pub fn reset_mix(&mut self) {
         log!("reset mix");
-        for i in 0..self.lanes.len() { self.change_mix(i, |m| *m = TrackMix::default()); }
+        for i in 0..self.lanes.len() {
+            // Muted MIDI tracks stay muted: they double a stem.
+            let keep_mute = self.lanes[i].midi.is_some();
+            self.change_mix(i, |m| *m = TrackMix { mute: m.mute && keep_mute, ..Default::default() });
+        }
     }
 
     fn save_mix(&mut self) {
@@ -408,16 +443,30 @@ impl State {
     fn keep_unsaved_mix(&self, new: &mut Song) {
         if self.mix_unsaved.as_ref() != Some(&new.id) { return; }
         let Some(old) = self.songs.iter().find(|s| s.id == new.id) else { return };
-        for t in &mut new.tracks {
-            if let Some(o) = old.tracks.iter().find(|o| o.name == t.name) { t.mix = o.mix; }
+        for l in old.layers() {
+            if let Some(m) = new.mix_mut(&l.name) { *m = l.mix; }
         }
     }
 
-    /// Show the selected song's mix as stored (an agent may have changed it).
-    fn sync_lanes_mix(&mut self) {
-        let Some(song) = self.sel.as_ref().and_then(|id| self.songs.iter().find(|s| &s.id == id)) else { return };
-        for (l, t) in self.lanes.iter_mut().zip(&song.tracks) { l.mix = t.mix; }
-        self.apply_gains();
+    pub fn transcribe(&mut self, i: usize) {
+        let (Some(id), Some(l)) = (&self.sel, self.lanes.get(i)) else { return };
+        log!("to MIDI clicked: {} of {id}", l.name);
+        api::transcribe(&self.inbox, id, &l.name);
+    }
+
+    /// Next sound of the list for a MIDI lane.
+    pub fn next_instrument(&mut self, i: usize) {
+        let (Some(song), Some(id)) = (self.song(), self.lanes.get(i).and_then(|l| l.midi.as_ref())) else { return };
+        let Some(m) = song.midi.iter().find(|m| &m.id == id) else { return };
+        let at = INSTRUMENTS.iter().position(|(p, _)| *p == m.program).map_or(0, |i| (i + 1) % INSTRUMENTS.len());
+        log!("instrument of {} -> {}", m.name, INSTRUMENTS[at].1);
+        api::change_midi(&self.inbox, &song.id, id, Some(MidiEdit { program: Some(INSTRUMENTS[at].0), ..Default::default() }));
+    }
+
+    pub fn delete_midi(&mut self, i: usize) {
+        let (Some(song), Some(id)) = (&self.sel, self.lanes.get(i).and_then(|l| l.midi.as_ref())) else { return };
+        log!("delete MIDI track {}", self.lanes[i].name);
+        api::change_midi(&self.inbox, song, id, None);
     }
 
     pub fn start_rename(&mut self) {
@@ -525,7 +574,7 @@ impl State {
         if self.export_busy { log!("export clicked while exporting: ignored"); return; }
         let dir = self.export_dir.text.trim().to_string();
         if dir.is_empty() { self.export_msg = Some(Err("choose a destination folder".into())); return; }
-        let tracks: Vec<String> = song.tracks.iter().map(|t| t.name.clone()).filter(|n| !self.export_skip.contains(n)).collect();
+        let tracks: Vec<String> = song.layers().into_iter().map(|l| l.name).filter(|n| n != AUDIO_LAYER).filter(|n| !self.export_skip.contains(n)).collect();
         let req = ExportRequest {
             dest_dir: PathBuf::from(expand_home(&dir)),
             format: self.export_format,
@@ -587,14 +636,8 @@ impl State {
         match self.songs.iter().position(|x| x.id == sg.id) {
             Some(i) => {
                 log!("song changed: {} {:?} tracks {} -> {}", sg.id, sg.title, self.songs[i].tracks.len(), sg.tracks.len());
-                let changed_tracks = self.songs[i].tracks.len() != sg.tracks.len();
                 self.songs[i] = sg.clone();
-                if self.sel.as_deref() == Some(&sg.id) && changed_tracks {
-                    log!("selected song got its tracks: showing lanes");
-                    self.reload_lanes();
-                } else if self.sel.as_deref() == Some(&sg.id) {
-                    self.sync_lanes_mix();
-                }
+                if self.sel.as_deref() == Some(&sg.id) { self.sync_lanes(); }
             }
             None => {
                 log!("song added: {} {:?} tracks={}", sg.id, sg.title, sg.tracks.len());
@@ -647,12 +690,8 @@ impl State {
                 self.songs = v;
                 // Keep the selection alive; refresh tracks if the selected song changed under us.
                 if self.sel.is_some() {
-                    let n = self.song().map(|s| s.tracks.len());
-                    match n {
-                        None => self.sel = None,
-                        Some(n) if n != self.lanes.len() => self.reload_lanes(),
-                        _ => self.sync_lanes_mix(),
-                    }
+                    if self.song().is_none() { self.sel = None; }
+                    self.sync_lanes();
                 }
                 self.maybe_autotest_songs();
             }
@@ -685,6 +724,7 @@ impl State {
                         if matches!(ask, Ask::Retake) { "retake" } else { "generate" }
                     }
                     Ask::Import => "import",
+                    Ask::Transcribe => "to MIDI",
                     Ask::Split(id) => {
                         if self.split_sending.as_ref().is_some_and(|(s, _)| s == id) { self.split_sending = None; }
                         "split"
@@ -760,7 +800,7 @@ impl State {
 
 /// The song's whole mix, as an edit.
 fn mix_edit(song: &Song) -> SongEdit {
-    SongEdit { mix: Some(song.tracks.iter().map(|t| (t.name.clone(), t.mix)).collect()), ..Default::default() }
+    SongEdit { mix: Some(song.layers().into_iter().map(|l| (l.name, l.mix)).collect()), ..Default::default() }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {
@@ -848,7 +888,7 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
-            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], beats: None, beats_measured: true, can_retake: true, created_at: 0 }
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, can_retake: true, created_at: 0 }
     }
 
     /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.
@@ -966,6 +1006,50 @@ mod tests {
         assert_eq!((s.lanes[0].mix.pan, s.lanes[1].mix.mute), (-0.5, false));
         s.reset_mix();
         assert!(!s.song().unwrap().is_mixed());
+    }
+
+    #[test]
+    fn midi_tracks_come_and_go_while_the_song_plays() {
+        let dir = std::env::temp_dir().join(format!("studio-gui-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str| {
+            let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(dir.join(name), spec).unwrap();
+            for _ in 0..4800 { w.write_sample(1000i16).unwrap(); }
+            w.finalize().unwrap();
+            dir.join(name)
+        };
+        let midi = |path: &str| MidiTrack { id: "m".into(), name: "lead".into(), program: 80, drums: false,
+            notes: vec![Note { start: 0.0, duration: 1.0, pitch: 60, velocity: 100 }], path: wav(path), mix: Default::default() };
+        let mut s = State::new();
+        s.audio = Some(audio::Audio::silent());
+        s.songs = vec![Song { audio: wav("a.wav"), ..song("a") }];
+        s.select("a".into());
+        s.handle(Msg::FullLoaded(s.load_gen, waveform::load(&dir.join("a.wav"), 10)));
+        assert!(s.lanes.is_empty() && s.mix == Mix::Full);
+
+        // An agent adds a track: once loaded, the mixer plays the audio and the track.
+        let with = |p: &str| Song { audio: dir.join("a.wav"), midi: vec![midi(p)], ..song("a") };
+        let load = |s: &mut State| for i in 0..s.lanes.len() {
+            if s.lanes[i].loaded.is_none() { let p = s.lanes[i].path.clone(); s.handle(Msg::TrackLoaded(s.lane_gen, i, waveform::load(&p, 10))); }
+        };
+        s.handle(Msg::Event(Event::Song(with("1.wav"))));
+        assert_eq!(s.lanes.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["audio", "lead"]);
+        assert!(s.mix == Mix::Full, "still loading");
+        load(&mut s);
+        assert!(s.mix == Mix::Stems && s.audio.as_ref().unwrap().tracks_loaded() == 2);
+
+        // It rewrites the notes: the old sound goes on until the new one is there; the rest is not reloaded.
+        s.handle(Msg::Event(Event::Song(with("2.wav"))));
+        assert!(s.lanes[0].loaded.is_some() && s.lanes[1].loaded.is_none() && s.mix == Mix::Stems);
+        load(&mut s);
+        assert!(!s.lanes_changed);
+        s.toggle_mute(1);
+        assert!(s.song().unwrap().midi[0].mix.mute);
+
+        s.handle(Msg::Event(Event::Song(Song { audio: dir.join("a.wav"), ..song("a") })));
+        assert!(s.lanes.is_empty() && s.mix == Mix::Full && s.audio.as_ref().unwrap().tracks_loaded() == 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

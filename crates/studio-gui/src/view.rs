@@ -255,10 +255,9 @@ fn ruler(s: &State, song: &Song) -> El {
             }).grow(1.0).w(0.0))
 }
 
-/// A waveform that stretches to the width of its container, with a playhead on top; drag = seek.
-fn wave_box(key: String, song: &Song, peaks: Option<std::sync::Arc<Vec<(f32, f32)>>>, h: f32, color: Color, s: &State) -> El {
-    let t = tok::theme(true);
-    let inner = match peaks {
+/// A waveform that stretches to the width of its container.
+fn wave(key: &str, song: &Song, peaks: Option<std::sync::Arc<Vec<(f32, f32)>>>, h: f32, color: Color) -> El {
+    match peaks {
         Some(peaks) => memo(format!("wf/{}/{key}", song.id), (), move || {
             let mid = h / 2.0;
             let n = peaks.len().max(1);
@@ -270,7 +269,35 @@ fn wave_box(key: String, song: &Song, peaks: Option<std::sync::Arc<Vec<(f32, f32
                 .view_box(w, h)).w_full().h(h)
         }),
         None => el().w_full().h(h).center().child(label("loading…")),
-    };
+    }
+}
+
+/// The notes of a MIDI track over time: higher = higher pitch, brighter = louder.
+fn note_lane(song: &Song, m: &MidiTrack, h: f32, color: Color) -> El {
+    let (g, len) = (song.grid(), song.duration_secs.max(0.001));
+    // A new rendering has a new file name: the picture is redrawn then, or when the grid moves.
+    let notes = m.notes.clone();
+    memo(format!("notes/{}/{}/{}", m.path.display(), g.bpm, g.first), (), move || {
+        let (low, high) = notes.iter().fold((127, 0), |(l, h), n| (n.pitch.min(l), n.pitch.max(h)));
+        // At least an octave, so one repeated note is a thin line and not a wall.
+        let rows = (high.saturating_sub(low) as f32 + 1.0).max(12.0);
+        let row_h = (h - 8.0) / rows;
+        let x = |beat: f64| ((g.secs(beat) / len) as f32).clamp(0.0, 1.0) * crate::VB_W;
+        let mut shape = Shape::new();
+        for n in &notes {
+            let (a, b) = (x(n.start), x(n.start + n.duration));
+            if b <= a { continue; }
+            let y = h - 4.0 - (n.pitch - low) as f32 * row_h;
+            let (b, top) = (b.max(a + 0.6), y - row_h.max(2.0));
+            shape = shape.fill(vec![[a, top], [b, top], [b, y], [a, y]], color.alpha(0.35 + 0.65 * n.velocity as f32 / 127.0));
+        }
+        canvas(shape.view_box(crate::VB_W, h)).w_full().h(h)
+    })
+}
+
+/// Song content (`inner`) under the grid and the playhead; drag = seek.
+fn time_box(key: String, song: &Song, inner: El, h: f32, s: &State) -> El {
+    let t = tok::theme(true);
     el().key(key).w_full().h(h).radius(4.0).fill(t.bg).cursor(rune::Cursor::Pointer)
         .child(inner)
         .child(grid_overlay(s, song, h, false).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -287,8 +314,20 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
         if on { b = b.fill(c); }
         b
     };
+    let midi = l.midi.as_ref().and_then(|id| song.midi.iter().find(|m| &m.id == id));
+    let small = |key: String, lab: &str| btn(key, lab).px(5.0).py(0.0);
+    let mut name = row().gap(4.0).items_center().child(text(l.name.clone()).font(type_::LABEL).color(color).truncate().grow(1.0).w(0.0));
+    if let Some(m) = midi {
+        if !m.drums {
+            let sound = crate::INSTRUMENTS.iter().find(|(p, _)| *p == m.program).map_or(format!("sound {}", m.program), |(_, n)| n.to_string());
+            name = name.child(small(format!("sound/{i}"), &sound).on_press(move |s: &mut State| s.next_instrument(i)));
+        }
+        name = name.child(small(format!("del-midi/{i}"), "×").label(format!("delete {}", l.name)).on_press(move |s: &mut State| s.delete_midi(i)));
+    } else if l.name != "drums" && l.name != AUDIO_LAYER {
+        name = name.child(small(format!("to-midi/{i}"), "→ MIDI").on_press(move |s: &mut State| s.transcribe(i)));
+    }
     let header = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
-        .child(text(l.name.clone()).font(type_::LABEL).color(color))
+        .child(name)
         .child(row().gap(4.0).items_center()
             .child(tog(format!("m/{i}"), "M", l.mix.mute, RED).on_press(move |s: &mut State| s.toggle_mute(i)))
             .child(tog(format!("s/{i}"), "S", l.mix.solo, GREEN).on_press(move |s: &mut State| s.toggle_solo(i)))
@@ -301,7 +340,10 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
         }));
     row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
         .child(header)
-        .child(wave_box(format!("lane-wf/{}", l.name), song, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color, s).grow(1.0).w(0.0))
+        .child(time_box(format!("lane-wf/{}", l.name), song, match midi {
+            Some(m) => note_lane(song, m, LANE_H + 12.0, color),
+            None => wave(&l.name, song, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color),
+        }, LANE_H + 12.0, s).grow(1.0).w(0.0))
 }
 
 fn song_view(s: &State) -> El {
@@ -351,13 +393,13 @@ fn song_view(s: &State) -> El {
     // playhead lines up across rows.
     let mut full_head = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
         .child(text("Full mix").font(type_::LABEL).color(tok::accent(0, true)));
-    if song.is_split() {
+    if !s.lanes.is_empty() {
         let b = btn("original".to_string(), if s.original { "Original ✓" } else { "Original" }).px(8.0).on_press(|s: &mut State| { let v = !s.original; s.set_original(v) });
         full_head = full_head.child(if s.original { b.fill(tok::accent(0, true)) } else { b });
     }
     let full = row().key("full-row").gap(4.0).h(96.0)
         .child(full_head)
-        .child(wave_box("full-wf".to_string(), song, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true), s).grow(1.0).w(0.0));
+        .child(time_box("full-wf".to_string(), song, wave("full", song, s.full.as_ref().map(|f| f.peaks.clone()), 96.0, tok::accent(0, true)), 96.0, s).grow(1.0).w(0.0));
 
     let mut tracks = col().gap(6.0).child(text("TRACKS").font(type_::LABEL).color(t.text_secondary));
     if !song.is_split() {
@@ -382,7 +424,18 @@ fn song_view(s: &State) -> El {
             }
             tracks = tracks.child(row().child(btn("split".to_string(), "Split into tracks").on_press(|s: &mut State| s.split_selected())));
         }
-    } else {
+    }
+    for j in s.jobs.iter().filter(|j| matches!(&j.spec, JobSpec::Transcribe { song_id, .. } if *song_id == song.id)).take(3) {
+        let JobSpec::Transcribe { track, .. } = &j.spec else { continue };
+        let pct = j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+        match j.status {
+            JobStatus::Queued | JobStatus::Running => tracks = tracks.child(row().gap(10.0).items_center()
+                .child(text(format!("Writing down the notes of {track}… {}{pct}", j.stage)).font(type_::BODY).color(GREEN)).child(cancel_btn(s, j))),
+            JobStatus::Failed => tracks = tracks.child(text(format!("Notes of {track}: {}", j.error.clone().unwrap_or_default())).font(type_::LABEL).color(RED).wrap()),
+            _ => {}
+        }
+    }
+    if !s.lanes.is_empty() {
         if s.original { tracks = tracks.child(label("Original is playing: the tracks below are not heard (mute/solo/volume apply when Original is off)")); }
         let silent = s.lanes.iter().filter(|l| l.silent).count();
         for i in 0..s.lanes.len() {
@@ -422,11 +475,12 @@ fn export_panel(s: &State, song: &Song) -> El {
     let mix_label = match (song.is_mixed(), s.original) { (false, _) => "Full mix", (_, false) => "Your mix", _ => "Original mix" };
     let mut what = row().gap(6.0).items_center().child(label("Include").w(70.0))
         .child(chip("exp-mix".to_string(), mix_label, s.export_mix).on_press(|s: &mut State| s.export_mix = !s.export_mix));
-    if song.is_split() {
-        for tr in &song.tracks {
-            let name = tr.name.clone();
+    if song.is_split() || !song.midi.is_empty() {
+        for l in song.layers().into_iter().filter(|l| l.name != AUDIO_LAYER) {
+            let name = l.name;
             let on = !s.export_skip.contains(&name);
-            let lab = if tr.peak < crate::HIDE_BELOW { format!("{name} (silent)") } else { name.clone() };
+            let silent = song.tracks.iter().any(|t| t.name == name && t.peak < crate::HIDE_BELOW);
+            let lab = if silent { format!("{name} (silent)") } else { name.clone() };
             what = what.child(chip(format!("exp-tr/{name}"), &lab, on).on_press(move |s: &mut State| {
                 if let Some(i) = s.export_skip.iter().position(|n| *n == name) { s.export_skip.remove(i); } else { s.export_skip.push(name.clone()); }
             }));
@@ -448,7 +502,7 @@ fn export_panel(s: &State, song: &Song) -> El {
                 Err(e) => s.export_msg = Some(Err(format!("folder dialog: {e}"))),
             });
         }));
-    let n = usize::from(s.export_mix) + song.tracks.iter().filter(|t| !s.export_skip.contains(&t.name)).count();
+    let n = usize::from(s.export_mix) + song.layers().iter().filter(|l| l.name != AUDIO_LAYER && !s.export_skip.contains(&l.name)).count();
     let go_label = if s.export_busy { "Exporting…".to_string() } else { format!("Export {n} file{}", if n == 1 { "" } else { "s" }) };
     let mut go = btn("export-go".to_string(), &go_label);
     if !s.export_busy && n > 0 { go = go.fill(tok::accent(0, true)).on_press(|s: &mut State| s.export_now()); }

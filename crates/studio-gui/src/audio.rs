@@ -4,7 +4,7 @@ use cpal::{FromSample, SizedSample};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 
-pub const MAX_TRACKS: usize = 16;
+pub const MAX_TRACKS: usize = 32;
 const SRC_RATE: f64 = 48_000.0;
 
 pub struct Shared {
@@ -39,9 +39,8 @@ impl Shared {
 pub struct Audio { pub sh: Arc<Shared> }
 
 impl Audio {
-    /// Opens the default output device. Err(message) if there is none.
-    pub fn start() -> Result<Audio, String> {
-        let sh = Arc::new(Shared {
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared {
             pos: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(false),
             len: AtomicU64::new(0),
@@ -49,7 +48,18 @@ impl Audio {
             tracks: Mutex::new(Vec::new()),
             loop_from: AtomicU64::new(0),
             loop_to: AtomicU64::new(0),
-        });
+        })
+    }
+
+    /// Without a sound card, for tests.
+    #[cfg(test)]
+    pub fn silent() -> Audio { Audio { sh: Self::shared() } }
+    #[cfg(test)]
+    pub fn tracks_loaded(&self) -> usize { self.sh.tracks.lock().unwrap().len() }
+
+    /// Opens the default output device. Err(message) if there is none.
+    pub fn start() -> Result<Audio, String> {
+        let sh = Self::shared();
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let sh2 = sh.clone();
         std::thread::Builder::new().name("audio".into()).spawn(move || match build(sh2) {

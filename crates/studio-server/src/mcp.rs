@@ -24,7 +24,8 @@ of model loading the first time; a split ~20-40 s): they return a job_id at once
 10-30 s until status is done (it then includes the song with its file paths), and use export to copy \
 the files where you need them. With then_split, the done generate job has a split_job_id: poll that one \
 for the tracks. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
-Leave lyrics empty for an instrumental.";
+Leave lyrics empty for an instrumental. You can also add your own notes to any song with \
+create_midi_track, and read what a stem plays with extract_midi.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GenerateArgs {
@@ -117,6 +118,61 @@ pub struct MixArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateMidiArgs {
+    pub song_id: String,
+    /// e.g. "synth lead".
+    pub name: String,
+    /// General MIDI program 0-127 (0 piano, 25 steel guitar, 33 bass, 48 strings, 80 square lead, 89 warm pad…).
+    #[serde(default)]
+    pub program: Option<u8>,
+    /// true: a drum kit; pitches are 36 kick, 38 snare, 42 closed hat, 46 open hat, 49 crash…
+    #[serde(default)]
+    pub drums: Option<bool>,
+    /// Each [start_beat, duration_beats, pitch, velocity]. Beat 0 is the first bar line; pitch 60 is middle C; velocity 1-127 may be left out (100).
+    pub notes: Vec<Vec<f64>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct EditMidiArgs {
+    pub song_id: String,
+    /// Name or id of the MIDI track.
+    pub track: String,
+    /// New notes, as in create_midi_track. They replace all notes, or those starting in [from_beat, to_beat).
+    #[serde(default)]
+    pub notes: Option<Vec<Vec<f64>>>,
+    #[serde(default)]
+    pub from_beat: Option<f64>,
+    #[serde(default)]
+    pub to_beat: Option<f64>,
+    /// Semitones, up or down.
+    #[serde(default)]
+    pub transpose: Option<i32>,
+    #[serde(default)]
+    pub program: Option<u8>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMidiArgs {
+    pub song_id: String,
+    /// Name or id of the MIDI track.
+    pub track: String,
+    /// Only notes starting from this beat…
+    #[serde(default)]
+    pub from_beat: Option<f64>,
+    /// …and before this one.
+    #[serde(default)]
+    pub to_beat: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct TrackArgs {
+    pub song_id: String,
+    pub track: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RetakeArgs {
     pub song_id: String,
     /// Keep the song up to this point (seconds); everything after is generated again.
@@ -129,6 +185,23 @@ pub struct RetakeArgs {
 pub struct RenameArgs {
     pub song_id: String,
     pub title: String,
+}
+
+fn notes(rows: Vec<Vec<f64>>) -> Result<Vec<Note>, String> {
+    let note = |r: Vec<f64>| match r[..] {
+        [start, duration, pitch, ref rest @ ..] if rest.len() < 2 && (0.0..128.0).contains(&pitch) => {
+            let velocity = rest.first().copied().unwrap_or(100.0).clamp(1.0, 127.0) as u8;
+            Ok(Note { start, duration, pitch: pitch as u8, velocity })
+        }
+        _ => Err(format!("bad note {r:?}: expected [start_beat, duration_beats, pitch 0-127, velocity]")),
+    };
+    rows.into_iter().map(note).collect()
+}
+
+/// A MIDI track without its notes.
+fn midi_summary(song: &Song, id: &str) -> serde_json::Value {
+    let Some(m) = song.midi.iter().find(|m| m.id == id) else { return json!(null) };
+    json!({"song_id": song.id, "id": m.id, "track": m.name, "program": m.program, "drums": m.drums, "note_count": m.notes.len(), "grid": song.grid()})
 }
 
 #[derive(Clone)]
@@ -184,6 +257,55 @@ impl StudioMcp {
         queued(self.state.submit(JobSpec::Retake { song_id: a.song_id, from_secs: a.from_secs, seed: a.seed }).await)
     }
 
+    #[tool(description = "Write down the notes of one stem of a split song (not the drums) as a new MIDI track, muted at first. Returns a job; poll get_job, then read the notes with get_midi_track.")]
+    async fn extract_midi(&self, Parameters(a): Parameters<TrackArgs>) -> String {
+        queued(self.state.submit(JobSpec::Transcribe { song_id: a.song_id, track: a.track }).await)
+    }
+
+    #[tool(description = "The notes of a MIDI track as [start_beat, duration_beats, pitch, velocity], and the song's beat grid. Long tracks: ask for a range of beats.")]
+    async fn get_midi_track(&self, Parameters(a): Parameters<GetMidiArgs>) -> String {
+        let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
+        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else {
+            return err(format!("no such MIDI track; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()));
+        };
+        let range = a.from_beat.unwrap_or(f64::NEG_INFINITY)..a.to_beat.unwrap_or(f64::INFINITY);
+        let rows: Vec<_> = m.notes.iter().filter(|n| range.contains(&n.start)).map(|n| json!([n.start, n.duration, n.pitch, n.velocity])).collect();
+        let mut out = midi_summary(&song, &m.id);
+        out["key"] = song.key().into();
+        out["beats_in_song"] = json!(song.grid().at(song.duration_secs).floor());
+        out["notes"] = rows.into();
+        out.to_string()
+    }
+
+    #[tool(description = "Compose a new MIDI track for a song: a bassline, counter-melody, pad, arpeggio, drum part… It plays in time with the song through a General MIDI synth, and the user sees and hears it live. Look at the grid and key first (list_songs, or get_midi_track of an extracted stem).")]
+    async fn create_midi_track(&self, Parameters(a): Parameters<CreateMidiArgs>) -> String {
+        let notes = match notes(a.notes) { Ok(n) => n, Err(e) => return err(e) };
+        let edit = MidiEdit { name: Some(a.name), program: a.program, drums: a.drums, notes: Some(notes), ..Default::default() };
+        match self.state.write_midi(&a.song_id, None, edit, None).await {
+            Ok((song, id)) => text(midi_summary(&song, &id)),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Change a MIDI track: rewrite all or some bars, transpose, change the instrument or name. Use set_mix for its volume.")]
+    async fn edit_midi_track(&self, Parameters(a): Parameters<EditMidiArgs>) -> String {
+        let notes = match a.notes.map(notes).transpose() { Ok(n) => n, Err(e) => return err(e) };
+        let range = (a.from_beat.is_some() || a.to_beat.is_some()).then(|| [a.from_beat.unwrap_or(f64::MIN), a.to_beat.unwrap_or(f64::MAX)]);
+        let edit = MidiEdit { name: a.name, program: a.program, notes, range, transpose: a.transpose, ..Default::default() };
+        match self.state.write_midi(&a.song_id, Some(&a.track), edit, None).await {
+            Ok((song, id)) => text(midi_summary(&song, &id)),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Remove a MIDI track (name or id) from a song.")]
+    async fn delete_midi_track(&self, Parameters(a): Parameters<TrackArgs>) -> String {
+        match self.state.delete_midi(&a.song_id, &a.track).await {
+            Ok(_) => text(json!({"deleted": a.track})),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
     #[tool(description = "Split an existing song into tracks (vocals, drums, bass, guitar, piano, other). Returns a job; poll get_job.")]
     async fn split_tracks(&self, Parameters(a): Parameters<SongArgs>) -> String {
         queued(self.state.submit(JobSpec::Split { song_id: a.song_id }).await)
@@ -192,7 +314,7 @@ impl StudioMcp {
     #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, split_job_id (after generate_music with then_split), and the song (with file paths) once known.")]
     async fn get_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
         let Some(job) = self.state.job(&a.id) else { return err("no such job") };
-        let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Retake { .. } => "retake", JobSpec::Split { .. } => "split" };
+        let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Retake { .. } => "retake", JobSpec::Transcribe { .. } => "extract_midi", JobSpec::Split { .. } => "split" };
         let mut out = json!({
             "job_id": job.id, "kind": kind,
             "status": job.status, "stage": job.stage, "progress": job.progress, "error": job.error,
@@ -203,6 +325,8 @@ impl StudioMcp {
         if let Some(id) = &job.song_id
             && let Some(song) = self.state.song(id).await
         {
+            // Notes can be thousands: get_midi_track has them.
+            let song = Song { midi: song.midi.into_iter().map(|m| MidiTrack { notes: vec![], ..m }).collect(), ..song };
             out["song"] = json!(song);
         }
         text(out)
@@ -212,7 +336,7 @@ impl StudioMcp {
     async fn list_songs(&self) -> String {
         let songs = self.state.songs.read().await;
         text(songs.iter().map(|s| json!({
-            "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(), "can_retake": s.can_retake, "beats": s.beats,
+            "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(), "can_retake": s.can_retake, "beats": s.beats, "key": s.key(), "midi": s.midi.iter().map(|m| json!({"id": m.id, "track": m.name, "note_count": m.notes.len(), "mix": m.mix})).collect::<Vec<_>>(),
             "audio": s.audio, "tracks": s.tracks.iter().map(|t| json!({"name": t.name, "path": t.path, "mix": t.mix})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>())
     }

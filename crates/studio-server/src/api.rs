@@ -5,7 +5,7 @@ use axum::{
     extract::{Path, State, WebSocketUpgrade, ws::Message},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde_json::json;
 use studio_core::*;
@@ -19,6 +19,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/songs/{id}", get(song).patch(edit_song).delete(delete_song))
         .route("/api/songs/{id}/split", post(split))
         .route("/api/songs/{id}/retake", post(retake))
+        .route("/api/songs/{id}/transcribe", post(transcribe))
+        .route("/api/songs/{id}/midi", post(add_midi))
+        .route("/api/songs/{id}/midi/{track}", patch(edit_midi).delete(delete_midi))
         .route("/api/songs/{id}/export", post(export))
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(job))
@@ -68,6 +71,22 @@ async fn delete_song(State(s): State<Shared>, Path(id): Path<String>) -> Result<
 
 async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
     s.submit(JobSpec::Split { song_id: id }).await.map(Json).map_err(bad)
+}
+
+async fn transcribe(State(s): State<Shared>, Path(id): Path<String>, Json(r): Json<TranscribeRequest>) -> Result<Json<Job>, ApiError> {
+    s.submit(JobSpec::Transcribe { song_id: id, track: r.track }).await.map(Json).map_err(bad)
+}
+
+async fn add_midi(State(s): State<Shared>, Path(id): Path<String>, Json(e): Json<MidiEdit>) -> Result<Json<Song>, ApiError> {
+    s.write_midi(&id, None, e, None).await.map(|(song, _)| Json(song)).map_err(bad)
+}
+
+async fn edit_midi(State(s): State<Shared>, Path((id, track)): Path<(String, String)>, Json(e): Json<MidiEdit>) -> Result<Json<Song>, ApiError> {
+    s.write_midi(&id, Some(&track), e, None).await.map(|(song, _)| Json(song)).map_err(bad)
+}
+
+async fn delete_midi(State(s): State<Shared>, Path((id, track)): Path<(String, String)>) -> Result<Json<Song>, ApiError> {
+    s.delete_midi(&id, &track).await.map(Json).map_err(bad)
 }
 
 async fn retake(State(s): State<Shared>, Path(id): Path<String>, Json(r): Json<RetakeRequest>) -> Result<Json<Job>, ApiError> {

@@ -29,6 +29,11 @@ pub fn logs_dir() -> PathBuf {
     data_dir().join("logs")
 }
 
+/// `.sf2` files for the built-in synth.
+pub fn soundfonts_dir() -> PathBuf {
+    data_dir().join("soundfonts")
+}
+
 /// Weights of the separation model.
 pub fn separator_models_dir() -> PathBuf {
     data_dir().join("models").join("separator")

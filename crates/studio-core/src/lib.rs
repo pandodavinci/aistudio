@@ -61,6 +61,8 @@ pub enum JobSpec {
     Import(ImportRequest),
     /// A new song: `song_id` up to `from_secs`, newly generated after.
     Retake { song_id: String, from_secs: f64, #[serde(default)] seed: Option<i64> },
+    /// Write down the notes of one stem as a new MIDI track.
+    Transcribe { song_id: String, track: String },
     /// Separate an existing song into tracks.
     Split { song_id: String },
 }
@@ -98,6 +100,13 @@ pub struct RetakeOf {
     pub song_id: String,
     /// The same as that song up to here.
     pub from_secs: f64,
+}
+
+/// Body of `POST /api/songs/{id}/transcribe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscribeRequest {
+    /// A stem, not the drums.
+    pub track: String,
 }
 
 /// Body of `POST /api/songs/{id}/retake`.
@@ -186,6 +195,62 @@ pub fn mix_gains(mix: &[TrackMix]) -> Vec<[f32; 2]> {
         .collect()
 }
 
+/// One note, in beats of the song's grid (`Song::grid`): 0 is the first bar line, before it is negative.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub start: f64,
+    pub duration: f64,
+    /// 60 = middle C.
+    pub pitch: u8,
+    /// 1-127.
+    pub velocity: u8,
+}
+
+/// Notes played by the built-in synth. The server renders them to `path`, so everything else
+/// (player, mixer, export) treats them like any other track.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MidiTrack {
+    pub id: String,
+    /// Unique within the song, stems included.
+    pub name: String,
+    /// General MIDI program, 0-127. Ignored for drums.
+    pub program: u8,
+    /// Pitches are drums of the General MIDI kit (36 kick, 38 snare, 42 hat…).
+    #[serde(default)]
+    pub drums: bool,
+    pub notes: Vec<Note>,
+    /// The rendered WAV, as long as the song. A new file after every change.
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mix: TrackMix,
+}
+
+/// Body of `POST /api/songs/{id}/midi` (name, program and notes; the rest is optional) and of
+/// `PATCH /api/songs/{id}/midi/{track}` (what to change).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MidiEdit {
+    pub name: Option<String>,
+    pub program: Option<u8>,
+    pub drums: Option<bool>,
+    pub notes: Option<Vec<Note>>,
+    /// With `notes`: replace only the notes that start in this range of beats, [from, to).
+    pub range: Option<[f64; 2]>,
+    /// Semitones.
+    pub transpose: Option<i32>,
+}
+
+/// Name of the whole, unsplit audio among a song's layers.
+pub const AUDIO_LAYER: &str = "audio";
+
+/// Something the mixer plays: a stem, a MIDI track, or the whole audio of an unsplit song.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub path: PathBuf,
+    pub mix: TrackMix,
+}
+
 /// Change a song (`PATCH /api/songs/{id}`). Absent fields stay as they are.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SongEdit {
@@ -218,6 +283,12 @@ pub struct Song {
     /// The full mix: 48 kHz stereo 16-bit WAV.
     pub audio: PathBuf,
     pub duration_secs: f64,
+    /// Notes added by an agent, or taken from a stem.
+    #[serde(default)]
+    pub midi: Vec<MidiTrack>,
+    /// The mix of `audio` next to MIDI tracks, while the song is not split.
+    #[serde(default)]
+    pub audio_mix: TrackMix,
     /// Empty until split. Same length and rate as `audio`.
     #[serde(default)]
     pub tracks: Vec<Track>,
@@ -237,9 +308,45 @@ impl Song {
         !self.tracks.is_empty()
     }
 
-    /// The user changed the mix, so it differs from `audio`.
+    /// What the mixer plays, in order: the stems (or the whole audio), then the MIDI tracks.
+    pub fn layers(&self) -> Vec<Layer> {
+        let mut out: Vec<Layer> =
+            self.tracks.iter().map(|t| Layer { name: t.name.clone(), path: t.path.clone(), mix: t.mix }).collect();
+        if out.is_empty() {
+            out.push(Layer { name: AUDIO_LAYER.into(), path: self.audio.clone(), mix: self.audio_mix });
+        }
+        out.extend(self.midi.iter().map(|m| Layer { name: m.name.clone(), path: m.path.clone(), mix: m.mix }));
+        out
+    }
+
+    /// The mix of the layer called `name`.
+    pub fn mix_mut(&mut self, name: &str) -> Option<&mut TrackMix> {
+        if name == AUDIO_LAYER && self.tracks.is_empty() {
+            return Some(&mut self.audio_mix);
+        }
+        let stems = self.tracks.iter_mut().map(|t| (&t.name, &mut t.mix));
+        stems.chain(self.midi.iter_mut().map(|m| (&m.name, &mut m.mix))).find(|(n, _)| *n == name).map(|(_, m)| m)
+    }
+
+    /// The mix differs from `audio`: faders were moved, or a MIDI track is heard.
     pub fn is_mixed(&self) -> bool {
-        self.tracks.iter().any(|t| t.mix != TrackMix::default())
+        let layers = self.layers();
+        let stems = layers.len() - self.midi.len();
+        layers[..stems].iter().any(|l| l.mix != TrackMix::default())
+            || mix_gains(&layers.iter().map(|l| l.mix).collect::<Vec<_>>())[stems..].iter().any(|g| *g != [0.0, 0.0])
+    }
+
+    /// The key the model planned, e.g. "F minor".
+    pub fn key(&self) -> Option<&str> {
+        match &self.source {
+            SongSource::Generated { plan, .. } => plan["keyscale"].as_str(),
+            SongSource::Imported { .. } => None,
+        }
+    }
+
+    /// The beat grid notes are placed on: the measured one, or plain 120 BPM.
+    pub fn grid(&self) -> Beats {
+        self.beats.unwrap_or(Beats { bpm: 120.0, first: 0.0, per_bar: 4 })
     }
 }
 

@@ -20,6 +20,7 @@ pub enum Ask {
     Generate,
     Retake,
     Import,
+    Transcribe,
     /// Of this song.
     Split(String),
 }
@@ -132,6 +133,17 @@ pub fn edit_song(inbox: &Arc<Inbox>, id: &str, edit: SongEdit, what: &'static st
     let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
     std::thread::spawn(move || if let Err(e) = send::<Song>("PATCH", &path, &serde_json::to_value(edit).unwrap(), 10) {
         inbox.push(Msg::EditFailed(format!("{what} failed: {e}")));
+    });
+}
+pub fn transcribe(inbox: &Arc<Inbox>, song_id: &str, track: &str) {
+    post(inbox, format!("/api/songs/{song_id}/transcribe"), TranscribeRequest { track: track.into() }, 10, |r| Msg::Asked(Ask::Transcribe, r));
+}
+/// Change (Some) or delete (None) a MIDI track.
+pub fn change_midi(inbox: &Arc<Inbox>, song_id: &str, id: &str, edit: Option<MidiEdit>) {
+    let (inbox, path) = (inbox.clone(), format!("/api/songs/{song_id}/midi/{id}"));
+    std::thread::spawn(move || {
+        let (method, body) = match edit { Some(e) => ("PATCH", serde_json::to_value(e).unwrap()), None => ("DELETE", serde_json::Value::Null) };
+        if let Err(e) = send::<Song>(method, &path, &body, 60) { inbox.push(Msg::EditFailed(format!("changing the MIDI track failed: {e}"))); }
     });
 }
 pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
