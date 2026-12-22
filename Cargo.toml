@@ -21,3 +21,11 @@ hound = "3"
 directories = "6"
 # Rune is pre-release: one pinned `dev` revision for every Rune crate. Bump on purpose.
 rune = { git = "https://github.com/anomalyco/rune", rev = "e6d03e395f578aa3ee6542eb86e49da08e25012e" }
+
+# Debug builds: no debugger data for dependencies and only line numbers (for backtraces) for our
+# crates. With full data `target/debug` grew to 18 GB.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

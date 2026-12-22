@@ -82,7 +82,7 @@ idle unload, cancel, crash recovery, `cargo test` suite.
 - **Retake from the playhead** to the end, as a new song ("take 2").
 - **MIDI tracks:** composed by an agent over MCP, or written down from a stem ("→ MIDI"). Rendered by the
   server to a WAV, so they mix and export like stems.
-- *Left:* editing notes by hand in the GUI; replacing a middle section (the model can't; it would take a splice).
+- *Left:* replacing a middle section (the model can't; it would take a splice).
 
 ### 4. Loop and game use (built 2026-12-22)
 - A/B loop that snaps to beats; seamless-loop export.
@@ -90,17 +90,33 @@ idle unload, cancel, crash recovery, `cargo test` suite.
 ### 5. MIDI and DAW export (built 2026-12-22)
 - Stems on the bar grid, `.mid` per MIDI track, BPM and key in the file names.
 
-### 6. Sharing it
-- A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
-- Done: `studio mcp`, a stdio MCP server that starts studiod on demand.
-- Bundle a SoundFont (GeneralUser GS allows it) so MIDI works out of the box.
-- Settings; design pass.
+### 6. NEXT: edit notes and drums in the app
+- **Note editor:** open a MIDI track large; add, move, stretch and delete notes, set how hard they are played,
+  snap to the grid, undo. Changes are heard after a moment (the server renders the track again).
+- **Drum machine:** the same track type shown as a step grid (kick, snare, hats… by 16 steps per bar), with
+  "new drum track" and copying a bar.
+- **New MIDI track** from the app, not only from an agent or a stem.
 
-### 7. Later
+### 7. Drums to MIDI
+- Find the hits on the drum stem and sort them into kick, snare and hi-hat, into the same step grid. Test the
+  accuracy first on known patterns; toms and cymbals are less certain.
+
+### 8. Better sounds
+- Pick a SoundFont and a drum kit; bundle one so MIDI works out of the box (GeneralUser GS allows it).
 - Track effects (EQ, reverb, delay): must sound the same in playback and export.
+
+### 9. Disk space
+- Stems as FLAC: a split 4-minute song takes ~320 MB as WAV, roughly half as FLAC.
+- Show what models take, with a "Remove model" action.
+
+### 10. Sharing it
+- A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
+- Settings; design pass. (Done: `studio mcp`, which starts studiod on demand.)
+
+### Later
 - More models: ACE-Step 1.5 "add a layer", per-track regenerate, better separation (BS-RoFormer). Same pinned
-  `torch` in every worker, lazy installs, a "Remove model" action.
+  `torch` in every worker, lazy installs.
 - Lyrics writer (over MCP the agent writes them already); tags and search.
 
 ### Not planned
-VST/AU/CLAP hosting and a full piano-roll editor: existing DAWs do both well.
+VST/AU/CLAP hosting, and competing with a DAW's piano roll (automation, controllers, scores): `.mid` export covers it.

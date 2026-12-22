@@ -97,4 +97,5 @@ Read this first when resuming. Update it and commit after every finished piece.
 - Songs made before today can't be retaken (their checkpoints were not kept).
 
 ## Next action
-- The user listens: mixer, loops, MIDI sound, a DAW import. Then ROADMAP step 6 (Windows, SoundFont bundle).
+- ROADMAP step 6: the note editor and drum grid (user request).
+- Disk: `target/debug` had grown to 18 GB; the dev profile now keeps no debugger data for dependencies (2.5 GB).
