@@ -13,7 +13,8 @@ pub struct Shared {
     pub playing: AtomicBool,
     /// Length in source frames.
     pub len: AtomicU64,
-    gains: [AtomicU32; MAX_TRACKS],
+    /// [left, right] per track.
+    gains: [[AtomicU32; 2]; MAX_TRACKS],
     tracks: Mutex<Vec<Arc<Vec<i16>>>>,
 }
 
@@ -41,7 +42,7 @@ impl Audio {
             pos: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(false),
             len: AtomicU64::new(0),
-            gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(Vec::new()),
         });
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -64,7 +65,9 @@ impl Audio {
         self.sh.len.store(len, Relaxed);
         if keep_pos { self.seek_secs(self.sh.pos_secs()); } else { self.seek_secs(0.0); }
     }
-    pub fn set_gain(&self, i: usize, g: f32) { if i < MAX_TRACKS { self.sh.gains[i].store(g.to_bits(), Relaxed); } }
+    pub fn set_gain(&self, i: usize, g: [f32; 2]) {
+        if i < MAX_TRACKS { for (a, g) in self.sh.gains[i].iter().zip(g) { a.store(g.to_bits(), Relaxed); } }
+    }
     pub fn seek_secs(&self, s: f64) {
         let max = self.sh.len.load(Relaxed) as f64;
         self.sh.pos.store((s * SRC_RATE).clamp(0.0, max).to_bits(), Relaxed);
@@ -104,7 +107,8 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
         let guard = sh.tracks.try_lock().ok();
         let playing = sh.playing.load(Relaxed);
         let (Some(tracks), true) = (guard, playing) else { out.fill(silent); return; };
-        let gains: [f32; MAX_TRACKS] = std::array::from_fn(|i| f32::from_bits(sh.gains[i].load(Relaxed)) / 32768.0);
+        let gains: [[f32; 2]; MAX_TRACKS] =
+            std::array::from_fn(|i| std::array::from_fn(|c| f32::from_bits(sh.gains[i][c].load(Relaxed)) / 32768.0));
         let len = sh.len.load(Relaxed) as f64;
         let from = sh.pos.load(Relaxed);
         let (mut pos, mut ended) = (f64::from_bits(from), false);
@@ -115,12 +119,12 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
                 let f = (pos - i as f64) as f32;
                 for (t, tr) in tracks.iter().enumerate() {
                     let g = gains[t];
-                    if g == 0.0 { continue; }
+                    if g == [0.0, 0.0] { continue; }
                     let n = tr.len() / 2;
                     if i + 1 >= n { continue; }
                     let at = |j: usize| tr[j] as f32;
-                    l += g * (at(2 * i) * (1.0 - f) + at(2 * i + 2) * f);
-                    r += g * (at(2 * i + 1) * (1.0 - f) + at(2 * i + 3) * f);
+                    l += g[0] * (at(2 * i) * (1.0 - f) + at(2 * i + 2) * f);
+                    r += g[1] * (at(2 * i + 1) * (1.0 - f) + at(2 * i + 3) * f);
                 }
                 pos += step;
             } else {
@@ -145,7 +149,7 @@ mod tests {
             pos: AtomicU64::new(0f64.to_bits()),
             playing: AtomicBool::new(true),
             len: AtomicU64::new(len),
-            gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            gains: std::array::from_fn(|_| [1f32, 1.0].map(|g| AtomicU32::new(g.to_bits()))),
             tracks: Mutex::new(vec![Arc::new(vec![16384i16; 2 * len as usize])]),
         })
     }

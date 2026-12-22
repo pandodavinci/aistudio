@@ -12,17 +12,19 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | GET | `/api/health` | → `{"ok":true}` |
 | GET | `/api/songs` | → `[Song]` newest first |
 | GET | `/api/songs/{id}` | → `Song` |
+| PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo"}}}` → `Song`. A given track's mix is replaced whole |
+| DELETE | `/api/songs/{id}` | → `{"deleted": id}`. Files too, for good. 409 while it is being split |
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued). `then_split: true` chains a split |
 | POST | `/api/import` | `{"path": "/abs/file.flac", "split": true}` → `Job` (queued) |
 | POST | `/api/songs/{id}/split` | → `Job` (queued). 404 if there is no such song; 409 if it is already split, or a split is queued/running |
-| POST | `/api/songs/{id}/export` | `ExportRequest` `{"dest_dir", "format": "flac"\|"mp3"\|"wav", "mix": true, "tracks": [..]\|null, "name"?}` → `{"written": [paths]}`. Runs at once (CPU, not queued), a few seconds |
+| POST | `/api/songs/{id}/export` | `ExportRequest` `{"dest_dir", "format": "flac"\|"mp3"\|"wav", "mix": true, "original": false, "tracks": [..]\|null, "name"?}` → `{"written": [paths]}`. The full mix is the one set in the mixer, or `Song.audio` with `original`. Runs at once (CPU, not queued), a few seconds |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |
 | POST | `/api/jobs/{id}/cancel` | → `Job`. Any kind of job. Returns at once; a running job becomes `cancelled` when it has stopped (seconds). 404 if there is no such job |
 | GET | `/api/music-models` | → `[ModelInfo]` (picker; first available = default). `GenerateRequest.model` picks one |
 | GET | `/api/models` | → `{"state": "unloaded"\|"loading"\|"ready"}` (the music model) |
 | POST | `/api/models/unload` | → `{"state": "unloaded"}`. 409 while a job is running |
-| GET (WebSocket) | `/api/events` | server → client text frames, each one `Event` as JSON: `job`, `song` (added or changed, full song), `models` |
+| GET (WebSocket) | `/api/events` | server → client text frames, each one `Event` as JSON: `job`, `song` (added or changed, full song), `song_deleted`, `models` |
 | POST | `/mcp` | MCP streamable HTTP |
 
 `Job.song_id`: set from the start for a split job (so a client can show "Splitting… 42%" on that

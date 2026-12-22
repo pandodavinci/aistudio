@@ -159,7 +159,7 @@ async fn events_are_ordered_and_nothing_follows_the_end() {
                 last = Some(j);
             }
             Event::Models { state } => models.push(state),
-            Event::Song(_) => {}
+            Event::Song(_) | Event::SongDeleted { .. } => {}
         }
     }
     assert!(progress.len() > 90, "{}", progress.len()); // whole percents only, so rounding merges a few
@@ -297,7 +297,7 @@ async fn exports_every_format() {
     let source = std::fs::read(&state.song(&id).await.unwrap().audio).unwrap();
     let dest_dir = temp_dir();
     for format in ExportFormat::ALL {
-        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, tracks: None, name: None };
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, name: None };
         let written = state.export(&id, req).await.unwrap().written;
         assert_eq!(written, [dest_dir.join(format!("dark-synthwave.{}", format.ext()))]);
         // ffmpeg is needed for imports anyway, but don't fail a machine without it.
@@ -310,7 +310,7 @@ async fn exports_every_format() {
             assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
         }
     }
-    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, tracks: Some(vec!["drums".into()]), name: None };
+    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), name: None };
     assert!(state.export(&id, bad).await.unwrap_err().to_string().contains("split it first"));
     std::fs::remove_dir_all(dest_dir).unwrap();
 }
@@ -327,7 +327,7 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         source: SongSource::Imported { file_name: "s.flac".into() },
         audio: dir.join("audio.wav"),
         duration_secs: 0.5,
-        tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4 }],
+        tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4, mix: Default::default() }],
         created_at: 1,
     };
     (dir, song)
@@ -382,4 +382,99 @@ fn migrates_the_first_layout() {
     assert!(songs[0].audio.is_file() && songs[0].tracks[0].path.is_file());
     assert!(!root.join("generations").exists() && root.join("legacy").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A server whose library is one split song (audio.wav, stems drums and bass), under a new id.
+async fn with_split_song() -> (Shared, Arc<Fake>, String) {
+    let id = new_id();
+    let (dir, mut song) = split_song(data_dir());
+    write_wav(&dir.join("stems/bass.wav"));
+    let to = data_dir().join("songs").join(&id);
+    std::fs::rename(&dir, &to).unwrap();
+    song.id = id.clone();
+    song.audio = to.join("audio.wav");
+    song.tracks = ["drums", "bass"].map(|n| Track { name: n.into(), path: to.join(format!("stems/{n}.wav")), peak: 0.4, mix: Default::default() }).into();
+    write_song(&to, &song).unwrap();
+    let (state, fake) = server();
+    (state, fake, id)
+}
+
+/// The tests that make `songs/s1` on the way must not do it at the same time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn samples(path: &Path) -> Vec<i16> {
+    hound::WavReader::open(path).unwrap().into_samples::<i16>().map(Result::unwrap).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mix_is_saved_and_exported_as_heard() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let url = format!("/api/songs/{id}");
+    let dest_dir = temp_dir();
+    let export = async |original| {
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec![]), name: None };
+        state.export(&id, req).await.map(|r| samples(&r.written[0]))
+    };
+    let original = samples(&state.song(&id).await.unwrap().audio);
+    assert_eq!(export(false).await.unwrap(), original, "an untouched mix is the original");
+
+    // Drums hard left at half volume, bass muted. Out-of-range values are clamped.
+    let mix = r#"{"mix": {"drums": {"volume": 0.5, "pan": -3}, "bass": {"mute": true}}}"#;
+    let (code, song) = http(&state, "PATCH", &url, mix).await;
+    assert_eq!((code, &song["tracks"][0]["mix"]["pan"]), (StatusCode::OK, &serde_json::json!(-1.0)));
+    let expected: Vec<i16> = original.iter().enumerate().map(|(i, s)| if i % 2 == 0 { (*s as f32 * 0.5).round() as i16 } else { 0 }).collect();
+    assert_eq!(export(false).await.unwrap(), expected);
+    assert_eq!(export(true).await.unwrap(), original);
+    // It survives a restart.
+    let again = load_songs(&data_dir().join("songs")).into_iter().find(|s| s.id == id).unwrap();
+    assert!(again.tracks[1].mix.mute && again.tracks[0].mix.volume == 0.5);
+
+    // One field at a time, as over MCP; two full-scale copies clip instead of wrapping around.
+    state.edit_track_mix(&id, "bass", |m| m.mute = false).await.unwrap();
+    assert_eq!(state.song(&id).await.unwrap().tracks[0].mix.volume, 0.5);
+    state.edit_track_mix(&id, "drums", |m| *m = TrackMix { volume: 9.0, ..Default::default() }).await.unwrap();
+    state.edit_track_mix(&id, "bass", |m| m.volume = 9.0).await.unwrap();
+    let loud = export(false).await.unwrap();
+    assert!(loud.iter().zip(&original).all(|(l, o)| *l == (*o as f32 * 3.0).round() as i16));
+
+    for t in ["drums", "bass"] {
+        state.edit_track_mix(&id, t, |m| m.mute = true).await.unwrap();
+    }
+    assert!(export(false).await.unwrap_err().to_string().contains("nothing to hear"));
+    assert_eq!(http(&state, "PATCH", &url, r#"{"mix": {"kazoo": {}}}"#).await.0, StatusCode::BAD_REQUEST);
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renames_and_deletes_songs() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, fake, id) = with_split_song().await;
+    let url = format!("/api/songs/{id}");
+    assert_eq!(http(&state, "PATCH", &url, r#"{"title": "  New name "}"#).await.1["title"], "New name");
+    assert_eq!(http(&state, "PATCH", &url, r#"{"title": " "}"#).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(http(&state, "PATCH", "/api/songs/nope", "{}").await.0, StatusCode::NOT_FOUND);
+
+    // Not while it is being split. (An unsplit song; a generation in front keeps the split queued.)
+    fake.finish.store(true, SeqCst);
+    let unsplit = finished(&state, &state.submit(generate("x")).await.unwrap().id).await.song_id.unwrap();
+    fake.finish.store(false, SeqCst);
+    let blocker = state.submit(generate("blocker")).await.unwrap();
+    until("the blocker to run", || fake.generating.load(SeqCst)).await;
+    let split = state.submit(JobSpec::Split { song_id: unsplit.clone() }).await.unwrap();
+    assert_eq!(http(&state, "DELETE", &format!("/api/songs/{unsplit}"), "").await.0, StatusCode::CONFLICT);
+    state.cancel(&split.id).unwrap();
+    state.cancel(&blocker.id).unwrap();
+
+    let mut events = state.events.subscribe();
+    let dir = data_dir().join("songs").join(&id);
+    assert!(dir.is_dir());
+    assert_eq!(http(&state, "DELETE", &url, "").await.0, StatusCode::OK);
+    assert!(!dir.exists() && !data_dir().join(format!("deleted-{id}")).exists());
+    assert_eq!(http(&state, "DELETE", &url, "").await.0, StatusCode::NOT_FOUND);
+    let mut told = false;
+    while let Ok(ev) = events.try_recv() {
+        told |= matches!(ev, Event::SongDeleted { id: gone } if gone == id);
+    }
+    assert!(told);
 }

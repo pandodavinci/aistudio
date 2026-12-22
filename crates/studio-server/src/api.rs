@@ -16,7 +16,7 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/health", get(|| async { Json(json!({"ok": true})) }))
         .route("/api/songs", get(songs))
-        .route("/api/songs/{id}", get(song))
+        .route("/api/songs/{id}", get(song).patch(edit_song).delete(delete_song))
         .route("/api/songs/{id}/split", post(split))
         .route("/api/songs/{id}/export", post(export))
         .route("/api/jobs", get(jobs))
@@ -55,6 +55,14 @@ async fn songs(State(s): State<Shared>) -> Json<Vec<Song>> {
 
 async fn song(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Song>, ApiError> {
     s.song(&id).await.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such song".into()))
+}
+
+async fn edit_song(State(s): State<Shared>, Path(id): Path<String>, Json(edit): Json<SongEdit>) -> Result<Json<Song>, ApiError> {
+    s.edit_song(&id, edit).await.map(Json).map_err(bad)
+}
+
+async fn delete_song(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
+    s.delete_song(&id).await.map(|_| Json(json!({"deleted": id}))).map_err(bad)
 }
 
 async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {

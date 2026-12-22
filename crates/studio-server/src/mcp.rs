@@ -84,9 +84,36 @@ pub struct ExportArgs {
     /// Include the full mix. Default: true when `tracks` is omitted, false when it is given.
     #[serde(default)]
     pub mix: Option<bool>,
+    /// Export the untouched original instead of the mix set with set_mix. Default false.
+    #[serde(default)]
+    pub original: bool,
     /// Base file name without extension. Defaults to a slug of the title.
     #[serde(default)]
     pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MixArgs {
+    pub song_id: String,
+    /// Track name, e.g. "vocals", "drums", "bass".
+    pub track: String,
+    /// 0.0 (silent) to 1.5; 1.0 = unchanged.
+    #[serde(default)]
+    pub volume: Option<f32>,
+    /// -1.0 (left) to 1.0 (right); 0 = centre.
+    #[serde(default)]
+    pub pan: Option<f32>,
+    #[serde(default)]
+    pub mute: Option<bool>,
+    /// While any track is solo, only solo tracks are heard.
+    #[serde(default)]
+    pub solo: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct RenameArgs {
+    pub song_id: String,
+    pub title: String,
 }
 
 #[derive(Clone)]
@@ -166,7 +193,7 @@ impl StudioMcp {
         let songs = self.state.songs.read().await;
         text(songs.iter().map(|s| json!({
             "id": s.id, "title": s.title, "duration_secs": s.duration_secs, "split": s.is_split(),
-            "audio": s.audio, "tracks": s.tracks.iter().map(|t| json!({"name": t.name, "path": t.path})).collect::<Vec<_>>(),
+            "audio": s.audio, "tracks": s.tracks.iter().map(|t| json!({"name": t.name, "path": t.path, "mix": t.mix})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>())
     }
 
@@ -187,11 +214,42 @@ impl StudioMcp {
             dest_dir: PathBuf::from(a.dest_dir),
             format,
             mix: a.mix.unwrap_or(a.tracks.is_none()),
+            original: a.original,
             tracks: a.tracks,
             name: a.name,
         };
         match self.state.export(&a.song_id, req).await {
             Ok(r) => text(r),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Set how one track of a split song sounds in its mix: volume, pan, mute, solo. Only the given fields change. The user sees and hears it live; export writes this mix. Returns every track's mix.")]
+    async fn set_mix(&self, Parameters(a): Parameters<MixArgs>) -> String {
+        let change = |m: &mut TrackMix| {
+            m.volume = a.volume.unwrap_or(m.volume);
+            m.pan = a.pan.unwrap_or(m.pan);
+            m.mute = a.mute.unwrap_or(m.mute);
+            m.solo = a.solo.unwrap_or(m.solo);
+        };
+        match self.state.edit_track_mix(&a.song_id, &a.track, change).await {
+            Ok(s) => text(s.tracks.iter().map(|t| json!({"name": t.name, "mix": t.mix})).collect::<Vec<_>>()),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Rename a song.")]
+    async fn rename_song(&self, Parameters(a): Parameters<RenameArgs>) -> String {
+        match self.state.edit_song(&a.song_id, SongEdit { title: Some(a.title), mix: None }).await {
+            Ok(s) => text(json!({"song_id": s.id, "title": s.title})),
+            Err(e) => err(format!("{e:#}")),
+        }
+    }
+
+    #[tool(description = "Cancel a queued or running job. It stops within seconds; get_job then says cancelled.")]
+    async fn cancel_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
+        match self.state.cancel(&a.id) {
+            Ok(j) => text(json!({"job_id": j.id, "status": j.status})),
             Err(e) => err(format!("{e:#}")),
         }
     }

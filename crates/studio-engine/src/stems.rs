@@ -151,6 +151,7 @@ async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: 
             name: s["name"].as_str().unwrap_or("").to_string(),
             path: PathBuf::from(s["path"].as_str().unwrap_or("")),
             peak: s["peak"].as_f64().unwrap_or(0.0) as f32,
+            mix: Default::default(),
         })
         .collect();
     Ok(Separated {

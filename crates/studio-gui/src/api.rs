@@ -8,6 +8,8 @@ use std::time::Duration;
 pub fn base() -> &'static str {
     static BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     BASE.get_or_init(|| {
+        // Unit tests must never reach the user's running server: nothing listens on port 1.
+        if cfg!(test) { return "http://127.0.0.1:1".into(); }
         let port = std::env::var("STUDIO_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(studio_core::DEFAULT_PORT);
         format!("http://127.0.0.1:{port}")
     })
@@ -43,6 +45,10 @@ pub enum Msg {
     Asked(Ask, Result<Job, String>),
     /// The server's answer to cancelling this job. The job's events say when it has stopped.
     CancelAsked(String, Result<Job, String>),
+    /// Time to save the mix the user changed.
+    SaveMix,
+    /// Renaming, saving the mix or deleting did not work ("rename failed: …"). Success comes as an event.
+    EditFailed(String),
     /// Export of this song finished: written files, or the error.
     Exported(String, Result<ExportResult, String>),
 }
@@ -71,31 +77,39 @@ fn get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
         .body_mut().read_json::<T>().map_err(|e| e.to_string())
 }
 
-/// POST on its own thread; `done` turns the answer (or the server's error text) into a message.
+/// Send `method` (POST, PATCH or DELETE) and wait: the answer, or the server's error text.
+fn send<T: serde::de::DeserializeOwned>(method: &str, path: &str, body: &serde_json::Value, timeout_secs: u64) -> Result<T, String> {
+    crate::log!("{method} {path} {body}");
+    let (agent, url) = (agent(timeout_secs), format!("{}{path}", base()));
+    let res = match method {
+        "PATCH" => agent.patch(url).send_json(body),
+        "DELETE" => agent.delete(url).call(),
+        _ => agent.post(url).send_json(body),
+    };
+    match res {
+        Ok(mut r) => {
+            let status = r.status().as_u16();
+            let text = r.body_mut().read_to_string().unwrap_or_default();
+            crate::log!("{method} {path} -> {status} {text}");
+            if status < 300 {
+                serde_json::from_str::<T>(&text).map_err(|e| e.to_string())
+            } else {
+                Err(serde_json::from_str::<serde_json::Value>(&text).ok()
+                    .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text))
+            }
+        }
+        Err(e) => { crate::log!("{method} {path} -> error {e}"); Err(e.to_string()) }
+    }
+}
+
+/// POST on its own thread; `done` turns the result into a message.
 fn post<T: serde::de::DeserializeOwned>(
     inbox: &Arc<Inbox>, path: String, body: impl serde::Serialize, timeout_secs: u64,
     done: impl FnOnce(Result<T, String>) -> Msg + Send + 'static,
 ) {
     let inbox = inbox.clone();
     let body = serde_json::to_value(body).unwrap();
-    std::thread::spawn(move || {
-        crate::log!("POST {path} {body}");
-        let res = match agent(timeout_secs).post(format!("{}{path}", base())).send_json(&body) {
-            Ok(mut r) => {
-                let status = r.status().as_u16();
-                let text = r.body_mut().read_to_string().unwrap_or_default();
-                crate::log!("POST {path} -> {status} {text}");
-                if status < 300 {
-                    serde_json::from_str::<T>(&text).map_err(|e| e.to_string())
-                } else {
-                    Err(serde_json::from_str::<serde_json::Value>(&text).ok()
-                        .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text))
-                }
-            }
-            Err(e) => { crate::log!("POST {path} -> error {e}"); Err(e.to_string()) }
-        };
-        inbox.push(done(res));
-    });
+    std::thread::spawn(move || inbox.push(done(send("POST", &path, &body, timeout_secs))));
 }
 
 pub fn import_path(inbox: &Arc<Inbox>, p: &std::path::Path, split: bool) {
@@ -112,10 +126,29 @@ pub fn cancel(inbox: &Arc<Inbox>, job_id: &str) {
     let id = job_id.to_string();
     post(inbox, format!("/api/jobs/{job_id}/cancel"), serde_json::json!({}), 10, |r| Msg::CancelAsked(id, r));
 }
-/// Export runs synchronously on the server (a few seconds per minute of audio): long timeout.
-pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: &ExportRequest) {
-    let id = song_id.to_string();
-    post(inbox, format!("/api/songs/{song_id}/export"), req, 600, |r| Msg::Exported(id, r));
+/// Rename and/or save the mix. `what` names it in the error.
+pub fn edit_song(inbox: &Arc<Inbox>, id: &str, edit: SongEdit, what: &'static str) {
+    let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
+    std::thread::spawn(move || if let Err(e) = send::<Song>("PATCH", &path, &serde_json::to_value(edit).unwrap(), 10) {
+        inbox.push(Msg::EditFailed(format!("{what} failed: {e}")));
+    });
+}
+pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
+    let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
+    std::thread::spawn(move || if let Err(e) = send::<serde_json::Value>("DELETE", &path, &serde_json::Value::Null, 30) {
+        inbox.push(Msg::EditFailed(format!("delete failed: {e}")));
+    });
+}
+/// Save the mix, then export it. Export runs synchronously on the server (a few seconds per
+/// minute of audio): long timeout.
+pub fn export(inbox: &Arc<Inbox>, song_id: &str, mix: SongEdit, req: &ExportRequest) {
+    let (inbox, id) = (inbox.clone(), song_id.to_string());
+    let (mix, req) = (serde_json::to_value(mix).unwrap(), serde_json::to_value(req).unwrap());
+    std::thread::spawn(move || {
+        let res = send::<Song>("PATCH", &format!("/api/songs/{id}"), &mix, 10)
+            .and_then(|_| send("POST", &format!("/api/songs/{id}/export"), &req, 600));
+        inbox.push(Msg::Exported(id, res));
+    });
 }
 /// Slow (up to ~15 s): the server answers once the GPU is free.
 pub fn unload(inbox: &Arc<Inbox>) {

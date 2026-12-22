@@ -67,6 +67,8 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `get_job` | status, progress, and the song with its file paths |
 | `list_songs` | library |
 | `export` | write a song's mix and/or chosen tracks as FLAC (default), MP3 or WAV into a folder, e.g. a game's `assets/music/` |
+| `set_mix` | one track's volume, pan, mute, solo; live in the GUI |
+| `rename_song`, `cancel_job` | as named (deleting is left to the user, in the GUI) |
 | `unload_models` | free the GPU now |
 
 Long jobs return at once with an id; the caller polls `get_job`. Register it from any project with:
@@ -116,6 +118,13 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
   are killed, and the next generation starts a new one. `MusicBackend::state` never caches "loaded".
 - **Jobs are updated synchronously** (sync lock, event sent under it): events come in order and
   nothing changes a finished job.
+
+## The mix
+
+Each track's `TrackMix` is stored in `song.json`. `studio_core::mix_gains` turns it into left/right gains for
+both the player and `encode_mix`, so an export sounds like playback: anything that changes the sound must
+go through shared code. The GUI applies a change at once and saves at most every 0.4 s; an untouched mix
+exports the original file, not the sum of the stems.
 
 ## Export
 

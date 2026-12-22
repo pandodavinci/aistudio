@@ -109,6 +109,8 @@ Where: `mcp.rs`.
 | Split button in place, becomes "Splitting… N%"; lanes appear by themselves when done | `view.rs`; `main.rs` `on_song_event` | ✅ autotest `split` |
 | Playback: stems mix when split, "Original" A/B toggle, bottom player bar (play/pause, to start, time, seek bar), Space toggles (not in a text field, no key repeat) | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); Space in `cargo test` |
 | Cancel button next to every running or queued job: status line (generate), song view (split), import box (import, with its progress) | `view.rs` `cancel_btn`; `main.rs` `cancel_job` | ✅ clicked headlessly against a live server; `cargo test` |
+| Saved mix: volume, pan, mute, solo per track; "Reset mix"; export writes "Your mix" | `main.rs` `change_mix`; `encode.rs` `encode_mix` | ✅ live: MCP pan + GUI mute, exported file compared with a separate mixdown |
+| Rename, delete (asks first) | `view.rs` `song_view`; `state.rs` `edit_song`, `delete_song` | ✅ REST live; clicks in `cargo test` |
 | New songs select themselves (unless something is playing) | `main.rs` `on_song_event` | ✅ |
 | Import box (path, Browse…, split checkbox) and drag-and-drop a file | `view.rs` `sidebar`; `main.rs` | 🟡 import via API ✅; drop not tested |
 | Model state + Unload in the player bar | `view.rs` `player_bar` | ✅ |
@@ -157,8 +159,7 @@ All of this is recorded in PROGRESS.md.
 - **No auth on the local server.** It binds 127.0.0.1 only, but any local process can generate,
   read songs, or make `export` / `import_audio` write or read any path the user can. This is
   intended for a local tool; review it if it is ever exposed.
-- **Jobs are in memory.** They are lost on restart (songs persist). There is no song delete or rename.
-- **No MCP tool to cancel a job** (the GUI and REST can).
+- **Jobs are in memory.** They are lost on restart (songs persist). (Deleting a song is permanent: there is no trash.)
 - **Export runs inside the HTTP request.** It isn't queued; the GUI uses a 600 s timeout.
 - **The engine is used as a black box** through its stdio protocol (protocol v1). A runtime
   `acemusic` update could change it.

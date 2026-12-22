@@ -3,7 +3,7 @@
 //! FLAC = `flacenc` (pure Rust), MP3 = LAME via `mp3lame-encoder` (built from bundled source).
 
 use anyhow::{Context, Result, anyhow, bail};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use studio_core::ExportFormat;
 
 /// Tags written where the format supports them (MP3 for now).
@@ -18,10 +18,43 @@ pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags) -> Resu
         return Ok(());
     }
     let (samples, channels, rate) = read_i16(src)?;
+    write(&samples, channels, rate, dst, format, tags)
+}
+
+/// Mix stereo WAVs of the same rate, each with its [left, right] gain, into one file.
+pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {
+    let mut sum: Vec<f32> = Vec::new();
+    let mut rate = studio_core::SAMPLE_RATE;
+    for (src, gains) in sources.iter().filter(|(_, g)| *g != [0.0, 0.0]) {
+        let (samples, channels, r) = read_i16(src)?;
+        if channels != 2 {
+            bail!("{} is not stereo", src.display());
+        }
+        rate = r;
+        sum.resize(sum.len().max(samples.len()), 0.0);
+        for (i, s) in samples.iter().enumerate() {
+            sum[i] += *s as f32 * gains[i % 2];
+        }
+    }
+    if sum.is_empty() {
+        bail!("nothing to hear in the mix: every track is muted or at zero volume");
+    }
+    let samples: Vec<i16> = sum.into_iter().map(|s| s.round() as i16).collect(); // `as` clips, like the player
+    write(&samples, 2, rate, dst, format, tags)
+}
+
+fn write(samples: &[i16], channels: u16, rate: u32, dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {
     let bytes = match format {
-        ExportFormat::Flac => flac(&samples, channels, rate)?,
-        ExportFormat::Mp3 => mp3(&samples, channels, rate, tags)?,
-        ExportFormat::Wav => unreachable!(),
+        ExportFormat::Flac => flac(samples, channels, rate)?,
+        ExportFormat::Mp3 => mp3(samples, channels, rate, tags)?,
+        ExportFormat::Wav => {
+            let spec = hound::WavSpec { channels, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+            let mut w = hound::WavWriter::create(dst, spec).with_context(|| format!("write {}", dst.display()))?;
+            for &s in samples {
+                w.write_sample(s)?;
+            }
+            return Ok(w.finalize()?);
+        }
     };
     std::fs::write(dst, bytes).with_context(|| format!("write {}", dst.display()))
 }

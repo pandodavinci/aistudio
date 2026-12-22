@@ -38,6 +38,19 @@ fn slider(key: String, v: f32, on: impl Fn(&mut State, f32) + 'static) -> El {
         .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| on(s, (d.x / d.w.max(1.0)).clamp(0.0, 1.0)))
 }
 
+/// -1 (left) to 1 (right), filled from the middle. Sticks to the centre.
+fn pan_slider(key: String, pan: f32, on: impl Fn(&mut State, f32) + 'static) -> El {
+    const W: f32 = 64.0;
+    let t = tok::theme(true);
+    let (from, w) = (W / 2.0 * (1.0 + pan.min(0.0)), W / 2.0 * pan.abs());
+    el().key(key).label("pan".to_string()).w(W).h(16.0).radius(4.0).fill(t.control_off).cursor(rune::Cursor::Pointer)
+        .child(row().h(16.0).child(el().w(from)).child(el().w(w.max(2.0)).h(16.0).fill(tok::accent(0, true))))
+        .on_drag(move |s: &mut State, d: &mut Drag, _: &mut Tx| {
+            let p = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) * 2.0 - 1.0;
+            on(s, if p.abs() < 0.1 { 0.0 } else { p })
+        })
+}
+
 fn generate_panel(s: &State) -> El {
     let t = tok::theme(true);
     let sel_name = s.music_models.iter().find(|m| Some(&m.id) == s.model_sel.as_ref()).map(|m| m.name.clone())
@@ -227,10 +240,16 @@ fn lane_view(s: &State, i: usize, sid: &str) -> El {
     };
     let header = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)
         .child(text(l.name.clone()).font(type_::LABEL).color(color))
-        .child(row().gap(4.0)
-            .child(tog(format!("m/{i}"), "M", l.mute, RED).on_press(move |s: &mut State| s.toggle_mute(i)))
-            .child(tog(format!("s/{i}"), "S", l.solo, GREEN).on_press(move |s: &mut State| s.toggle_solo(i))))
-        .child(slider(format!("vol/{i}"), l.vol / 1.5, move |s, v| { s.lanes[i].vol = v * 1.5; s.apply_gains(); }));
+        .child(row().gap(4.0).items_center()
+            .child(tog(format!("m/{i}"), "M", l.mix.mute, RED).on_press(move |s: &mut State| s.toggle_mute(i)))
+            .child(tog(format!("s/{i}"), "S", l.mix.solo, GREEN).on_press(move |s: &mut State| s.toggle_solo(i)))
+            .child(pan_slider(format!("pan/{i}"), l.mix.pan, move |s, p| s.change_mix(i, |m| m.pan = p)))
+            .child(label(match (l.mix.pan * 100.0).round() as i32 { 0 => "C".to_string(), p if p < 0 => format!("L{}", -p), p => format!("R{p}") })))
+        .child(slider(format!("vol/{i}"), l.mix.volume / TrackMix::MAX_VOLUME, move |s, v| {
+            // Sticks to 100 %, so a fader can be put back exactly.
+            let v = v * TrackMix::MAX_VOLUME;
+            s.change_mix(i, |m| m.volume = if (v - 1.0).abs() < 0.05 { 1.0 } else { v });
+        }));
     row().key(format!("lane/{i}")).gap(4.0).h(LANE_H + 12.0)
         .child(header)
         .child(wave_box(format!("lane-wf/{}", l.name), sid, l.loaded.as_ref().map(|ld| ld.peaks.clone()), LANE_H + 12.0, color, s).grow(1.0).w(0.0))
@@ -249,10 +268,29 @@ fn song_view(s: &State) -> El {
     let mut export_btn = btn("export-open".to_string(), if s.export_open { "Close export" } else { "Export song…" }).px(14.0)
         .on_press(|s: &mut State| { s.export_open = !s.export_open; crate::log!("export panel {}", if s.export_open { "opened" } else { "closed" }); });
     if !s.export_open { export_btn = export_btn.fill(tok::accent(0, true)); }
-    let title = row().gap(12.0).items_center()
-        .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate().max_w(700.0))
-        .child(export_btn)
-        .child(label(format!("{} · {origin}", mm(song.duration_secs))));
+    let title = if s.renaming {
+        row().gap(8.0).items_center()
+            .child(field(&s.title_edit, "title-edit", "Song title").on_edit(|s: &mut State| &mut s.title_edit).single_line()
+                .on_submit(|s: &mut State, _: &mut Tx| s.finish_rename()).w(500.0))
+            .child(btn("rename-ok".to_string(), "Save").fill(tok::accent(0, true)).on_press(|s: &mut State| s.finish_rename()))
+            .child(btn("rename-no".to_string(), "Cancel").on_press(|s: &mut State| s.renaming = false))
+    } else {
+        let mut title = row().gap(12.0).items_center()
+            .child(text(song.title.clone()).font(type_::TITLE).color(t.text).truncate().max_w(600.0))
+            .child(export_btn)
+            .child(label(format!("{} · {origin}", mm(song.duration_secs))).truncate())
+            .child(el().grow(1.0));
+        if s.confirm_delete {
+            title = title.child(label("Delete this song and its files?"))
+                .child(btn("delete-yes".to_string(), "Delete for good").fill(RED).on_press(|s: &mut State| s.delete_selected()))
+                .child(btn("delete-no".to_string(), "Keep").on_press(|s: &mut State| s.confirm_delete = false));
+        } else {
+            title = title
+                .child(btn("rename".to_string(), "Rename").on_press(|s: &mut State, tx: &mut Tx| { s.start_rename(); tx.focus("title-edit", false); }))
+                .child(btn("delete".to_string(), "Delete…").on_press(|s: &mut State| s.confirm_delete = true));
+        }
+        title
+    };
 
     // Same left column as the track lanes, so every waveform starts at the same x and the
     // playhead lines up across rows.
@@ -296,10 +334,13 @@ fn song_view(s: &State) -> El {
             if s.lanes[i].silent && !s.show_silent { continue; }
             tracks = tracks.child(lane_view(s, i, &song.id));
         }
+        let mut below = row().gap(8.0);
         if silent > 0 {
             let lab = if s.show_silent { format!("hide {silent} silent tracks") } else { format!("show {silent} silent tracks") };
-            tracks = tracks.child(row().child(btn("silent".to_string(), &lab).on_press(|s: &mut State| s.show_silent = !s.show_silent)));
+            below = below.child(btn("silent".to_string(), &lab).on_press(|s: &mut State| s.show_silent = !s.show_silent));
         }
+        if song.is_mixed() { below = below.child(btn("reset-mix".to_string(), "Reset mix").on_press(|s: &mut State| s.reset_mix())); }
+        tracks = tracks.child(below);
     }
     let mut view = col().grow(1.0).min_h(0.0).min_w(0.0).gap(12.0).padding(10.0)
         .scroll(ScrollSpec { stick_bottom: false })
@@ -322,8 +363,10 @@ fn export_panel(s: &State, song: &Song) -> El {
         formats = formats.child(chip(format!("fmt/{}", f.ext()), f.label(), s.export_format == f)
             .on_press(move |s: &mut State| { s.export_format = f; crate::log!("export format {f:?}"); }));
     }
+    // What you hear is what you get, "Original" toggle included.
+    let mix_label = match (song.is_mixed(), s.original) { (false, _) => "Full mix", (_, false) => "Your mix", _ => "Original mix" };
     let mut what = row().gap(6.0).items_center().child(label("Include").w(70.0))
-        .child(chip("exp-mix".to_string(), "Full mix", s.export_mix).on_press(|s: &mut State| s.export_mix = !s.export_mix));
+        .child(chip("exp-mix".to_string(), mix_label, s.export_mix).on_press(|s: &mut State| s.export_mix = !s.export_mix));
     if song.is_split() {
         for tr in &song.tracks {
             let name = tr.name.clone();

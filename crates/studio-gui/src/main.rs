@@ -27,9 +27,7 @@ pub struct Lane {
     pub name: String,
     pub path: PathBuf,
     pub loaded: Option<Loaded>,
-    pub mute: bool,
-    pub solo: bool,
-    pub vol: f32,
+    pub mix: TrackMix,
     /// Peak below HIDE_BELOW: hidden unless "show silent tracks" is on.
     pub silent: bool,
 }
@@ -84,6 +82,13 @@ pub struct State {
     pub split_sending: Option<(String, Instant)>,
     /// Jobs whose Cancel was clicked: they take a few seconds to stop.
     pub cancelling: Vec<String>,
+    /// The song whose mix changed and is not saved yet.
+    mix_unsaved: Option<String>,
+    /// The title being typed, while renaming.
+    pub title_edit: TextEdit,
+    pub renaming: bool,
+    /// Delete was clicked once: ask.
+    pub confirm_delete: bool,
     pub export_open: bool,
     pub export_format: ExportFormat,
     pub export_mix: bool,
@@ -148,7 +153,7 @@ impl State {
             live_time: LiveText::new("0:00"),
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
-            cancelling: vec![], export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
@@ -168,7 +173,7 @@ impl State {
             let p = dir.join("stems").join(format!("{n}.wav"));
             if let Ok(ld) = waveform::load(&p, 64) {
                 let peak = ld.data.iter().fold(0f32, |m, x| m.max((*x as f32 / 32768.0).abs()));
-                tracks.push(Track { name: n.into(), path: p, peak });
+                tracks.push(Track { name: n.into(), path: p, peak, mix: Default::default() });
             }
         }
         let gen_src = |t: &str| SongSource::Generated {
@@ -225,6 +230,8 @@ impl State {
         self.original = false;
         self.show_silent = false;
         self.export_msg = None;
+        self.renaming = false;
+        self.confirm_delete = false;
         if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
         let (g, path, inbox) = (self.load_gen, song.audio.clone(), self.inbox.clone());
         if self.mock {
@@ -244,7 +251,7 @@ impl State {
         self.lane_gen += 1;
         let tracks = self.song().map(|s| s.tracks.clone()).unwrap_or_default();
         self.lanes = tracks.iter().map(|t| Lane {
-            name: t.name.clone(), path: t.path.clone(), loaded: None, mute: false, solo: false, vol: 1.0,
+            name: t.name.clone(), path: t.path.clone(), loaded: None, mix: t.mix,
             silent: t.peak < HIDE_BELOW,
         }).collect();
         let paths: Vec<PathBuf> = self.lanes.iter().map(|l| l.path.clone()).collect();
@@ -273,13 +280,10 @@ impl State {
     pub fn apply_gains(&self) {
         let Some(a) = &self.audio else { return };
         match self.mix {
-            Mix::Full => a.set_gain(0, 1.0),
+            Mix::Full => a.set_gain(0, [1.0, 1.0]),
             _ => {
-                let any_solo = self.lanes.iter().any(|l| l.solo);
-                for (i, l) in self.lanes.iter().enumerate() {
-                    let audible = if any_solo { l.solo } else { !l.mute };
-                    a.set_gain(i, if audible { l.vol } else { 0.0 });
-                }
+                let mix: Vec<TrackMix> = self.lanes.iter().map(|l| l.mix).collect();
+                for (i, g) in mix_gains(&mix).into_iter().enumerate() { a.set_gain(i, g); }
             }
         }
     }
@@ -357,14 +361,93 @@ impl State {
     }
 
     pub fn toggle_mute(&mut self, i: usize) {
-        self.lanes[i].mute = !self.lanes[i].mute;
-        log!("mute {} -> {}", self.lanes[i].name, self.lanes[i].mute);
-        self.apply_gains();
+        self.change_mix(i, |m| m.mute = !m.mute);
+        log!("mute {} -> {}", self.lanes[i].name, self.lanes[i].mix.mute);
     }
     pub fn toggle_solo(&mut self, i: usize) {
-        self.lanes[i].solo = !self.lanes[i].solo;
-        log!("solo {} -> {}", self.lanes[i].name, self.lanes[i].solo);
+        self.change_mix(i, |m| m.solo = !m.solo);
+        log!("solo {} -> {}", self.lanes[i].name, self.lanes[i].mix.solo);
+    }
+
+    /// Change track `i` of the mix: heard at once, saved a moment later.
+    pub fn change_mix(&mut self, i: usize, f: impl FnOnce(&mut TrackMix)) {
+        let Some(lane) = self.lanes.get_mut(i) else { return };
+        f(&mut lane.mix);
+        let mix = lane.mix;
         self.apply_gains();
+        let Some(id) = self.sel.clone() else { return };
+        if let Some(t) = self.songs.iter_mut().find(|s| s.id == id).and_then(|s| s.tracks.get_mut(i)) { t.mix = mix; }
+        // A slider sends many changes: one save per 0.4 s, with the latest state.
+        if self.mix_unsaved.is_none() && !self.mock {
+            self.mix_unsaved = Some(id);
+            let inbox = self.inbox.clone();
+            std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(400)); inbox.push(Msg::SaveMix); });
+        }
+    }
+
+    pub fn reset_mix(&mut self) {
+        log!("reset mix");
+        for i in 0..self.lanes.len() { self.change_mix(i, |m| *m = TrackMix::default()); }
+    }
+
+    fn save_mix(&mut self) {
+        let Some(id) = self.mix_unsaved.take() else { return };
+        if let Some(song) = self.songs.iter().find(|s| s.id == id) {
+            api::edit_song(&self.inbox, &id, mix_edit(song), "saving the mix");
+        }
+    }
+
+    /// A song from the server replaces ours, except for mix changes it has not received yet.
+    fn keep_unsaved_mix(&self, new: &mut Song) {
+        if self.mix_unsaved.as_ref() != Some(&new.id) { return; }
+        let Some(old) = self.songs.iter().find(|s| s.id == new.id) else { return };
+        for t in &mut new.tracks {
+            if let Some(o) = old.tracks.iter().find(|o| o.name == t.name) { t.mix = o.mix; }
+        }
+    }
+
+    /// Show the selected song's mix as stored (an agent may have changed it).
+    fn sync_lanes_mix(&mut self) {
+        let Some(song) = self.sel.as_ref().and_then(|id| self.songs.iter().find(|s| &s.id == id)) else { return };
+        for (l, t) in self.lanes.iter_mut().zip(&song.tracks) { l.mix = t.mix; }
+        self.apply_gains();
+    }
+
+    pub fn start_rename(&mut self) {
+        let Some(title) = self.song().map(|s| s.title.clone()) else { return };
+        self.title_edit = TextEdit::new(title);
+        self.renaming = true;
+    }
+
+    pub fn finish_rename(&mut self) {
+        self.renaming = false;
+        let title = self.title_edit.text.trim().to_string();
+        let Some(song) = self.song() else { return };
+        if title.is_empty() || title == song.title { return; }
+        log!("rename {} to {title:?}", song.id);
+        api::edit_song(&self.inbox, &song.id, SongEdit { title: Some(title), mix: None }, "rename");
+    }
+
+    pub fn delete_selected(&mut self) {
+        self.confirm_delete = false;
+        let Some(id) = self.sel.clone() else { return };
+        log!("delete confirmed: {id}");
+        api::delete_song(&self.inbox, &id);
+    }
+
+    fn on_song_deleted(&mut self, id: &str) {
+        log!("song deleted: {id}");
+        self.songs.retain(|s| s.id != id);
+        if self.sel.as_deref() != Some(id) { return; }
+        self.stop();
+        if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
+        self.sel = None;
+        self.full = None;
+        self.lanes.clear();
+        self.mix = Mix::None;
+        // Loads still under way are for a song that is gone.
+        self.load_gen += 1;
+        self.lane_gen += 1;
     }
 
     /// Split button: one split per song at a time.
@@ -391,13 +474,14 @@ impl State {
             dest_dir: PathBuf::from(expand_home(&dir)),
             format: self.export_format,
             mix: self.export_mix,
+            original: self.original,
             tracks: Some(tracks),
             name: None,
         };
         log!("export clicked: song {} as {:?}, mix={}, tracks={:?} -> {}", song.id, req.format, req.mix, req.tracks, req.dest_dir.display());
         self.export_busy = true;
         self.export_msg = None;
-        api::export(&self.inbox, &song.id, &req);
+        api::export(&self.inbox, &song.id, mix_edit(&song), &req);
     }
 
     pub fn import_now(&mut self) {
@@ -441,7 +525,8 @@ impl State {
         api::generate(&self.inbox, &req);
     }
 
-    fn on_song_event(&mut self, sg: Song) {
+    fn on_song_event(&mut self, mut sg: Song) {
+        self.keep_unsaved_mix(&mut sg);
         match self.songs.iter().position(|x| x.id == sg.id) {
             Some(i) => {
                 log!("song changed: {} {:?} tracks {} -> {}", sg.id, sg.title, self.songs[i].tracks.len(), sg.tracks.len());
@@ -450,6 +535,8 @@ impl State {
                 if self.sel.as_deref() == Some(&sg.id) && changed_tracks {
                     log!("selected song got its tracks: showing lanes");
                     self.reload_lanes();
+                } else if self.sel.as_deref() == Some(&sg.id) {
+                    self.sync_lanes_mix();
                 }
             }
             None => {
@@ -497,16 +584,17 @@ impl State {
         match m {
             Msg::Online(o) => { if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
             Msg::Tick => {}
-            Msg::Songs(v) => {
+            Msg::Songs(mut v) => {
+                for s in &mut v { self.keep_unsaved_mix(s); }
                 log!("loaded {} songs ({} split)", v.len(), v.iter().filter(|s| s.is_split()).count());
                 self.songs = v;
                 // Keep the selection alive; refresh tracks if the selected song changed under us.
-                if let Some(id) = self.sel.clone() {
+                if self.sel.is_some() {
                     let n = self.song().map(|s| s.tracks.len());
                     match n {
                         None => self.sel = None,
-                        Some(n) if n != self.lanes.len() => { let _ = id; self.reload_lanes(); }
-                        _ => {}
+                        Some(n) if n != self.lanes.len() => self.reload_lanes(),
+                        _ => self.sync_lanes_mix(),
                     }
                 }
                 self.maybe_autotest_songs();
@@ -563,6 +651,7 @@ impl State {
                     }
                 }
                 Event::Song(sg) => self.on_song_event(sg),
+                Event::SongDeleted { id } => self.on_song_deleted(&id),
                 Event::Models { state } => { log!("model state: {state:?}"); self.model_state = Some(state) }
             },
             Msg::FullLoaded(g, r) => {
@@ -586,6 +675,8 @@ impl State {
                 self.notice = format!("cancel failed: {e}");
                 log!("notice: {}", self.notice);
             },
+            Msg::SaveMix => self.save_mix(),
+            Msg::EditFailed(e) => { log!("notice: {e}"); self.notice = e; }
             Msg::Exported(id, r) => {
                 self.export_busy = false;
                 let msg = match r {
@@ -608,6 +699,11 @@ impl State {
             }
         }
     }
+}
+
+/// The song's whole mix, as an edit.
+fn mix_edit(song: &Song) -> SongEdit {
+    SongEdit { title: None, mix: Some(song.tracks.iter().map(|t| (t.name.clone(), t.mix)).collect()) }
 }
 
 fn setup(s: &mut State, waker: rune::Waker) {
@@ -783,6 +879,86 @@ mod tests {
         // A failed request makes the button usable again.
         rt.state.handle(Msg::CancelAsked("g".into(), Err("offline".into())));
         assert!(!rt.state.cancelling.contains(&"g".to_string()));
+    }
+
+    fn split_song(id: &str) -> Song {
+        let track = |n: &str| Track { name: n.into(), path: "/nonexistent.wav".into(), peak: 0.5, mix: Default::default() };
+        Song { tracks: vec![track("drums"), track("bass")], ..song(id) }
+    }
+
+    #[test]
+    fn mix_changes_survive_switching_songs_and_server_echoes() {
+        let mut s = State::new();
+        s.songs = vec![split_song("a"), split_song("b")];
+        s.select("a".into());
+        s.toggle_mute(1);
+        s.change_mix(0, |m| m.volume = 0.5);
+        // An older state of the song arrives before ours is saved.
+        s.handle(Msg::Event(Event::Song(split_song("a"))));
+        assert!(s.lanes[1].mix.mute && s.lanes[0].mix.volume == 0.5);
+        s.select("b".into());
+        assert!(!s.lanes[1].mix.mute);
+        s.select("a".into());
+        assert!(s.lanes[1].mix.mute);
+
+        // Once saved, the server's word counts: an agent moves a fader.
+        s.handle(Msg::SaveMix);
+        let mut agent = split_song("a");
+        agent.tracks[0].mix.pan = -0.5;
+        s.handle(Msg::Event(Event::Song(agent)));
+        assert_eq!((s.lanes[0].mix.pan, s.lanes[1].mix.mute), (-0.5, false));
+        s.reset_mix();
+        assert!(!s.song().unwrap().is_mixed());
+    }
+
+    #[test]
+    fn renames_and_deletes_with_a_confirmation() {
+        let mut s = State::new();
+        s.songs = vec![split_song("a"), song("b")];
+        s.select("a".into());
+        let mut rt = Runtime::new(s, view::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        rt.click("rename");
+        rt.frame(0.1);
+        rt.frame(0.2);
+        rt.key(KeyEvent { key: Key::Text("!".into()), mods: Mods::default() });
+        rt.frame(0.3);
+        assert!(rt.state.title_edit.text.contains('!'), "the field has the keyboard: {:?}", rt.state.title_edit.text);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.frame(0.4);
+        assert!(!rt.state.renaming);
+
+        rt.click("delete");
+        rt.frame(0.5);
+        assert!(rt.state.confirm_delete);
+        rt.click("delete-no");
+        rt.frame(0.6);
+        assert!(!rt.state.confirm_delete);
+        rt.state.handle(Msg::Event(Event::SongDeleted { id: "a".into() }));
+        assert!(rt.state.sel.is_none() && rt.state.lanes.is_empty() && rt.state.songs.len() == 1);
+        rt.frame(0.7);
+    }
+
+    #[test]
+    fn export_format_and_pan_react_to_the_mouse() {
+        let mut s = State::new();
+        s.songs = vec![split_song("a")];
+        s.select("a".into());
+        let mut rt = Runtime::new(s, view::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("export-open");
+        rt.frame(0.1);
+        rt.click("fmt/wav");
+        rt.frame(0.2);
+        assert_eq!(rt.state.export_format, ExportFormat::Wav);
+        // A click in the middle of the pan slider is the centre; the fader's middle is not 100 %.
+        rt.state.change_mix(0, |m| m.pan = 1.0);
+        rt.frame(0.3);
+        rt.click("pan/0");
+        rt.click("vol/0");
+        rt.frame(0.4);
+        assert_eq!(rt.state.lanes[0].mix, TrackMix { volume: 0.75, ..Default::default() });
     }
 
     #[test]

@@ -107,6 +107,54 @@ pub enum SongSource {
     },
 }
 
+/// How one track sounds in the song's mix.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackMix {
+    /// 0.0 to `MAX_VOLUME`; 1.0 = as separated.
+    pub volume: f32,
+    /// -1.0 (left) to 1.0 (right). Turns the other side down; the centre changes nothing.
+    pub pan: f32,
+    pub mute: bool,
+    /// When any track is solo, only solo tracks are heard.
+    pub solo: bool,
+}
+
+impl TrackMix {
+    pub const MAX_VOLUME: f32 = 1.5;
+
+    pub fn clamped(self) -> Self {
+        Self { volume: self.volume.clamp(0.0, Self::MAX_VOLUME), pan: self.pan.clamp(-1.0, 1.0), ..self }
+    }
+}
+
+impl Default for TrackMix {
+    fn default() -> Self {
+        Self { volume: 1.0, pan: 0.0, mute: false, solo: false }
+    }
+}
+
+/// The [left, right] gain of each track. Playback and export both use this, so they sound the same.
+pub fn mix_gains(mix: &[TrackMix]) -> Vec<[f32; 2]> {
+    let any_solo = mix.iter().any(|m| m.solo);
+    mix.iter()
+        .map(|m| {
+            let volume = if if any_solo { m.solo } else { !m.mute } { m.volume } else { 0.0 };
+            [volume * (1.0 - m.pan).min(1.0), volume * (1.0 + m.pan).min(1.0)]
+        })
+        .collect()
+}
+
+/// Change a song (`PATCH /api/songs/{id}`). Absent fields stay as they are.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SongEdit {
+    #[serde(default)]
+    pub title: Option<String>,
+    /// By track name.
+    #[serde(default)]
+    pub mix: Option<std::collections::BTreeMap<String, TrackMix>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Track {
     /// One of `STEMS`.
@@ -114,6 +162,8 @@ pub struct Track {
     pub path: PathBuf,
     /// Peak level, to hide silent stems (e.g. vocals of an instrumental).
     pub peak: f32,
+    #[serde(default)]
+    pub mix: TrackMix,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +183,11 @@ pub struct Song {
 impl Song {
     pub fn is_split(&self) -> bool {
         !self.tracks.is_empty()
+    }
+
+    /// The user changed the mix, so it differs from `audio`.
+    pub fn is_mixed(&self) -> bool {
+        self.tracks.iter().any(|t| t.mix != TrackMix::default())
     }
 }
 
@@ -174,9 +229,12 @@ pub struct ExportRequest {
     pub dest_dir: PathBuf,
     #[serde(default)]
     pub format: ExportFormat,
-    /// Include the full mix (default true).
+    /// Include the full mix (default true): as set in the mixer, if the song is split.
     #[serde(default = "yes")]
     pub mix: bool,
+    /// Make the full mix the untouched `Song.audio` instead.
+    #[serde(default)]
+    pub original: bool,
     /// Tracks to include by name. None = every track (if the song is split); empty = none.
     #[serde(default)]
     pub tracks: Option<Vec<String>>,
@@ -227,6 +285,7 @@ pub enum Event {
     Job(Job),
     /// A song was added, or changed (e.g. its tracks appeared). Always the full song.
     Song(Song),
+    SongDeleted { id: String },
     Models { state: ModelState },
 }
 

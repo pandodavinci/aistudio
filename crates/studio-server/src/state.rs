@@ -255,18 +255,74 @@ impl AppState {
         }
     }
 
-    /// Save a new or changed song and tell the clients.
+    /// Save a new song and tell the clients.
     async fn put_song(&self, song: Song) -> Result<()> {
         write_song(&paths::songs_dir().join(&song.id), &song)?;
-        {
-            let mut songs = self.songs.write().await;
-            match songs.iter_mut().find(|s| s.id == song.id) {
-                Some(s) => *s = song.clone(),
-                None => songs.insert(0, song.clone()),
-            }
-        }
+        self.songs.write().await.insert(0, song.clone());
         tracing::info!("song {} saved: \"{}\" {:.0}s, {} tracks", song.id, song.title, song.duration_secs, song.tracks.len());
         let _ = self.events.send(Event::Song(song));
+        Ok(())
+    }
+
+    /// Change a song on disk and in memory, and tell the clients. One change at a time, each on top
+    /// of the last (a rename during a split must not be lost when the split ends).
+    async fn change_song(&self, id: &str, change: impl FnOnce(&mut Song) -> Result<()>) -> Result<Song> {
+        let mut songs = self.songs.write().await;
+        let slot = songs.iter_mut().find(|s| s.id == id).ok_or_else(|| no_such_song(id))?;
+        let mut song = slot.clone();
+        change(&mut song)?;
+        write_song(&paths::songs_dir().join(id), &song)?;
+        *slot = song.clone();
+        let _ = self.events.send(Event::Song(song.clone()));
+        Ok(song)
+    }
+
+    /// Rename and/or remix.
+    pub async fn edit_song(&self, id: &str, edit: SongEdit) -> Result<Song> {
+        self.change_song(id, |song| {
+            if let Some(title) = edit.title {
+                let title = title.trim();
+                if title.is_empty() {
+                    bail!("the title is empty");
+                }
+                song.title = title.chars().take(200).collect();
+            }
+            for (name, mix) in edit.mix.into_iter().flatten() {
+                track_mut(song, &name)?.mix = mix.clamped();
+            }
+            tracing::info!("song {} edited: {:?}", song.id, song.title);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Change part of one track's mix.
+    pub async fn edit_track_mix(&self, id: &str, track: &str, change: impl FnOnce(&mut TrackMix)) -> Result<Song> {
+        self.change_song(id, |song| {
+            let t = track_mut(song, track)?;
+            change(&mut t.mix);
+            t.mix = t.mix.clamped();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Delete a song and its files, for good.
+    pub async fn delete_song(&self, id: &str) -> Result<()> {
+        let mut songs = self.songs.write().await;
+        let i = songs.iter().position(|s| s.id == id).ok_or_else(|| no_such_song(id))?;
+        if self.pending_split(id).is_some() {
+            return Err(Conflict("this song is being split: cancel that first".into()).into());
+        }
+        // Out of the library in one step, so a failure halfway can't leave half a song in it.
+        let gone = paths::data_dir().join(format!("deleted-{id}"));
+        std::fs::rename(paths::songs_dir().join(id), &gone).context("delete the song's folder")?;
+        let song = songs.remove(i);
+        let _ = self.events.send(Event::SongDeleted { id: id.into() });
+        tracing::info!("song {id} deleted: {:?}", song.title);
+        if let Err(e) = std::fs::remove_dir_all(&gone) {
+            tracing::warn!("could not remove {}: {e}", gone.display());
+        }
         Ok(())
     }
 
@@ -424,12 +480,16 @@ impl AppState {
     }
 
     async fn run_split(self: &Shared, job_id: &str, song_id: &str, cancel: &CancellationToken) -> Result<String> {
-        let mut song = self.song(song_id).await.context("the song was deleted")?;
+        let song = self.song(song_id).await.context("the song was deleted")?;
         self.free_vram_for_split().await;
         let dir = paths::songs_dir().join(song_id);
         let sep = or_cancelled(cancel, studio_engine::stems::separate(&song.audio, &dir, self.progress(job_id, false))).await?;
-        song.tracks = retarget(sep.tracks, &dir);
-        self.put_song(song).await?;
+        self.change_song(song_id, |song| {
+            song.tracks = retarget(sep.tracks, &dir);
+            tracing::info!("song {} split: {} tracks", song.id, song.tracks.len());
+            Ok(())
+        })
+        .await?;
         Ok(song_id.to_string())
     }
 
@@ -449,6 +509,11 @@ impl AppState {
         {
             bail!("the song has no track {bad:?}{}", if song.is_split() { "" } else { " (split it first)" });
         }
+        // An unchanged mix is the original, which sounds better than the sum of its parts.
+        let mixdown = (song.is_mixed() && !req.original).then(|| {
+            let gains = mix_gains(&song.tracks.iter().map(|t| t.mix).collect::<Vec<_>>());
+            song.tracks.iter().map(|t| t.path.clone()).zip(gains).collect::<Vec<_>>()
+        });
         let mut jobs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
         if req.mix {
             let suffix = if tracks.is_empty() { String::new() } else { "-mix".into() };
@@ -464,14 +529,19 @@ impl AppState {
         tracing::info!("export {} as {ext}: {} files -> {}", song.id, jobs.len(), req.dest_dir.display());
         let (format, title, started) = (req.format, song.title.clone(), std::time::Instant::now());
         let written = tokio::task::spawn_blocking(move || {
+            let mixdown = &mixdown;
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs
                     .iter()
                     .map(|(src, dst, part)| {
                         let title = if part == "full mix" { title.clone() } else { format!("{title} ({part})") };
                         scope.spawn(move || {
-                            studio_engine::encode::encode(src, dst, format, &studio_engine::encode::Tags { title: &title, comment: "made with studio" })
-                                .map(|_| dst.clone())
+                            let tags = studio_engine::encode::Tags { title: &title, comment: "made with studio" };
+                            match &mixdown {
+                                Some(sources) if part == "full mix" => studio_engine::encode::encode_mix(sources, dst, format, &tags),
+                                _ => studio_engine::encode::encode(src, dst, format, &tags),
+                            }
+                            .map(|_| dst.clone())
                         })
                     })
                     .collect();
@@ -500,6 +570,11 @@ async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = 
         _ = cancel.cancelled() => Err(Cancelled.into()),
         res = work => res,
     }
+}
+
+fn track_mut<'a>(song: &'a mut Song, name: &str) -> Result<&'a mut Track> {
+    let hint = if song.is_split() { "" } else { " (split it first)" };
+    song.tracks.iter_mut().find(|t| t.name == name).with_context(|| format!("the song has no track {name:?}{hint}"))
 }
 
 fn title_from(caption: &str) -> String {

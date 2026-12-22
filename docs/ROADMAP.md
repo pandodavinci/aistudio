@@ -27,7 +27,7 @@ import `~/Music/thedeep.flac` and get its 6 tracks.
 
 ### Out of scope (until we decide to polish)
 Lyrics writer, retake/editing, MIDI, export formats other than WAV, Windows testing, installer,
-model download (we use the weights and Python env already on disk), settings, idle timer, visual design.
+model download, settings, idle timer, visual design. (Several were done since: see the plan below.)
 
 ### Exit test: the prototype is done when all 5 pass
 1. **GUI generate:** type a prompt → progress → generation plays → "Import to tracks" → 6 tracks show, mute/solo works.
@@ -39,7 +39,8 @@ model download (we use the weights and Python env already on disk), settings, id
 
 Then **you evaluate → go / no-go** on polishing.
 
-**Status 2026-12-21:** P1–P5 built. Exit tests 4 and 5 pass; 3 passes over raw MCP (real Claude session pending a CLI re-login); 1 and 2 need your clicks. See docs/PROGRESS.md.
+**Status:** P1–P5 built and the external review's findings fixed. Exit tests 4 and 5 pass. **Still open:** 1 and 2
+need your clicks, 3 needs a real Claude Code session in another folder (the same calls pass over raw MCP).
 
 ### Build order (each step runs on its own before the next)
 
@@ -56,23 +57,49 @@ server or UI code.
 
 ---
 
-## After a "go": polish phases (order to be decided after the prototype)
+## The plan (highest return for the effort first)
 
-**A. Windows + standalone install**
-- Own Python env via `uv` from the Apache-2.0 `acemusic` project (CUDA torch on Windows)
-- Weights downloaded from Hugging Face on first use; LM variant picked from VRAM (int4/int8/fp8)
-- Windows process cleanup (Job Object), engine handshake; ffmpeg bundled; `rune bundle` packages
-- `studio-mcp` stdio shim that starts studiod on demand
+The one list of what comes next. It merges the old polish phases and the external review's
+`NEXT_STEPS.md`. Order = value per effort; anything uncertain gets a short test before we build on it.
 
-**B. Sequencer**
-- Timeline editing: select a region → retake from there (the model supports it)
-- Show and edit the model's ABC score → re-render; export MIDI
-- Per-track regenerate; choice of separation models (BS-RoFormer for cleaner vocals)
-- Research: ACE-Step 1.5 "add a layer" for generated, not separated, tracks
+**Already done from the old phases:** own Python env and automatic weight download, FLAC/MP3 export,
+idle unload, cancel, crash recovery, `cargo test` suite.
 
-**C. Creation helpers**
-- Lyrics writer (local small LLM; from MCP the calling agent writes them)
-- Exports: FLAC/OGG, stems zip, seamless loops for games
-- Library: rename, delete, tags, search
+### 1. Make the mixer real (built 2026-12-22)
+- **Saved mix:** volume, pan, mute and solo stored with the song, not just in the window.
+- **Export what you hear:** "Full mix" is the mix you dialled in; the untouched original stays available.
+- **Agent mixing over MCP:** `set_mix`, shown live in the GUI. Also `rename_song`, `cancel_job`.
+- **Library:** rename, delete (a split 4-minute song takes ~320 MB).
 
-**D. UI polish**: real design pass, themes, keyboard shortcuts, settings, idle-unload timer
+### 2. NEXT: short tests that decide step 3 (a day at most, throwaway code)
+| Question | If yes |
+|---|---|
+| Can the engine **retake a region** of a finished song? (It needs its working files, which we delete today: how big are they?) | 3a |
+| Does the planned `bpm` match the audio, and can we find the first beat? (On generated *and* imported songs) | beat grid; 3b lines up |
+| Is `basic-pitch` on our separated stems good enough to use? Is the model's own ABC score better? | step 5 |
+
+### 3. The big one: whichever tests better goes first
+- **3a. Retake a region:** select a part, regenerate only that. Fixes one bad section of a good song.
+- **3b. Agent-written MIDI tracks:** `create_midi_track` / `get` / `edit` over MCP, played in sync by a built-in
+  SoundFont synth (`rustysynth`), shown as a simple note lane. No extraction needed.
+
+### 4. Loop and game use
+- A/B loop region in the player (snaps to the beat grid if step 2 allows it).
+- Seamless-loop export for games.
+
+### 5. MIDI and DAW export
+- Audio → MIDI per stem, or the model's score → MIDI, as step 2 decides.
+- Export bundle: aligned stems + `.mid`, BPM and key in the file names.
+
+### 6. Sharing it
+- A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
+- `studio-mcp` stdio shim that starts studiod on demand; settings; design pass.
+
+### 7. Later
+- Track effects (EQ, reverb, delay): must sound the same in playback and export.
+- More models: ACE-Step 1.5 "add a layer", per-track regenerate, better separation (BS-RoFormer). Same pinned
+  `torch` in every worker, lazy installs, a "Remove model" action.
+- Lyrics writer (over MCP the agent writes them already); tags and search.
+
+### Not planned
+VST/AU/CLAP hosting and a full piano-roll editor: existing DAWs do both well.

@@ -89,5 +89,8 @@ Read this first when resuming. Update it and commit after every finished piece.
   runtime is redone (`.venv/.studio-complete`), since cancel can now interrupt it.
 - Not run: `run.ps1` and every Windows path (no PowerShell or Windows here).
 
+## Roadmap step 1 done (2026-12-22)
+- Saved mix with pan, export what you hear, rename/delete, MCP `set_mix` / `rename_song` / `cancel_job`.
+
 ## Next action
-- `../NEXT_STEPS.md` proposes features; pick from it or from the polish phase (ROADMAP "After a go"). Friends will try Windows/macOS from the README.
+- Follow "The plan" in ROADMAP.md (it now includes `../NEXT_STEPS.md`). Exit tests 1–3 still need the user.
