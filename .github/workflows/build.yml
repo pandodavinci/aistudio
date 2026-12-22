@@ -2,7 +2,7 @@
 name: build
 on:
   push:
-    branches: [main]
+    branches: [main, "ci-*"]
   pull_request:
   workflow_dispatch:
 
@@ -44,7 +44,16 @@ jobs:
           key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ matrix.name }}-
       - name: Test
-        run: cargo test --workspace --locked
+        run: |
+          set +e
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
+          code=${PIPESTATUS[0]}
+          # Shown on the run's page, also to those who may not see the logs.
+          if [ "$code" != 0 ]; then
+            said=$(grep -E -A9 "panicked at|^error|^test result: FAILED|^---- " test.log | head -c 12000 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=tests on ${{ matrix.name }}::$said"
+          fi
+          exit "$code"
       - name: Build
         run: cargo build --release --locked -p studio-server -p studio-gui -p studio-cli
       - name: Package

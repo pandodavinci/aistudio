@@ -1532,7 +1532,8 @@ fn read_song(dir: &Path) -> Option<Song> {
 /// Older `song.json` files hold absolute paths, wrong once the library is moved or copied: the
 /// file of that name in the song's own folder wins.
 fn resolve(stored: &Path, dir: &Path, subdir: &str) -> PathBuf {
-    if stored.is_relative() {
+    // On Windows "/home/x" has a root but is not "absolute": still not one of ours.
+    if stored.is_relative() && !stored.has_root() {
         return dir.join(stored);
     }
     let own = stored.file_name().map(|name| dir.join(subdir).join(name));
