@@ -67,6 +67,9 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `get_job` | status, progress, and the song with its file paths |
 | `list_songs` | library |
 | `export` | write a song's mix and/or chosen tracks as FLAC (default), MP3 or WAV into a folder, e.g. a game's `assets/music/` |
+| `retake_song` | keep a song up to a point, generate the rest again → `job_id` |
+| `extract_midi` | a stem's notes as a MIDI track → `job_id` |
+| `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track` | compose; notes are `[start_beat, duration, pitch, velocity]` |
 | `set_mix` | one track's volume, pan, mute, solo; live in the GUI |
 | `rename_song`, `cancel_job` | as named (deleting is left to the user, in the GUI) |
 | `unload_models` | free the GPU now |
@@ -125,6 +128,17 @@ Each track's `TrackMix` is stored in `song.json`. `studio_core::mix_gains` turns
 both the player and `encode_mix`, so an export sounds like playback: anything that changes the sound must
 go through shared code. The GUI applies a change at once and saves at most every 0.4 s; an untouched mix
 exports the original file, not the sum of the stems.
+
+## Time, notes and takes
+
+- **Beat grid** (`beats.rs`): one spectrum of the whole song's onsets → a constant tempo and a phase.
+  `None` if nothing stands out. Everything musical (loops, notes, DAW export) uses `Song::grid()`.
+- **MIDI tracks** hold notes in beats. The server renders them (`synth.rs`) to `midi/<new id>.wav`: a new
+  file name per change tells the GUI what to reload. `Song::layers()` is the one list of what plays.
+- **Loops** blend their last 10 ms into what precedes their start, in the player and in `encode.rs` alike.
+- **Retake:** `retake.npz` (the engine's checkpoint) and `retake.json` (its options) sit next to
+  `audio.wav`; the raw audio the engine wants is rebuilt from the WAV.
+- **`studio mcp`** relays stdio to `/mcp` and starts studiod if needed.
 
 ## Export
 

@@ -1,5 +1,7 @@
 //! Dev CLI: run step 1 (generate) or step 2 (import to tracks) without the server.
 
+mod mcp;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -15,6 +17,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// MCP over stdio for agents: starts studiod if it is not running, then relays to it.
+    /// `claude mcp add studio -- /path/to/studio mcp`
+    Mcp,
     /// List music models.
     Models,
     /// Step 1: generate audio from a prompt.
@@ -68,6 +73,7 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
     match Cli::parse().cmd {
+        Cmd::Mcp => tokio::task::spawn_blocking(mcp::relay).await??,
         Cmd::Models => {
             for m in catalog() {
                 let i = m.info();

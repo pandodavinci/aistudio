@@ -6,6 +6,7 @@ pub mod beats;
 pub mod encode;
 pub mod flash;
 pub mod gpu;
+pub mod midi_file;
 pub mod process;
 pub mod stems;
 pub mod synth;

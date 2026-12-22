@@ -2962,10 +2962,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "serde_json",
  "studio-core",
  "studio-engine",
  "tokio",
+ "tracing",
  "tracing-subscriber",
+ "ureq",
 ]
 
 [[package]]

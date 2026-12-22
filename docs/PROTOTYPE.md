@@ -110,6 +110,10 @@ Where: `mcp.rs`.
 | Playback: stems mix when split, "Original" A/B toggle, bottom player bar (play/pause, to start, time, seek bar), Space toggles (not in a text field, no key repeat) | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); Space in `cargo test` |
 | Cancel button next to every running or queued job: status line (generate), song view (split), import box (import, with its progress) | `view.rs` `cancel_btn`; `main.rs` `cancel_job` | ✅ clicked headlessly against a live server; `cargo test` |
 | Saved mix: volume, pan, mute, solo per track; "Reset mix"; export writes "Your mix" | `main.rs` `change_mix`; `encode.rs` `encode_mix` | ✅ live: MCP pan + GUI mute, exported file compared with a separate mixdown |
+| Beat grid, bar shift, A/B loop with snap, loop export | `beats.rs`; `audio.rs`; `view.rs` `ruler` | ✅ 5 real songs; loop dragged in the real app; `cargo test`. ⬜ by ear |
+| Retake from playhead | `backend.rs` `retake`; `state.rs` `run_retake` | ✅ live, twice in a row; the button itself not clicked live |
+| MIDI tracks: compose (MCP), from a stem, instruments, note lanes | `synth.rs`, `transcribe.rs`, `worker/midi.py` | ✅ live + accuracy measured. ⬜ by ear |
+| DAW export | `midi_file.rs`; `state.rs` `export` | ✅ `.mid` read by another parser, drums 7 ms off the grid. ⬜ in a real DAW |
 | Rename, delete (asks first) | `view.rs` `song_view`; `state.rs` `edit_song`, `delete_song` | ✅ REST live; clicks in `cargo test` |
 | New songs select themselves (unless something is playing) | `main.rs` `on_song_event` | ✅ |
 | Import box (path, Browse…, split checkbox) and drag-and-drop a file | `view.rs` `sidebar`; `main.rs` | 🟡 import via API ✅; drop not tested |

@@ -400,6 +400,10 @@ pub struct ExportRequest {
     /// Only this part, [start, end] in seconds, made to loop without a click.
     #[serde(default)]
     pub range: Option<[f64; 2]>,
+    /// For a DAW: silence in front so that bar lines fall on the project's, tempo and key in the
+    /// file names, and a `.mid` next to each MIDI track. Not with `range`.
+    #[serde(default)]
+    pub daw: bool,
     /// Base file name without extension. None = a slug of the song title.
     #[serde(default)]
     pub name: Option<String>,

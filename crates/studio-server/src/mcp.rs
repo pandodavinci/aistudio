@@ -91,6 +91,9 @@ pub struct ExportArgs {
     /// ...to here. For a musical loop use bar lines: beats.first + n * beats.per_bar * 60 / beats.bpm (see list_songs).
     #[serde(default)]
     pub loop_end: Option<f64>,
+    /// For a DAW: files start on a bar line, tempo and key are in the names, MIDI tracks also come as .mid.
+    #[serde(default)]
+    pub daw: bool,
     /// Export the untouched original instead of the mix set with set_mix. Default false.
     #[serde(default)]
     pub original: bool,
@@ -361,6 +364,7 @@ impl StudioMcp {
         };
         let req = ExportRequest {
             range,
+            daw: a.daw,
             dest_dir: PathBuf::from(a.dest_dir),
             format,
             mix: a.mix.unwrap_or(a.tracks.is_none()),

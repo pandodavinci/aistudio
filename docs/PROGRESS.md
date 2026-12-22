@@ -92,5 +92,9 @@ Read this first when resuming. Update it and commit after every finished piece.
 ## Roadmap step 1 done (2026-12-22)
 - Saved mix with pan, export what you hear, rename/delete, MCP `set_mix` / `rename_song` / `cancel_job`.
 
+## Roadmap steps 2-5 done (2026-12-22)
+- Retake, beat grid, loops, MIDI tracks, DAW export, `studio mcp`. Details and measurements in ROADMAP.md.
+- Songs made before today can't be retaken (their checkpoints were not kept).
+
 ## Next action
-- Follow "The plan" in ROADMAP.md (it now includes `../NEXT_STEPS.md`). Exit tests 1–3 still need the user.
+- The user listens: mixer, loops, MIDI sound, a DAW import. Then ROADMAP step 6 (Windows, SoundFont bundle).

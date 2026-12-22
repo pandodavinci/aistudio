@@ -71,29 +71,30 @@ idle unload, cancel, crash recovery, `cargo test` suite.
 - **Agent mixing over MCP:** `set_mix`, shown live in the GUI. Also `rename_song`, `cancel_job`.
 - **Library:** rename, delete (a split 4-minute song takes ~320 MB).
 
-### 2. NEXT: short tests that decide step 3 (a day at most, throwaway code)
-| Question | If yes |
+### 2. Short tests (done 2026-12-22)
+| Question | Answer |
 |---|---|
-| Can the engine **retake a region** of a finished song? (It needs its working files, which we delete today: how big are they?) | 3a |
-| Does the planned `bpm` match the audio, and can we find the first beat? (On generated *and* imported songs) | beat grid; 3b lines up |
-| Is `basic-pitch` on our separated stems good enough to use? Is the model's own ABC score better? | step 5 |
+| Can the engine **retake** part of a song? | Yes, but only from a point **to the end**. Needs ~15 KB per second of music, kept with each new song. ~10 s for a 12 s ending, model loaded |
+| Does the planned `bpm` match the audio? | No, up to 2 % off. But the tempo played is steady, so it is **measured** (mix and drums agree within 0.06 BPM). Which beat starts the bar is a guess: the user can shift it |
+| Is `basic-pitch` good enough on our stems? | Yes: 97-100 % of the note time in key on 16 real stems; on known notes through our synth it finds 98-100 %, about 1 in 10 of its notes is extra |
 
-### 3. The big one: whichever tests better goes first
-- **3a. Retake a region:** select a part, regenerate only that. Fixes one bad section of a good song.
-- **3b. Agent-written MIDI tracks:** `create_midi_track` / `get` / `edit` over MCP, played in sync by a built-in
-  SoundFont synth (`rustysynth`), shown as a simple note lane. No extraction needed.
+### 3. Retake and MIDI tracks (built 2026-12-22)
+- **Retake from the playhead** to the end, as a new song ("take 2").
+- **MIDI tracks:** composed by an agent over MCP, or written down from a stem ("→ MIDI"). Rendered by the
+  server to a WAV, so they mix and export like stems.
+- *Left:* editing notes by hand in the GUI; replacing a middle section (the model can't; it would take a splice).
 
-### 4. Loop and game use
-- A/B loop region in the player (snaps to the beat grid if step 2 allows it).
-- Seamless-loop export for games.
+### 4. Loop and game use (built 2026-12-22)
+- A/B loop that snaps to beats; seamless-loop export.
 
-### 5. MIDI and DAW export
-- Audio → MIDI per stem, or the model's score → MIDI, as step 2 decides.
-- Export bundle: aligned stems + `.mid`, BPM and key in the file names.
+### 5. MIDI and DAW export (built 2026-12-22)
+- Stems on the bar grid, `.mid` per MIDI track, BPM and key in the file names.
 
 ### 6. Sharing it
 - A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
-- `studio-mcp` stdio shim that starts studiod on demand; settings; design pass.
+- Done: `studio mcp`, a stdio MCP server that starts studiod on demand.
+- Bundle a SoundFont (GeneralUser GS allows it) so MIDI works out of the box.
+- Settings; design pass.
 
 ### 7. Later
 - Track effects (EQ, reverb, delay): must sound the same in playback and export.

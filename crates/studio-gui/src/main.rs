@@ -102,6 +102,8 @@ pub struct State {
     pub loop_range: Option<(f64, f64)>,
     /// Loop ends stick to beats.
     pub snap: bool,
+    /// Export lined up for a DAW.
+    pub export_daw: bool,
     /// Export only the loop.
     pub export_loop: bool,
     pub export_open: bool,
@@ -168,7 +170,7 @@ impl State {
             live_time: LiveText::new("0:00"),
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
-            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
@@ -581,6 +583,7 @@ impl State {
             mix: self.export_mix,
             original: self.original,
             tracks: Some(tracks),
+            daw: self.export_daw && song.beats.is_some() && !self.export_loop,
             range: self.loop_range.filter(|_| self.export_loop).map(|(a, b)| [a, b]),
             name: None,
         };

@@ -311,7 +311,7 @@ async fn exports_every_format() {
     let source = std::fs::read(&state.song(&id).await.unwrap().audio).unwrap();
     let dest_dir = temp_dir();
     for format in ExportFormat::ALL {
-        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, range: None, name: None };
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, range: None, daw: false, name: None };
         let written = state.export(&id, req).await.unwrap().written;
         assert_eq!(written, [dest_dir.join(format!("dark-synthwave.{}", format.ext()))]);
         // ffmpeg is needed for imports anyway, but don't fail a machine without it.
@@ -324,7 +324,7 @@ async fn exports_every_format() {
             assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
         }
     }
-    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), range: None, name: None };
+    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), range: None, daw: false, name: None };
     assert!(state.export(&id, bad).await.unwrap_err().to_string().contains("split it first"));
     std::fs::remove_dir_all(dest_dir).unwrap();
 }
@@ -432,7 +432,7 @@ async fn the_mix_is_saved_and_exported_as_heard() {
     let url = format!("/api/songs/{id}");
     let dest_dir = temp_dir();
     let export = async |original| {
-        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec![]), range: None, name: None };
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original, tracks: Some(vec![]), range: None, daw: false, name: None };
         state.export(&id, req).await.map(|r| samples(&r.written[0]))
     };
     let original = samples(&state.song(&id).await.unwrap().audio);
@@ -570,7 +570,7 @@ async fn midi_tracks_are_played_mixed_and_exported() {
 
     // The exported mix now has it on top of the stems, and it can be exported alone.
     let dest_dir = temp_dir();
-    let req = |tracks| ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original: false, tracks, range: None, name: Some("x".into()) };
+    let req = |tracks| ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: true, original: false, tracks, range: None, daw: false, name: Some("x".into()) };
     let written = state.export(&id, req(None)).await.unwrap().written;
     assert_eq!(written.len(), 4);
     let (mix, stem) = (samples(&written[0]), samples(&written[1]));
@@ -578,6 +578,16 @@ async fn midi_tracks_are_played_mixed_and_exported() {
     assert!((0..mix.len()).all(|i| (mix[i] as i32 - expected(i)).abs() <= 1));
     state.edit_track_mix(&id, "drums 2", |m| m.mute = true).await.unwrap();
     assert!(!state.song(&id).await.unwrap().is_mixed(), "a muted MIDI track leaves the original as the mix");
+
+    // For a DAW: silence up to a bar line, tempo in the names, the notes as a .mid.
+    http(&state, "PATCH", &url, r#"{"beats": {"bpm": 240, "first": 0.25, "per_bar": 4}}"#).await;
+    let written = state.export(&id, ExportRequest { daw: true, ..req(None) }).await.unwrap().written;
+    let names: Vec<_> = written.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(names, ["x_240bpm-mix.wav", "x_240bpm-drums.wav", "x_240bpm-bass.wav", "x_240bpm-drums-2.wav", "x_240bpm-drums-2.mid"]);
+    let padded = samples(&written[1]);
+    assert!(padded[..72_000].iter().all(|s| *s == 0) && padded[72_000..] == stem, "0.75 s of silence");
+    assert!(state.export(&id, ExportRequest { daw: true, range: Some([0.0, 0.2]), ..req(None) }).await.is_err());
+    http(&state, "PATCH", &url, r#"{"beats": {"bpm": 240, "first": 0, "per_bar": 4}}"#).await;
 
     // Rewrite one bar, transpose, move the grid: the notes keep their time, the mix is kept.
     let track = format!("{url}/midi/drums%202");

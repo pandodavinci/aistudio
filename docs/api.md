@@ -12,12 +12,16 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | GET | `/api/health` | → `{"ok":true}` |
 | GET | `/api/songs` | → `[Song]` newest first |
 | GET | `/api/songs/{id}` | → `Song` |
-| PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo"}}}` → `Song`. A given track's mix is replaced whole |
+| PATCH | `/api/songs/{id}` | `SongEdit` `{"title"?, "beats"?: {"bpm", "first", "per_bar"}, "mix"?: {"drums": {"volume": 0-1.5, "pan": -1..1, "mute", "solo"}}}` → `Song`. A given track's mix is replaced whole |
 | DELETE | `/api/songs/{id}` | → `{"deleted": id}`. Files too, for good. 409 while it is being split |
 | POST | `/api/generate` | `GenerateRequest` → `Job` (queued). `then_split: true` chains a split |
 | POST | `/api/import` | `{"path": "/abs/file.flac", "split": true}` → `Job` (queued) |
 | POST | `/api/songs/{id}/split` | → `Job` (queued). 404 if there is no such song; 409 if it is already split, or a split is queued/running |
-| POST | `/api/songs/{id}/export` | `ExportRequest` `{"dest_dir", "format": "flac"\|"mp3"\|"wav", "mix": true, "original": false, "tracks": [..]\|null, "name"?}` → `{"written": [paths]}`. The full mix is the one set in the mixer, or `Song.audio` with `original`. Runs at once (CPU, not queued), a few seconds |
+| POST | `/api/songs/{id}/export` | `ExportRequest` `{"dest_dir", "format": "flac"\|"mp3"\|"wav", "mix": true, "original": false, "range": [from, to]?, "daw": false, "tracks": [..]\|null, "name"?}` → `{"written": [paths]}`. The full mix is the one set in the mixer, or `Song.audio` with `original`. Runs at once (CPU, not queued), a few seconds |
+| POST | `/api/songs/{id}/retake` | `{"from_secs", "seed"?}` → `Job`: a new song, the same up to there. Needs `Song.can_retake` |
+| POST | `/api/songs/{id}/transcribe` | `{"track": "bass"}` → `Job`: adds a muted MIDI track with that stem's notes |
+| POST | `/api/songs/{id}/midi` | `MidiEdit` (name + notes) → `Song`. Notes are in beats of `Song.beats` (else 120 BPM), 0 = first bar line |
+| PATCH / DELETE | `/api/songs/{id}/midi/{track}` | by id or name. `MidiEdit`: name, program, drums, notes (all, or a `range` of beats), transpose → `Song` |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |
 | POST | `/api/jobs/{id}/cancel` | → `Job`. Any kind of job. Returns at once; a running job becomes `cancelled` when it has stopped (seconds). 404 if there is no such job |

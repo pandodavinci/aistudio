@@ -491,6 +491,9 @@ fn export_panel(s: &State, song: &Song) -> El {
     if let Some((a, b)) = s.loop_range {
         what = what.child(chip("exp-loop".to_string(), &format!("Only the loop ({:.1} s)", b - a), s.export_loop).on_press(|s: &mut State| s.export_loop = !s.export_loop));
     }
+    if song.beats.is_some() && !s.export_loop {
+        what = what.child(chip("exp-daw".to_string(), "For a DAW: on the grid + .mid", s.export_daw).on_press(|s: &mut State| s.export_daw = !s.export_daw));
+    }
     let dest = row().gap(6.0).items_center().child(label("Folder").w(70.0))
         .child(field(&s.export_dir, "export-dir", "/path/to/folder").on_edit(|s: &mut State| &mut s.export_dir).single_line().grow(1.0).w(0.0))
         .child(btn("export-browse".to_string(), "Browse…").on_press(|s: &mut State, tx: &mut Tx| {
@@ -502,7 +505,9 @@ fn export_panel(s: &State, song: &Song) -> El {
                 Err(e) => s.export_msg = Some(Err(format!("folder dialog: {e}"))),
             });
         }));
-    let n = usize::from(s.export_mix) + song.layers().iter().filter(|l| l.name != AUDIO_LAYER && !s.export_skip.contains(&l.name)).count();
+    let n = usize::from(s.export_mix) + song.layers().iter().filter(|l| l.name != AUDIO_LAYER && !s.export_skip.contains(&l.name)).count()
+        // Each MIDI track also comes as a .mid.
+        + if s.export_daw && !s.export_loop && song.beats.is_some() { song.midi.iter().filter(|m| !s.export_skip.contains(&m.name)).count() } else { 0 };
     let go_label = if s.export_busy { "Exporting…".to_string() } else { format!("Export {n} file{}", if n == 1 { "" } else { "s" }) };
     let mut go = btn("export-go".to_string(), &go_label);
     if !s.export_busy && n > 0 { go = go.fill(tok::accent(0, true)).on_press(|s: &mut State| s.export_now()); }

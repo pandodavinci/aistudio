@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use studio_core::*;
 use studio_engine::{CancellationToken, Cancelled, MusicBackend};
 use studio_engine::backend::Retake;
+use studio_engine::encode::Part;
 use studio_engine::stems::AUDIO_FILE;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
@@ -699,9 +700,31 @@ impl AppState {
         let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
         let ext = req.format.ext();
         let mut base = req.name.clone().filter(|n| !n.trim().is_empty()).map(|n| slug(&n)).unwrap_or_else(|| slug(&song.title));
-        if req.range.is_some() {
-            base += "-loop";
-        }
+        let mut midi_files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        let part = match (req.range, req.daw) {
+            (Some(_), true) => bail!("export either a loop or for a DAW"),
+            (Some(range), _) => {
+                base += "-loop";
+                Part::Loop(range)
+            }
+            (None, false) => Part::Whole,
+            (None, true) => {
+                let grid = song.beats.context("this song has no beat grid to line up in a DAW: set its tempo first")?;
+                // The song's first bar line becomes the start of bar 2 (or of bar 1 if it is at 0).
+                let bar_secs = grid.per_bar as f64 * 60.0 / grid.bpm;
+                let pad = if grid.first < 0.001 { 0.0 } else { bar_secs - grid.first };
+                base += &format!("_{}bpm", (grid.bpm * 100.0).round() / 100.0);
+                if let Some((note, scale)) = song.key().and_then(|k| k.split_once(' ')) {
+                    base += &format!("_{note}{}", if scale.starts_with("min") { "m" } else { "" });
+                }
+                let beat_zero = (pad + grid.first) * grid.bpm / 60.0;
+                for m in song.midi.iter().filter(|m| req.tracks.as_ref().is_none_or(|w| w.contains(&m.name))) {
+                    let path = req.dest_dir.join(format!("{base}-{}.mid", slug(&m.name)));
+                    midi_files.push((path, studio_engine::midi_file::write(m, &grid, beat_zero)));
+                }
+                Part::Delayed(pad)
+            }
+        };
         let layers = song.layers();
         // Every stem and MIDI track; the whole audio is the mix's business.
         let all: Vec<&Layer> = layers.iter().filter(|l| l.name != AUDIO_LAYER).collect();
@@ -734,18 +757,18 @@ impl AppState {
         std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
         tracing::info!("export {} as {ext}: {} files -> {}", song.id, jobs.len(), req.dest_dir.display());
         let (format, title, started) = (req.format, song.title.clone(), std::time::Instant::now());
-        let written = tokio::task::spawn_blocking(move || {
+        let mut written = tokio::task::spawn_blocking(move || {
             let mixdown = &mixdown;
             std::thread::scope(|scope| {
                 let handles: Vec<_> = jobs
                     .iter()
-                    .map(|(src, dst, part)| {
-                        let title = if part == "full mix" { title.clone() } else { format!("{title} ({part})") };
+                    .map(|(src, dst, name)| {
+                        let title = if name == "full mix" { title.clone() } else { format!("{title} ({name})") };
                         scope.spawn(move || {
                             let tags = studio_engine::encode::Tags { title: &title, comment: "made with studio" };
                             match &mixdown {
-                                Some(sources) if part == "full mix" => studio_engine::encode::encode_mix(sources, dst, format, &tags, req.range),
-                                _ => studio_engine::encode::encode(src, dst, format, &tags, req.range),
+                                Some(sources) if name == "full mix" => studio_engine::encode::encode_mix(sources, dst, format, &tags, part),
+                                _ => studio_engine::encode::encode(src, dst, format, &tags, part),
                             }
                             .map(|_| dst.clone())
                         })
@@ -755,6 +778,10 @@ impl AppState {
             })
         })
         .await??;
+        for (path, bytes) in midi_files {
+            std::fs::write(&path, bytes).with_context(|| format!("write {}", path.display()))?;
+            written.push(path);
+        }
         tracing::info!("export {} done in {:.1}s", song.id, started.elapsed().as_secs_f32());
         Ok(ExportResult { written })
     }

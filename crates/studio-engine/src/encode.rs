@@ -12,17 +12,37 @@ pub struct Tags<'a> {
     pub comment: &'a str,
 }
 
-/// `range`: only this part, [start, end] in seconds, as a seamless loop.
-pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags, range: Option<[f64; 2]>) -> Result<()> {
-    if format == ExportFormat::Wav && range.is_none() {
+/// What to write of the audio.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Part {
+    Whole,
+    /// [start, end] in seconds, as a seamless loop.
+    Loop([f64; 2]),
+    /// All of it, after this many seconds of silence.
+    Delayed(f64),
+}
+
+impl Part {
+    fn of(self, samples: Vec<i16>, channels: usize, rate: u32) -> Result<Vec<i16>> {
+        match self {
+            Part::Whole => Ok(samples),
+            Part::Loop(range) => cut_loop(&samples, channels, rate, range),
+            Part::Delayed(secs) => {
+                let mut out = vec![0; (secs * rate as f64).round() as usize * channels];
+                out.extend(samples);
+                Ok(out)
+            }
+        }
+    }
+}
+
+pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
+    if format == ExportFormat::Wav && part == Part::Whole {
         std::fs::copy(src, dst).with_context(|| format!("copy to {}", dst.display()))?;
         return Ok(());
     }
     let (samples, channels, rate) = read_i16(src)?;
-    let samples = match range {
-        Some(r) => cut_loop(&samples, channels as usize, rate, r)?,
-        None => samples,
-    };
+    let samples = part.of(samples, channels as usize, rate)?;
     write(&samples, channels, rate, dst, format, tags)
 }
 
@@ -48,7 +68,7 @@ fn cut_loop(samples: &[i16], channels: usize, rate: u32, range: [f64; 2]) -> Res
 }
 
 /// Mix stereo WAVs of the same rate, each with its [left, right] gain, into one file.
-pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags, range: Option<[f64; 2]>) -> Result<()> {
+pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
     let mut sum: Vec<f32> = Vec::new();
     let mut rate = studio_core::SAMPLE_RATE;
     for (src, gains) in sources.iter().filter(|(_, g)| *g != [0.0, 0.0]) {
@@ -66,10 +86,7 @@ pub fn encode_mix(sources: &[(PathBuf, [f32; 2])], dst: &Path, format: ExportFor
         bail!("nothing to hear in the mix: every track is muted or at zero volume");
     }
     let samples: Vec<i16> = sum.into_iter().map(|s| s.round() as i16).collect(); // `as` clips, like the player
-    let samples = match range {
-        Some(r) => cut_loop(&samples, 2, rate, r)?,
-        None => samples,
-    };
+    let samples = part.of(samples, 2, rate)?;
     write(&samples, 2, rate, dst, format, tags)
 }
 

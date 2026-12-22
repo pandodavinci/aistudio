@@ -20,19 +20,26 @@ It has three parts:
    generation, and a song can't be split twice.
 5. **Export:** FLAC, MP3 (320 kbps) or WAV, for the full mix and/or chosen tracks. No ffmpeg
    needed; more formats can be added.
-6. **MCP for agents:** generate, import, split, poll jobs, list songs and models, export, unload.
-7. **Server modes:** app (server + GUI), server only (MCP), or GUI only. The GPU is freed after
+   Also a seamless loop of any part, or a DAW bundle (stems on the bar grid, tempo and key in the
+   file names, MIDI tracks as `.mid`).
+6. **Mix, loop, retake:** volume, pan, mute and solo saved with the song; a beat grid measured from the
+   audio; loop any part; keep a song up to the playhead and generate a new ending.
+7. **MIDI tracks:** turn a stem into notes, or let an agent compose new parts; played in time by a
+   built-in synth (needs a General MIDI `.sf2`: `sudo apt install timgm6mb-soundfont`, or put one in
+   `<data folder>/soundfonts/`).
+8. **MCP for agents:** everything above, live in the open app.
+9. **Server modes:** app (server + GUI), server only (MCP), or GUI only. The GPU is freed after
    10 idle minutes and on exit.
-8. **GUI:**
+10. **GUI:**
    - full-mix waveform with the track lanes aligned under it;
    - mute, solo and volume per track;
    - player bar with seek, and an "Original" A/B toggle;
    - split progress shown in place;
    - export panel;
    - new songs select themselves.
-9. **Logs and test hooks:** GUI, server and engine logs; GUI autotests; offline mock mode; headless
+11. **Logs and test hooks:** GUI, server and engine logs; GUI autotests; offline mock mode; headless
    screenshots.
-10. **CLI and REST API** for development.
+12. **CLI and REST API** for development.
 
 Details, code pointers and how each feature was verified: [docs/PROTOTYPE.md](docs/PROTOTYPE.md).
 
@@ -117,17 +124,14 @@ Timings on an RTX 3060:
 With the server running:
 ```sh
 claude mcp add --transport http studio http://127.0.0.1:7777/mcp
+# or, to have the agent start the server by itself (after `cargo build --release`):
+claude mcp add studio -- "$PWD/target/release/studio" mcp
 ```
 
 Tools:
-- `generate_music`
-- `import_audio`
-- `split_tracks`
-- `get_job`
-- `list_songs`
-- `list_models`
-- `export` (flac/mp3/wav into any folder)
-- `unload_models`
+- Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `export`
+- Mix and notes: `set_mix`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`
+- Jobs and GPU: `get_job`, `cancel_job`, `list_models`, `unload_models`
 
 Jobs are asynchronous: start a job, then poll `get_job`. To call one tool by hand:
 `python3 scripts/mcp_call.py <tool> '<json>'`.
