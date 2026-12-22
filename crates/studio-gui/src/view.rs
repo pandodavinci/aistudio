@@ -526,12 +526,12 @@ fn export_panel(s: &State, song: &Song) -> El {
         .child(formats).child(what).child(dest).child(actions)
 }
 
-/// Bottom player: transport, seek bar, selected song, model state.
+/// The player, above the tracks and outside their scroll: transport, seek bar, model state.
 fn player_bar(s: &State) -> El {
     let t = tok::theme(true);
     let ms = match s.model_state { Some(ModelState::Ready) => "model: loaded in GPU", Some(ModelState::Loading) => "model: loading…",
         Some(ModelState::Unloaded) => "model: unloaded", None => "model: ?" };
-    let (title, dur) = s.song().map(|x| (x.title.clone(), mm(x.duration_secs))).unwrap_or(("no song selected".into(), "0:00".into()));
+    let dur = s.song().map_or("0:00".to_string(), |x| mm(x.duration_secs));
     let seek = el().key("seekbar").grow(1.0).h(14.0).radius(4.0).fill(t.control_off).cursor(rune::Cursor::Pointer)
         .child(canvas_live(&s.live_progress).w_full().h_full())
         .on_drag(|s: &mut State, d: &mut Drag, _: &mut Tx| s.seek((d.x / d.w.max(1.0)).clamp(0.0, 1.0)));
@@ -541,7 +541,6 @@ fn player_bar(s: &State) -> El {
         .child(text("0:00").key("clock").w(40.0).font(type_::BODY).color(t.text).live_text(&s.live_time))
         .child(seek)
         .child(text(dur).w(40.0).font(type_::BODY).color(t.text_secondary))
-        .child(text(title).w(220.0).font(type_::BODY).color(t.text).truncate())
         .child(el().size(10.0, 10.0).radius(5.0).fill(if s.online { GREEN } else { RED }))
         .child(label(if s.online { "online" } else { "offline" }))
         .child(label(ms))
@@ -555,8 +554,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = tok::theme(true);
     col().w_full().h_full().fill(t.bg)
         .child(generate_panel(s))
-        .child(row().grow(1.0).min_h(0.0).child(sidebar(s)).child(song_view(s)))
-        .child(player_bar(s))
+        .child(row().grow(1.0).min_h(0.0).child(sidebar(s))
+            .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(player_bar(s)).child(song_view(s))))
         .on_drop_files(|s: &mut State, files, _| for f in files {
             log!("file dropped: {}", f.display());
             api::import_path(&s.inbox, f, true)

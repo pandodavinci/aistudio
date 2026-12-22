@@ -107,7 +107,7 @@ Where: `mcp.rs`.
 | Songs sidebar: newest first, ▤ when split, "splitting… N%" | `view.rs` `sidebar` | ✅ |
 | Song view: full-mix waveform with playhead (click/drag to seek), track lanes aligned with it (same left column), M / S / volume, hide silent tracks | `view.rs` `song_view`, `lane_view` | ✅ snapshot; ✅ user used solo and seek |
 | Split button in place, becomes "Splitting… N%"; lanes appear by themselves when done | `view.rs`; `main.rs` `on_song_event` | ✅ autotest `split` |
-| Playback: stems mix when split, "Original" A/B toggle, bottom player bar (play/pause, to start, time, seek bar), Space toggles (not in a text field, no key repeat) | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); Space in `cargo test` |
+| Playback: stems mix when split, "Original" A/B toggle, player bar above the tracks (play/pause, to start, time, seek bar), Space toggles (not in a text field, no key repeat) | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); Space in `cargo test` |
 | Cancel button next to every running or queued job: status line (generate), song view (split), import box (import, with its progress) | `view.rs` `cancel_btn`; `main.rs` `cancel_job` | ✅ clicked headlessly against a live server; `cargo test` |
 | Saved mix: volume, pan, mute, solo per track; "Reset mix"; export writes "Your mix" | `main.rs` `change_mix`; `encode.rs` `encode_mix` | ✅ live: MCP pan + GUI mute, exported file compared with a separate mixdown |
 | Beat grid, bar shift, A/B loop with snap, loop export | `beats.rs`; `audio.rs`; `view.rs` `ruler` | ✅ 5 real songs; loop dragged in the real app; `cargo test`. ⬜ by ear |
