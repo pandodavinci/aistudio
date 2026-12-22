@@ -21,7 +21,7 @@ is split. Two decoupled operations make songs (generate, import); one adds track
 | POST | `/api/songs/{id}/retake` | `{"from_secs", "seed"?}` → `Job`: a new song, the same up to there. Needs `Song.can_retake` |
 | POST | `/api/songs/{id}/transcribe` | `{"track": "bass"}` → `Job`: adds a muted MIDI track with that stem's notes |
 | POST | `/api/songs/{id}/midi` | `MidiEdit` (name + notes) → `Song`. Notes are in beats of `Song.beats` (else 120 BPM), 0 = first bar line |
-| PATCH / DELETE | `/api/songs/{id}/midi/{track}` | by id or name. `MidiEdit`: name, program, drums, notes (all, or a `range` of beats), transpose → `Song` |
+| PATCH / DELETE | `/api/songs/{id}/midi/{track}` | by id or name. `MidiEdit`: name, drums, `synth` (a `Patch`) or `kit` (a `DrumKit`), or `program` (SoundFont), notes (all, or a `range` of beats), transpose → `Song` |
 | GET | `/api/jobs` | → `[Job]` newest first |
 | GET | `/api/jobs/{id}` | → `Job` |
 | POST | `/api/jobs/{id}/cancel` | → `Job`. Any kind of job. Returns at once; a running job becomes `cancelled` when it has stopped (seconds). 404 if there is no such job |

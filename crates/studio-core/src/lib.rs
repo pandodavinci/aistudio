@@ -107,7 +107,7 @@ pub struct RetakeOf {
 /// Body of `POST /api/songs/{id}/transcribe`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeRequest {
-    /// A stem, not the drums.
+    /// A stem.
     pub track: String,
 }
 
@@ -309,6 +309,9 @@ pub struct Song {
     pub beats: Option<Beats>,
     #[serde(default)]
     pub beats_measured: bool,
+    /// The user or an agent set the grid: never changed by measuring again.
+    #[serde(default)]
+    pub beats_by_hand: bool,
     /// The model can continue it from any point (set by the server).
     #[serde(default)]
     pub can_retake: bool,

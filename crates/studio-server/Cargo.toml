@@ -26,6 +26,7 @@ tower-http = { version = "0.6", features = ["trace"] }
 clap = { version = "4", features = ["derive", "env"] }
 
 [dev-dependencies]
+studio-synth.workspace = true
 async-trait = "0.1"
 hound.workspace = true
 tower = { version = "0.5", features = ["util"] }

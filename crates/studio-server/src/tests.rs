@@ -346,6 +346,7 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         audio_mix: Default::default(),
         beats: None,
         beats_measured: false,
+        beats_by_hand: false,
         can_retake: false,
         created_at: 1,
     };
@@ -638,4 +639,25 @@ async fn sounds_are_editable() {
     for bad in [r#"{"kit": {"pieces": {"gong": {}}}}"#, r#"{"synth": {"cutof": 5}}"#] {
         assert!(http(&state, "PATCH", &format!("{url}/beat"), bad).await.0.is_client_error(), "{bad}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drum_stem_becomes_a_drum_track() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    // Kicks at 0.1 and 0.3 s, a snare at 0.2 s: played by the drum machine into the stem.
+    let hit = |start, pitch| studio_synth::Played { start, end: start + 0.05, pitch, velocity: 110 };
+    let audio = studio_synth::drums(&[hit(0.1, 36), hit(0.2, 38), hit(0.3, 36)], &DrumKit::default(), 0.5);
+    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(data_dir().join("songs").join(&id).join("stems/drums.wav"), spec).unwrap();
+    audio.iter().flatten().for_each(|s| w.write_sample((s * 32767.0) as i16).unwrap());
+    w.finalize().unwrap();
+    let job = state.submit(JobSpec::Transcribe { song_id: id.clone(), track: "drums".into() }).await.unwrap();
+    let done = finished(&state, &job.id).await;
+    assert_eq!(done.status, JobStatus::Done, "{:?}", done.error);
+    let m = &state.song(&id).await.unwrap().midi[0];
+    assert!(m.drums && m.mix.mute && m.name == "drums notes");
+    let grid = state.song(&id).await.unwrap().grid();
+    let hits: Vec<_> = m.notes.iter().map(|n| (n.pitch, (grid.secs(n.start) * 10.0).round() as i32)).collect();
+    assert_eq!(hits, [(36, 1), (38, 2), (36, 3)]);
 }

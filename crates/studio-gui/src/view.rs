@@ -325,7 +325,7 @@ fn lane_view(s: &State, i: usize, song: &Song) -> El {
         let id = m.id.clone();
         name = name.child(small(format!("sound/{i}"), "Sound").on_press(move |s: &mut State| s.open_editor(&id, true)));
         name = name.child(small(format!("del-midi/{i}"), "×").label(format!("delete {}", l.name)).on_press(move |s: &mut State| s.delete_midi(i)));
-    } else if l.name != "drums" && l.name != AUDIO_LAYER {
+    } else if l.name != AUDIO_LAYER {
         name = name.child(small(format!("to-midi/{i}"), "→ MIDI").on_press(move |s: &mut State| s.transcribe(i)));
     }
     let header = col().w(HEADER_W).gap(4.0).padding(6.0).fill(t.card)

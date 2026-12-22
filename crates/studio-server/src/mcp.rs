@@ -123,7 +123,7 @@ pub struct MixArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateMidiArgs {
     pub song_id: String,
-    /// e.g. "synth lead".
+    /// e.g. "synth lead". Gets a number if the song already has a track of that name (the answer says).
     pub name: String,
     /// A preset of the built-in synth, or of the drum machine for drums (names in list_sounds). Refine it with set_sound.
     #[serde(default)]
@@ -215,6 +215,20 @@ fn notes(rows: Vec<Vec<f64>>) -> Result<Vec<Note>, String> {
     rows.into_iter().map(note).collect()
 }
 
+/// 32-bit numbers as people write them: 0.05, not 0.05000000074505806.
+fn short(mut v: serde_json::Value) -> serde_json::Value {
+    match &mut v {
+        serde_json::Value::Object(m) => m.values_mut().for_each(|x| *x = short(x.take())),
+        serde_json::Value::Number(n) => return json!((n.as_f64().unwrap_or(0.0) * 1e4).round() / 1e4),
+        _ => {}
+    }
+    v
+}
+
+fn no_track(song: &Song) -> String {
+    err(format!("no such MIDI track; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()))
+}
+
 fn preset(edit: &mut MidiEdit, drums: bool, name: &str) -> Result<(), String> {
     let known = if drums {
         edit.kit = DrumKit::preset(name);
@@ -251,7 +265,7 @@ fn change_sound(edit: &mut MidiEdit, change: serde_json::Map<String, serde_json:
 /// A MIDI track without its notes.
 fn midi_summary(song: &Song, id: &str) -> serde_json::Value {
     let Some(m) = song.midi.iter().find(|m| m.id == id) else { return json!(null) };
-    json!({"song_id": song.id, "id": m.id, "track": m.name, "drums": m.drums, "sound": if m.drums { json!(m.kit) } else { json!(m.synth) }, "note_count": m.notes.len(), "grid": song.grid()})
+    json!({"song_id": song.id, "id": m.id, "track": m.name, "drums": m.drums, "sound": short(if m.drums { json!(m.kit) } else { json!(m.synth) }), "note_count": m.notes.len(), "grid": song.grid()})
 }
 
 #[derive(Clone)]
@@ -307,7 +321,7 @@ impl StudioMcp {
         queued(self.state.submit(JobSpec::Retake { song_id: a.song_id, from_secs: a.from_secs, seed: a.seed }).await)
     }
 
-    #[tool(description = "Write down the notes of one stem of a split song (not the drums) as a new MIDI track, muted at first. Returns a job; poll get_job, then read the notes with get_midi_track.")]
+    #[tool(description = "Write down the notes of one stem of a split song as a new MIDI track, muted at first. Drums become kick, snare and hi-hat hits (hats under other hits are missed). Returns a job; poll get_job, then read the notes with get_midi_track.")]
     async fn extract_midi(&self, Parameters(a): Parameters<TrackArgs>) -> String {
         queued(self.state.submit(JobSpec::Transcribe { song_id: a.song_id, track: a.track }).await)
     }
@@ -316,7 +330,7 @@ impl StudioMcp {
     async fn get_midi_track(&self, Parameters(a): Parameters<GetMidiArgs>) -> String {
         let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
         let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else {
-            return err(format!("no such MIDI track; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()));
+            return no_track(&song);
         };
         let range = a.from_beat.unwrap_or(f64::NEG_INFINITY)..a.to_beat.unwrap_or(f64::INFINITY);
         let rows: Vec<_> = m.notes.iter().filter(|n| range.contains(&n.start)).map(|n| json!([n.start, n.duration, n.pitch, n.velocity])).collect();
@@ -378,7 +392,7 @@ impl StudioMcp {
     #[tool(description = "Design the sound of a MIDI track: pick a preset and/or change parameters of the built-in synth or drum machine (see list_sounds). The user hears it at once. Returns the full sound.")]
     async fn set_sound(&self, Parameters(a): Parameters<SoundArgs>) -> String {
         let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
-        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else { return err("no such MIDI track") };
+        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else { return no_track(&song) };
         let mut edit = MidiEdit { program: a.program, ..Default::default() };
         if a.program.is_none() {
             if m.drums { edit.kit = Some(m.kit.clone().unwrap_or_default()) } else { edit.synth = Some(m.synth.clone().unwrap_or_else(|| Patch::for_program(m.program))) }

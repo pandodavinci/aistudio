@@ -24,9 +24,9 @@ It has three parts:
    file names, MIDI tracks as `.mid`).
 6. **Mix, loop, retake:** volume, pan, mute and solo saved with the song; a beat grid measured from the
    audio; loop any part; keep a song up to the playhead and generate a new ending.
-7. **MIDI tracks:** turn a stem into notes, or let an agent compose new parts; played in time by a
-   built-in synth (needs a General MIDI `.sf2`: `sudo apt install timgm6mb-soundfont`, or put one in
-   `<data folder>/soundfonts/`).
+7. **Notes, synth and drum machine:** turn a stem (drums too) into notes, write your own in a note editor or
+   step grid, or let an agent compose. Played by a built-in waveform synth and drum machine, every
+   parameter adjustable, the same on every OS. No sample files needed.
 8. **MCP for agents:** everything above, live in the open app.
 9. **Server modes:** app (server + GUI), server only (MCP), or GUI only. The GPU is freed after
    10 idle minutes and on exit.
@@ -130,7 +130,7 @@ claude mcp add studio -- "$PWD/target/release/studio" mcp
 
 Tools:
 - Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `export`
-- Mix and notes: `set_mix`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`
+- Mix and notes: `set_mix`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`, `list_sounds`, `set_sound`
 - Jobs and GPU: `get_job`, `cancel_job`, `list_models`, `unload_models`
 
 Jobs are asynchronous: start a job, then poll `get_job`. To call one tool by hand:

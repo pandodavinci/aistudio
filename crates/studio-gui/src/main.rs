@@ -215,9 +215,9 @@ impl State {
                 path: dir.join("stems").join("drums.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
-                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, can_retake: true, created_at: 2 },
+                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 2 },
             Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
-                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, can_retake: false, created_at: 1 },
+                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 1 },
         ];
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
@@ -936,7 +936,7 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
-            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, can_retake: true, created_at: 0 }
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), beats: None, beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 0 }
     }
 
     /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.

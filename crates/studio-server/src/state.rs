@@ -163,9 +163,6 @@ impl AppState {
             JobSpec::Transcribe { song_id: id, track } => {
                 let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
                 stem(&song, track)?;
-                if track == "drums" {
-                    bail!("drums have no pitch to write down as notes");
-                }
                 song_id = Some(id.clone());
             }
             JobSpec::Split { song_id: id } => {
@@ -308,7 +305,7 @@ impl AppState {
                 self.change_song(song_id, |s| {
                     // If the grid moved meanwhile, the notes keep their time.
                     let now = s.grid();
-                    for n in &mut new.notes {
+                    for n in new.notes.iter_mut().filter(|_| now != grid) {
                         n.start = now.at(grid.secs(n.start));
                         n.duration *= now.bpm / grid.bpm;
                     }
@@ -395,14 +392,10 @@ impl AppState {
                     bail!("a beat grid needs a bpm of 20-400 and 1-16 beats per bar");
                 }
                 // The first bar line of the song, wherever the given one is.
-                let (old, new) = (song.grid(), Beats { first: b.first.rem_euclid(b.per_bar as f64 * 60.0 / b.bpm), ..b });
-                // Notes keep sounding when they did.
-                for n in song.midi.iter_mut().flat_map(|m| &mut m.notes) {
-                    n.start = new.at(old.secs(n.start));
-                    n.duration *= new.bpm / old.bpm;
-                }
-                song.beats = Some(new);
+                let new = Beats { first: b.first.rem_euclid(b.per_bar as f64 * 60.0 / b.bpm), ..b };
+                move_grid(song, new);
                 song.beats_measured = true;
+                song.beats_by_hand = true;
             }
             tracing::info!("song {} edited: {:?}", song.id, song.title);
             Ok(())
@@ -609,6 +602,7 @@ impl AppState {
             audio_mix: Default::default(),
             beats,
             beats_measured: true,
+            beats_by_hand: false,
             can_retake,
             created_at: now(),
         })
@@ -651,6 +645,7 @@ impl AppState {
             audio_mix: Default::default(),
             beats,
             beats_measured: true,
+            beats_by_hand: false,
             can_retake: false,
             created_at: now(),
         };
@@ -660,11 +655,29 @@ impl AppState {
 
     async fn run_transcribe(self: &Shared, job_id: &str, song_id: &str, track: &str, cancel: &CancellationToken) -> Result<String> {
         let song = self.song(song_id).await.context("the song was deleted")?;
-        let work = studio_engine::transcribe::transcribe(&stem(&song, track)?.path, track, self.progress(job_id, false));
-        let heard = or_cancelled(cancel, work).await?;
+        let path = stem(&song, track)?.path.clone();
+        let drums = track == "drums";
+        let heard = if drums {
+            self.progress(job_id, false)("listening to the drums", None);
+            tokio::task::spawn_blocking(move || studio_engine::drum_hits::find(&path)).await??
+        } else {
+            or_cancelled(cancel, studio_engine::transcribe::transcribe(&path, track, self.progress(job_id, false))).await?
+        };
         if heard.is_empty() {
             bail!("no notes found in {track}");
         }
+        // Songs split before the app listened to the snare.
+        if drums
+            && !song.beats_by_hand
+            && let Some(better) = song.beats.and_then(|b| studio_engine::drum_hits::bars(&heard, &b))
+        {
+            self.change_song(song_id, |s| {
+                move_grid(s, better);
+                Ok(())
+            })
+            .await?;
+        }
+        let song = self.song(song_id).await.context("the song was deleted")?;
         let grid = song.grid();
         let note = |n: studio_engine::transcribe::HeardNote| {
             Note { start: grid.at(n.start), duration: (n.end - n.start) * grid.bpm / 60.0, pitch: n.pitch, velocity: n.velocity }
@@ -672,6 +685,7 @@ impl AppState {
         let sound = match track { "bass" => "sub bass", "vocals" => "soft lead", "guitar" => "pluck", "piano" => "keys", _ => "strings" };
         let edit = MidiEdit {
             name: Some(format!("{track} notes")),
+            drums: Some(drums),
             synth: Patch::preset(sound),
             notes: Some(heard.into_iter().map(note).collect()),
             ..Default::default()
@@ -681,13 +695,27 @@ impl AppState {
         Ok(song_id.to_string())
     }
 
+    /// The song's grid with the bar lines where the snare says, if it says something else.
+    async fn bars_by_snare(&self, drums: &Path, song_id: &str) -> Option<Beats> {
+        let grid = self.song(song_id).await?.beats?;
+        let drums = drums.to_path_buf();
+        let hits = tokio::task::spawn_blocking(move || studio_engine::drum_hits::find(&drums)).await.ok()?.ok()?;
+        let better = studio_engine::drum_hits::bars(&hits, &grid)?;
+        tracing::info!("bar lines moved by the snare: first {:.3} -> {:.3}", grid.first, better.first);
+        Some(better)
+    }
+
     async fn run_split(self: &Shared, job_id: &str, song_id: &str, cancel: &CancellationToken) -> Result<String> {
         let song = self.song(song_id).await.context("the song was deleted")?;
         self.free_vram_for_split().await;
         let dir = paths::songs_dir().join(song_id);
         let sep = or_cancelled(cancel, studio_engine::stems::separate(&song.audio, &dir, self.progress(job_id, false))).await?;
+        let bars = self.bars_by_snare(&dir.join("stems").join("drums.wav"), song_id).await;
         self.change_song(song_id, |song| {
             song.tracks = retarget(sep.tracks, &dir);
+            if let Some(b) = bars.filter(|_| !song.beats_by_hand) {
+                move_grid(song, b);
+            }
             tracing::info!("song {} split: {} tracks", song.id, song.tracks.len());
             Ok(())
         })
@@ -839,6 +867,16 @@ fn stem<'a>(song: &'a Song, name: &str) -> Result<&'a Track> {
 fn mix_of<'a>(song: &'a mut Song, name: &str) -> Result<&'a mut TrackMix> {
     let hint = if song.is_split() { "" } else { " (split it first)" };
     song.mix_mut(name).with_context(|| format!("the song has no track {name:?}{hint}"))
+}
+
+/// A new beat grid; notes keep sounding when they did.
+fn move_grid(song: &mut Song, new: Beats) {
+    let old = song.grid();
+    for n in song.midi.iter_mut().flat_map(|m| &mut m.notes) {
+        n.start = new.at(old.secs(n.start));
+        n.duration *= new.bpm / old.bpm;
+    }
+    song.beats = Some(new);
 }
 
 /// By id or name.
@@ -1036,6 +1074,7 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
             audio_mix: Default::default(),
             beats: None,
             beats_measured: false,
+            beats_by_hand: false,
             can_retake: false,
             created_at: g.created_at,
         })?;
@@ -1078,6 +1117,7 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
                 audio_mix: Default::default(),
                 beats: None,
                 beats_measured: false,
+            beats_by_hand: false,
                 can_retake: false,
                 created_at: p.created_at,
             })?;

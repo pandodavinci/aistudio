@@ -90,20 +90,21 @@ idle unload, cancel, crash recovery, `cargo test` suite.
 ### 5. MIDI and DAW export (built 2026-12-22)
 - Stems on the bar grid, `.mid` per MIDI track, BPM and key in the file names.
 
-### 6. NEXT: edit notes and drums in the app
-- **Note editor:** open a MIDI track large; add, move, stretch and delete notes, set how hard they are played,
-  snap to the grid, undo. Changes are heard after a moment (the server renders the track again).
-- **Drum machine:** the same track type shown as a step grid (kick, snare, hats… by 16 steps per bar), with
-  "new drum track" and copying a bar.
-- **New MIDI track** from the app, not only from an agent or a stem.
+### 6. Synth, drum machine and editing (built 2026-12-22)
+Goal (user): sounds and notes fully editable, on any machine and OS, with AI help.
+- **Our own waveform synth and drum machine**, no sample files; every parameter in the app and over MCP.
+- **Note editor and step grid.** *Left:* selecting several notes, copy and paste, dragging velocity.
 
-### 7. Drums to MIDI
-- Find the hits on the drum stem and sort them into kick, snare and hi-hat, into the same step grid. Test the
-  accuracy first on known patterns; toms and cymbals are less certain.
+### 7. Drums to MIDI (built 2026-12-22)
+- Kick, snare and hats. *Left:* toms and cymbals; hats hidden under other hits.
 
-### 8. Better sounds
-- Pick a SoundFont and a drum kit; bundle one so MIDI works out of the box (GeneralUser GS allows it).
-- Track effects (EQ, reverb, delay): must sound the same in playback and export.
+### 8. NEXT: AI that works on the notes
+- **Today:** any MCP agent (Claude Code…) can read, write and edit notes, design sounds and mix, live in the app.
+- **In the app:** a box on each track, "make the second half busier", "a bassline that follows the kick". Two ways
+  to run it, to be decided by the user: an agent they already have, or a small local model (private, offline, but
+  must fit next to the music model and be good enough: test first).
+- **Give it better ears:** chords and sections per bar, so it writes parts that fit.
+- Undo for an agent's changes, and showing what it changed.
 
 ### 9. Disk space
 - Stems as FLAC: a split 4-minute song takes ~320 MB as WAV, roughly half as FLAC.
@@ -111,6 +112,7 @@ idle unload, cancel, crash recovery, `cargo test` suite.
 
 ### 10. Sharing it
 - A basic Windows run **as soon as someone can do it**; then Job Objects, bundled ffmpeg, `rune bundle` installer.
+- Effects on stems too (the synth's are done): must sound the same in playback and export.
 - Settings; design pass. (Done: `studio mcp`, which starts studiod on demand.)
 
 ### Later

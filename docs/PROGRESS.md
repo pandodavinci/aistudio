@@ -96,6 +96,9 @@ Read this first when resuming. Update it and commit after every finished piece.
 - Retake, beat grid, loops, MIDI tracks, DAW export, `studio mcp`. Details and measurements in ROADMAP.md.
 - Songs made before today can't be retaken (their checkpoints were not kept).
 
+## Synth, drum machine, editors, drums to MIDI (2026-12-22)
+- ROADMAP steps 6 and 7. SoundFonts are now optional; new tracks use the built-in sounds.
+
 ## Next action
-- ROADMAP step 6: the note editor and drum grid (user request).
-- Disk: `target/debug` had grown to 18 GB; the dev profile now keeps no debugger data for dependencies (2.5 GB).
+- The user listens to and plays with the sounds; presets are tuned by numbers so far, not by ear.
+- ROADMAP step 8: decide how AI help runs inside the app.

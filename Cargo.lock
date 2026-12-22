@@ -3036,6 +3036,7 @@ dependencies = [
  "serde_json",
  "studio-core",
  "studio-engine",
+ "studio-synth",
  "tokio",
  "tower",
  "tower-http",

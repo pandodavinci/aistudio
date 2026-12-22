@@ -70,6 +70,7 @@ Before an import, studiod unloads Flash if VRAM is short. Every state change goe
 | `retake_song` | keep a song up to a point, generate the rest again → `job_id` |
 | `extract_midi` | a stem's notes as a MIDI track → `job_id` |
 | `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track` | compose; notes are `[start_beat, duration, pitch, velocity]` |
+| `list_sounds`, `set_sound` | presets and parameters of the synth and drum machine; design a track's sound |
 | `set_mix` | one track's volume, pan, mute, solo; live in the GUI |
 | `rename_song`, `cancel_job` | as named (deleting is left to the user, in the GUI) |
 | `unload_models` | free the GPU now |
@@ -135,6 +136,11 @@ exports the original file, not the sum of the stems.
   `None` if nothing stands out. Everything musical (loops, notes, DAW export) uses `Song::grid()`.
 - **MIDI tracks** hold notes in beats. The server renders them (`synth.rs`) to `midi/<new id>.wav`: a new
   file name per change tells the GUI what to reload. `Song::layers()` is the one list of what plays.
+- **Sounds are data** (`studio-core` `sound.rs`): plain numbers with a table of limits and meanings (`PARAMS`) that
+  the sliders, `list_sounds` and the server's checks all use. A new parameter = one field, one line in the
+  table, and its use in `studio-synth`. Rendering is deterministic: no files, no OS audio features.
+- **The editor owns its copy** while something is unsaved or being saved (one save at a time); otherwise it
+  shows what the server says, so an agent's changes appear.
 - **Loops** blend their last 10 ms into what precedes their start, in the player and in `encode.rs` alike.
 - **Retake:** `retake.npz` (the engine's checkpoint) and `retake.json` (its options) sit next to
   `audio.wav`; the raw audio the engine wants is rebuilt from the WAV.

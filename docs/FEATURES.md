@@ -23,16 +23,17 @@ Models are pluggable backends (`MusicBackend`). The default one is **ACE Music V
 open-source `acemusic` engine with the Hugging Face weights, both installed by Studio on first use.
 Studio drives it over its JSON-Lines stdio protocol and never modifies it.
 
-Size: about 7,900 lines (Rust + Python, tests included).
+Size: about 10,000 lines (Rust + Python, tests included).
 
 ## Code map
 
 | Crate / folder | Role |
 |---|---|
 | `crates/studio-core` | Shared serde types (`Song`, `Track`, `MidiTrack`, `Beats`, `Job`, `JobSpec`, `Event`, `ExportRequest`, …), what the mixer plays (`Song::layers`, `mix_gains`), `paths`, `slug` |
-| `crates/studio-engine` | `MusicBackend` trait + ACE engine bridge (`backend.rs`, `flash.rs`), process isolation/kill (`process.rs`), stems worker wrapper (`stems.rs`), transcription worker wrapper (`transcribe.rs`), beat grid (`beats.rs`), synth (`synth.rs`), `.mid` writer (`midi_file.rs`), encoders, mixdown and loops (`encode.rs`), VRAM query (`gpu.rs`), f32→WAV (`audio.rs`) |
+| `crates/studio-engine` | `MusicBackend` trait + ACE engine bridge (`backend.rs`, `flash.rs`), process isolation/kill (`process.rs`), stems worker wrapper (`stems.rs`), transcription worker wrapper (`transcribe.rs`), beat grid (`beats.rs`), rendering of MIDI tracks (`synth.rs`), drum listener (`drum_hits.rs`), `.mid` writer (`midi_file.rs`), encoders, mixdown and loops (`encode.rs`), VRAM query (`gpu.rs`), f32→WAV (`audio.rs`) |
 | `crates/studio-server` | `studiod`: job queue + library (`state.rs`), REST/WS (`api.rs`), MCP (`mcp.rs`), startup/shutdown/args (`main.rs`) |
-| `crates/studio-gui` | Rune GUI: state + logic (`main.rs`), layout (`view.rs`), HTTP/WS client (`api.rs`), cpal mixer (`audio.rs`), waveform peaks (`waveform.rs`), session log (`log.rs`) |
+| `crates/studio-synth` | The built-in synth (`voice.rs`), drum machine (`drums.rs`) and effects (`fx.rs`): notes + a sound → audio. Pure Rust, no files. Used by the server to render tracks and by the GUI to preview notes |
+| `crates/studio-gui` | Rune GUI: state + logic (`main.rs`), layout (`view.rs`), HTTP/WS client (`api.rs`), cpal mixer (`audio.rs`), waveform peaks (`waveform.rs`), note editor, drum machine and sound panel (`editor.rs`), session log (`log.rs`) |
 | `crates/studio-cli` | `studio models / generate / import / beats` without the server; `studio mcp` (`mcp.rs`) relays stdio to the server |
 | `worker/` | `stems.py` (audio-separator, htdemucs_6s) and `midi.py` (basic-pitch ONNX) with their uv project; `music/` for the engine: uv project and `download.py` |
 | `scripts/` | `run.sh` / `run.ps1` launchers, `mcp_call.py` (call one MCP tool) |
@@ -89,13 +90,13 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 
 ### 6. MCP (for other agents)
 Streamable HTTP at `http://127.0.0.1:7777/mcp` (rmcp), or stdio through `studio mcp`, which starts the
-server if needed. Where: `mcp.rs` in `studio-server` and in `studio-cli`. 17 tools:
+server if needed. Where: `mcp.rs` in `studio-server` and in `studio-cli`. 19 tools:
 - Songs: `generate_music`, `import_audio`, `split_tracks`, `retake_song`, `list_songs`, `rename_song`, `export`
-- Mix and notes: `set_mix`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`
+- Mix and notes: `set_mix`, `extract_midi`, `create_midi_track`, `get_midi_track`, `edit_midi_track`, `delete_midi_track`, `list_sounds`, `set_sound`
 - Jobs and GPU: `get_job`, `cancel_job`, `list_models`, `unload_models`
 
 There is deliberately no tool to delete a song.
-- ✅ Called over raw JSON-RPC (`scripts/mcp_call.py`): the first eight tools, `set_mix`, `create_midi_track`, `get_midi_track`.
+- ✅ Called over raw JSON-RPC (`scripts/mcp_call.py`): the first eight tools, `set_mix`, `create_midi_track`, `get_midi_track`, `list_sounds`, `set_sound`.
 - ✅ `studio mcp`: starts the server, relays calls and errors, reconnects after the server was killed.
 - ⬜ `retake_song`, `extract_midi`, `edit_midi_track`, `delete_midi_track`, `rename_song`, `cancel_job`: same code as the tested REST calls, not called as tools.
 - ⬜ Not run from a real Claude Code session (its CLI login had expired on this machine).
@@ -133,8 +134,16 @@ There is deliberately no tool to delete a song.
 | A/B loop: drag on the ruler, snaps to beats | `main.rs` `drag_loop`; `audio.rs` `set_loop` | ✅ dragged in the real app; no step at the seam in `cargo test`. ⬜ confirmed by ear |
 | Seamless loop export | `encode.rs` `cut_loop` | ✅ `cargo test` |
 | Retake from the playhead: a new song, the same up to there, newly composed to the end | `backend.rs` `retake`; `state.rs` `run_retake` | ✅ live, and a retake of a retake; 7–10 s with the model loaded |
-| MIDI tracks: composed by an agent, played by the built-in General MIDI synth, note lanes, choice of 14 instruments | `synth.rs` `render`; `state.rs` `write_midi`; `view.rs` `note_lane` | ✅ live; `cargo test` (skipped without a SoundFont) |
-| "→ MIDI": the notes of a pitched stem | `transcribe.rs`; `worker/midi.py` | ✅ used and liked by the user. Known notes: 98–100 % found, about 1 in 10 extra. 97–100 % of note time in key on 16 real stems |
+| MIDI tracks: made in the app ("+ Synth track", "+ Drum machine"), by an agent, or from a stem; note lanes | `state.rs` `write_midi`; `synth.rs` `render`; `view.rs` `note_lane` | ✅ live; `cargo test` |
+| Built-in synth: two oscillators, FM, sub, noise, filter with sweep, envelope, vibrato, drive, chorus, delay in time, reverb; 12 presets, 19 numbers and 2 waves, all editable. The same on every OS | `studio-synth`; `studio-core` `sound.rs` (`Patch`) | ✅ pitch, level and silence in `cargo test`; 4 min with 2,000 notes in ~1.3 s. ⬜ by ear |
+| Built-in drum machine: 12 synthesised pieces, each with level, tune and decay; kit punch, snap, drive, tone, reverb; 6 kits | `studio-synth` `drums.rs`; `DrumKit` | ✅ `cargo test`. ⬜ by ear |
+| Sampled General MIDI instruments instead, where the machine has a SoundFont | `synth.rs` `soundfont` | ✅ optional: the live check ran without one |
+| Note editor: add, move, stretch, delete, strength, snap, "Tidy up" (quantise), repeat bars, undo/redo; follows playback; hears each note at once | `editor.rs` | ✅ logic in `cargo test`; snapshot |
+| Drum step grid, 16 per bar: click or paint | `editor.rs` `drag_steps` | ✅ painted, repeated and saved in the real app |
+| Sound panel: presets and a slider for every parameter | `editor.rs` `sound_panel` | ✅ snapshot; preset clicked live. ⬜ sliders dragged live |
+| "→ MIDI" of a pitched stem | `transcribe.rs`; `worker/midi.py` | ✅ used and liked by the user. Known notes: 98–100 % found, about 1 in 10 extra |
+| "→ MIDI" of the drums: kick, snare, closed and open hat | `drum_hits.rs` `find` | ✅ on known beats with 7 kits (one sampled): every kick and snare, none invented; 50–70 % of hats (those under a kick or snare are missed). Regular patterns on 4 real stems |
+| Bar lines corrected by the snare (2 and 4) when a song is split or its drums are converted, unless set by hand | `drum_hits.rs` `bars` | ✅ fixed one real song that was a beat off |
 | DAW export: stems start on a bar line, tempo and key in the names, `.mid` per MIDI track | `midi_file.rs` `write`; `state.rs` `export` | ✅ `.mid` read by another parser, drums 7 ms off the grid. ⬜ in a real DAW |
 
 ### 10. Observability and test hooks
@@ -165,12 +174,13 @@ There is deliberately no tool to delete a song.
   - Nothing has been run on a Mac.
 
 ## Automated tests
-`cargo test`: 39 tests in under 30 s, no GPU or weights.
-- `studio-server/src/tests.rs` (16, with a fake model): queue, cancel, unload, HTTP codes, export, mix, MIDI
+`cargo test`: 55 tests in under 30 s, no GPU or weights.
+- `studio-server/src/tests.rs` (18, with a fake model; one more in `mcp.rs`): queue, cancel, unload, HTTP codes, export, mix, MIDI
   tracks, retake, library move and migration.
 - `studio-engine/tests/engine.rs` (6, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
-- `studio-engine` units (4): beat grid, loop seam, `.mid` bytes.
-- `studio-gui` (13): Space, buttons, saving the mix, loops, lanes changing during playback, seek and loop in the audio callback.
+- `studio-engine` units (8): beat grid, loop seam, `.mid` bytes, drum listener.
+- `studio-synth` (5): levels, pitch, drums, repeatable output.
+- `studio-gui` (17): the editors, Space, buttons, saving the mix, loops, lanes changing during playback, seek and loop in the audio callback.
 
 Everything else was verified by:
 - running the real binaries against a copy of the library;
@@ -186,8 +196,9 @@ Everything else was verified by:
 - **Jobs are in memory.** They are lost on restart (songs persist). (Deleting a song is permanent: there is no trash.)
 - **Retake goes to the end** of the song (the model can't replace a middle part), and only works on songs made
   since 2026-12-22: older ones have no checkpoint.
-- **MIDI needs a SoundFont on the machine**; none is bundled yet. **Drums can't be transcribed**, and **notes
-  can't be edited in the GUI** yet: both are next on the roadmap.
+- **The editor selects one note at a time**, and has no copy and paste of single notes.
+- **Drums to MIDI** knows kick, snare and hats only: toms and cymbals become one of those or are left out.
+- **An agent and the editor on the same track at the same time:** the last save wins.
 - **Beat grids assume a constant tempo.**
 - **Disk:** a split 4-minute song takes ~320 MB (7 WAVs), more with MIDI tracks.
 - **Export runs inside the HTTP request.** It isn't queued; the GUI uses a 600 s timeout.
@@ -205,7 +216,7 @@ Everything else was verified by:
 ## How to build and run
 ```bash
 sudo apt install libasound2-dev          # Linux GUI audio headers
-sudo apt install timgm6mb-soundfont      # optional: sound for MIDI tracks
+sudo apt install timgm6mb-soundfont      # optional: sampled instruments
 scripts/run.sh                           # app;  scripts/run.sh server  for MCP only
 claude mcp add --transport http studio http://127.0.0.1:7777/mcp
 ```
