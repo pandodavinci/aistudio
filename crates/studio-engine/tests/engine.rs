@@ -60,16 +60,35 @@ impl Drop for Fixture {
     }
 }
 
+/// What `ps` says of a process ("S", "R+", "Z"…, and its command); empty if there is none. Linux and macOS.
+fn process_state(pid: i32) -> String {
+    let out = std::process::Command::new("ps").args(["-o", "stat=,command=", "-p", &pid.to_string()]).output().expect("run ps");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 async fn assert_dead(pid: i32) {
+    let mut state = String::new();
     for _ in 0..50 {
-        // Gone, or a zombie waiting to be reaped.
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-        if unsafe { libc::kill(pid, 0) } != 0 || stat.contains(") Z ") {
+        state = process_state(pid);
+        // Gone, or a zombie: dead, and waiting for us to take note of it.
+        if state.is_empty() || state.starts_with('Z') {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("process {pid} is still running");
+    panic!("process {pid} is still running: {state}");
+}
+
+#[tokio::test]
+async fn the_check_for_dead_processes_sees_running_ones() {
+    let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    let pid = child.id() as i32;
+    assert!(!process_state(pid).is_empty() && !process_state(pid).starts_with('Z'));
+    child.kill().unwrap();
+    // Not waited for yet: a zombie counts as dead.
+    assert_dead(pid).await;
+    child.wait().unwrap();
+    assert!(process_state(pid).is_empty());
 }
 
 fn quiet() -> ProgressFn {

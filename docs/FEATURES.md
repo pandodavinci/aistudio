@@ -7,7 +7,7 @@ planned is only in [ROADMAP.md](ROADMAP.md). Design and rules the code relies on
 
 ## How to review
 
-1. `cargo test` (84 tests, under a minute, no GPU, weights or sound card).
+1. `cargo test` (85 tests, under a minute, no GPU, weights or sound card).
 2. Read "Core principle" and "Concurrency rules" in ARCHITECTURE.md: most of the code follows from them.
 3. Read "Known limitations" below, so that known things are not reported again.
 4. Where a bug would hurt most:
@@ -210,10 +210,10 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
   - Nothing has been run on a Mac.
 
 ## Automated tests
-`cargo test`: 84 tests in under a minute, no GPU or weights.
+`cargo test`: 85 tests in under a minute, no GPU or weights.
 - `studio-server` (28, with a fake model): queue, cancel, unload, HTTP codes, export, mix, effects, curves, MIDI, samples,
   retake, agent undo, the app's view, sections, arranging, game layers, library move and migration.
-- `studio-engine/tests/engine.rs` (6, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
+- `studio-engine/tests/engine.rs` (7, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
 - `studio-engine` units (12): chords, sound measurements, beats, sections, cutting, loops, `.mid` bytes, drum listener.
 - `studio-synth` (16): every effect, curves, samples, levels, pitch, repeatable output.
 - `studio-gui` (21): editors, effects, sections, following an agent, unsaved changes, the audio callback (playback =
