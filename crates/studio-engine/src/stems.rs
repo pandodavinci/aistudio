@@ -62,6 +62,21 @@ pub async fn convert(input: &Path, out: &Path, progress: ProgressFn) -> Result<S
     run_worker(input, out, true, progress).await
 }
 
+/// Removes the worker's `sep_*` scratch folders when dropped. The worker does it itself when it
+/// fails; this covers the case where it was killed.
+struct ScratchCleanup<'a>(&'a Path);
+
+impl Drop for ScratchCleanup<'_> {
+    fn drop(&mut self) {
+        for e in std::fs::read_dir(self.0).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("sep_") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+/// Dropping the returned future (job cancelled, server stopping) kills the worker and its children.
 async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: ProgressFn) -> Result<Separated> {
     std::fs::create_dir_all(out)?;
     let worker = worker_dir();
@@ -86,7 +101,10 @@ async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: 
         .stderr(Stdio::from(log))
         .kill_on_drop(true);
     process::isolate(&mut cmd);
+    // Dropped in reverse order: kill the tree, then the child handle, then clean its folder.
+    let _scratch = ScratchCleanup(out);
     let mut child = cmd.spawn().context("spawn uv for the stems worker")?;
+    let mut tree = process::TreeGuard::new(&child);
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let mut stage = String::from("separating");
     // The model reports 0→1 progress twice (two passes); fold them into one 0→1.
@@ -118,6 +136,7 @@ async fn run_worker(input: &Path, out: &Path, convert_only: bool, mut progress: 
         }
     }
     let status = child.wait().await?;
+    tree.disarm();
     if let Some(e) = error {
         bail!("separation failed: {e}");
     }

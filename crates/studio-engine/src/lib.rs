@@ -8,5 +8,6 @@ pub mod gpu;
 pub mod process;
 pub mod stems;
 
-pub use backend::{MusicBackend, catalog};
+pub use backend::{Cancelled, MusicBackend, catalog};
 pub use flash::{FlashConfig, FlashEngine, FlashEvent};
+pub use tokio_util::sync::CancellationToken;

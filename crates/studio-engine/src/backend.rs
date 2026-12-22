@@ -7,14 +7,27 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::Path;
-use std::sync::Arc;
-use studio_core::{GenerateRequest, ModelInfo};
-use tokio::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use studio_core::{GenerateRequest, ModelInfo, ModelState};
+use tokio_util::sync::CancellationToken;
 
 use crate::flash::{FlashConfig, FlashEngine, FlashEvent};
 
 /// Progress report: a stage name and a 0..1 fraction when known.
 pub type ProgressFn = Box<dyn FnMut(&str, Option<f32>) + Send>;
+
+/// The error of work that stopped because its `CancellationToken` was cancelled.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 #[derive(Debug, Clone)]
 pub struct GeneratedAudio {
@@ -26,14 +39,22 @@ pub struct GeneratedAudio {
 #[async_trait]
 pub trait MusicBackend: Send + Sync {
     fn info(&self) -> ModelInfo;
-    fn is_loaded(&self) -> bool;
-    /// Load into the GPU (no-op if loaded).
-    async fn load(&self, progress: &mut ProgressFn) -> Result<()>;
-    /// Generate one piece of audio and write it to `wav` (48 kHz stereo 16-bit).
-    async fn generate(&self, req: &GenerateRequest, wav: &Path, progress: ProgressFn) -> Result<GeneratedAudio>;
-    /// Cancel the running generation, if any.
-    async fn cancel(&self) -> Result<()>;
-    /// Free the GPU completely.
+    /// Whether the model is in GPU memory. Must notice when its process died.
+    fn state(&self) -> ModelState;
+    fn is_loaded(&self) -> bool {
+        self.state() == ModelState::Ready
+    }
+    /// Generate one piece of audio and write it to `wav` (48 kHz stereo 16-bit), loading the model
+    /// first if needed. Cancelling `cancel` stops it at any point, setup, download and load
+    /// included, with a `Cancelled` error.
+    async fn generate(
+        &self,
+        req: &GenerateRequest,
+        wav: &Path,
+        progress: ProgressFn,
+        cancel: &CancellationToken,
+    ) -> Result<GeneratedAudio>;
+    /// Free the GPU completely. Not while `generate` runs: cancel that first.
     async fn unload(&self);
 }
 
@@ -97,9 +118,9 @@ impl AceVariant {
 pub struct AceEngineBackend {
     variant: AceVariant,
     cfg: Option<FlashConfig>,
+    /// Locked only for an instant, never across an await. May hold an engine that died.
     engine: Mutex<Option<Arc<FlashEngine>>>,
-    running: Mutex<Option<String>>,
-    loaded: std::sync::atomic::AtomicBool,
+    loading: AtomicBool,
     /// Why the engine/weights were not found (shown to the user).
     missing: Option<String>,
 }
@@ -110,16 +131,20 @@ impl AceEngineBackend {
             variant,
             cfg,
             engine: Mutex::new(None),
-            running: Mutex::new(None),
-            loaded: false.into(),
+            loading: false.into(),
             missing: None,
         }
     }
 
-    async fn engine(&self, progress: &mut ProgressFn) -> Result<Arc<FlashEngine>> {
-        let mut slot = self.engine.lock().await;
-        if let Some(e) = slot.as_ref() {
-            return Ok(e.clone());
+    /// The running engine; starts it (setup, download, load) if there is none or it died.
+    async fn engine(&self, progress: &mut ProgressFn, cancel: &CancellationToken) -> Result<Arc<FlashEngine>> {
+        let current = self.engine.lock().unwrap().clone();
+        if let Some(e) = current {
+            if e.is_alive() {
+                return Ok(e);
+            }
+            tracing::warn!("the {} engine died; starting a new one", self.variant.name());
+            self.unload().await;
         }
         let Some(mut cfg) = self.cfg.clone() else {
             bail!("music worker not found (expected worker/music/pyproject.toml or STUDIO_FLASH_PYTHON)");
@@ -127,7 +152,12 @@ impl AceEngineBackend {
         if !self.variant.is_available(&cfg) {
             bail!("{} is not installed", self.variant.name());
         }
-        cfg.ensure_ready(progress).await?;
+        // Dropping `ensure_ready` kills the setup or download it was running.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Cancelled.into()),
+            ready = cfg.ensure_ready(progress) => ready?,
+        }
         let mut extra_args = self.variant.extra_args();
         // The engine budgets the card as if it were alone (12 GB card: 1 GiB LM cache). When the
         // desktop already holds a lot of VRAM that ran out of memory at warm-up, so step down to
@@ -142,20 +172,28 @@ impl AceEngineBackend {
             extra_args.extend(["--kv-cache-memory-bytes".to_string(), (kv << 20).to_string()]);
         }
         let cfg = FlashConfig { extra_args, ..cfg };
+        self.loading.store(true, Ordering::SeqCst);
         progress("loading model", None);
+        let started = self.start_engine(&cfg, cancel).await;
+        self.loading.store(false, Ordering::SeqCst);
+        started
+    }
+
+    async fn start_engine(&self, cfg: &FlashConfig, cancel: &CancellationToken) -> Result<Arc<FlashEngine>> {
         tracing::info!("loading {} (python {})", self.variant.name(), cfg.python.display());
-        let engine = FlashEngine::spawn(&cfg).await?;
+        let engine = FlashEngine::spawn(cfg).await?;
         let started = std::time::Instant::now();
-        let waited = engine
-            .wait_ready(|r| tracing::debug!("engine readiness: {r} ({:.0}s)", started.elapsed().as_secs_f32()))
-            .await;
-        if let Err(e) = waited {
+        let ready = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(Cancelled.into()),
+            ready = engine.wait_ready(|r| tracing::debug!("engine readiness: {r} ({:.0}s)", started.elapsed().as_secs_f32())) => ready,
+        };
+        if let Err(e) = ready {
             engine.shutdown().await;
             return Err(e);
         }
         tracing::info!("model loaded: {} ready in {:.0}s", self.variant.name(), started.elapsed().as_secs_f32());
-        self.loaded.store(true, std::sync::atomic::Ordering::SeqCst);
-        *slot = Some(engine.clone());
+        *self.engine.lock().unwrap() = Some(engine.clone());
         Ok(engine)
     }
 }
@@ -200,26 +238,43 @@ impl MusicBackend for AceEngineBackend {
         }
     }
 
-    fn is_loaded(&self) -> bool {
-        self.loaded.load(std::sync::atomic::Ordering::SeqCst)
+    fn state(&self) -> ModelState {
+        if self.engine.lock().unwrap().as_ref().is_some_and(|e| e.is_alive()) {
+            ModelState::Ready
+        } else if self.loading.load(Ordering::SeqCst) {
+            ModelState::Loading
+        } else {
+            ModelState::Unloaded
+        }
     }
 
-    async fn load(&self, progress: &mut ProgressFn) -> Result<()> {
-        self.engine(progress).await.map(|_| ())
-    }
-
-    async fn generate(&self, req: &GenerateRequest, wav: &Path, mut progress: ProgressFn) -> Result<GeneratedAudio> {
-        let engine = self.engine(&mut progress).await?;
+    async fn generate(
+        &self,
+        req: &GenerateRequest,
+        wav: &Path,
+        mut progress: ProgressFn,
+        cancel: &CancellationToken,
+    ) -> Result<GeneratedAudio> {
+        let engine = self.engine(&mut progress, cancel).await?;
         let mut events = engine.subscribe();
         let (id, options) = engine.start(engine_input(req)).await?;
-        *self.running.lock().await = Some(id.clone());
         let mut seed = options.get("seed").and_then(Value::as_i64);
         let mut plan = Value::Null;
         // Music tokens run at 25 per second of audio.
         let mut expected_tokens = req.duration.map(|d| d * 25.0);
         progress("plan", None);
+        let mut cancel_sent = false;
         let outcome = loop {
-            let ev = match events.recv().await {
+            let ev = tokio::select! {
+                _ = cancel.cancelled(), if !cancel_sent => {
+                    // The engine stops at its next step and reports the job as finished.
+                    cancel_sent = true;
+                    let _ = engine.cancel(&id).await;
+                    continue;
+                }
+                ev = events.recv() => ev,
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break "engine exited".to_string(),
@@ -262,9 +317,12 @@ impl MusicBackend for AceEngineBackend {
                 _ => {}
             }
         };
-        *self.running.lock().await = None;
-        if outcome != "complete" {
-            bail!("generation {outcome}");
+        match outcome.as_str() {
+            "complete" => {}
+            // "paused" is the engine's word for a cancelled computation.
+            _ if cancel.is_cancelled() || outcome == "paused" => return Err(Cancelled.into()),
+            "engine exited" => bail!("the music engine stopped unexpectedly (see flash-engine.log); the next generation restarts it"),
+            _ => bail!("generation {outcome}"),
         }
         progress("writing audio", Some(1.0));
         let raw = engine.audio_path(&id);
@@ -277,21 +335,12 @@ impl MusicBackend for AceEngineBackend {
         Ok(GeneratedAudio { seed, plan, duration_secs })
     }
 
-    async fn cancel(&self) -> Result<()> {
-        let id = self.running.lock().await.clone();
-        let engine = self.engine.lock().await.clone();
-        if let (Some(id), Some(engine)) = (id, engine) {
-            engine.cancel(&id).await?;
-        }
-        Ok(())
-    }
-
     async fn unload(&self) {
-        if let Some(engine) = self.engine.lock().await.take() {
+        let engine = self.engine.lock().unwrap().take();
+        if let Some(engine) = engine {
             tracing::info!("unloading {}", self.variant.name());
             engine.shutdown().await;
             tracing::info!("unloaded {}", self.variant.name());
         }
-        self.loaded.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

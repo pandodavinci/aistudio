@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
@@ -79,7 +79,7 @@ impl FlashConfig {
     }
 
     pub fn runtime_ready(&self) -> bool {
-        self.python.is_file()
+        self.python.is_file() && (self.custom_python || runtime_marker().is_file())
     }
 
     pub fn weights_ready(&self) -> bool {
@@ -113,13 +113,17 @@ impl FlashConfig {
                 .stderr(Stdio::from(log_err))
                 .kill_on_drop(true);
             process::isolate(&mut cmd);
-            let status = cmd.status().await.context("run uv sync for music worker")?;
+            let mut child = cmd.spawn().context("run uv sync for music worker")?;
+            let mut tree = process::TreeGuard::new(&child);
+            let status = child.wait().await?;
+            tree.disarm();
             if !status.success() {
                 bail!("music runtime setup failed ({status}); see {}", log_path.display());
             }
-            if !self.runtime_ready() {
+            if !self.python.is_file() {
                 bail!("uv sync finished but {} is still missing", self.python.display());
             }
+            std::fs::write(runtime_marker(), "")?;
             tracing::info!("music worker environment ready: {}", self.python.display());
         }
 
@@ -147,6 +151,7 @@ impl FlashConfig {
                 .kill_on_drop(true);
             process::isolate(&mut cmd);
             let mut child = cmd.spawn().context("spawn model downloader")?;
+            let mut tree = process::TreeGuard::new(&child);
             let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
             let mut error = None;
             let mut done = false;
@@ -164,6 +169,7 @@ impl FlashConfig {
                 }
             }
             let status = child.wait().await?;
+            tree.disarm();
             if let Some(e) = error {
                 bail!("model download failed: {e}");
             }
@@ -177,6 +183,12 @@ impl FlashConfig {
         }
         Ok(())
     }
+}
+
+/// Written once `uv sync` has finished: an interrupted setup leaves a venv that has a Python but
+/// not all the packages. (On a complete venv without the marker, `uv sync` is a quick no-op.)
+fn runtime_marker() -> PathBuf {
+    crate::stems::music_worker_dir().join(".venv").join(".studio-complete")
 }
 
 /// LM precision matching the weights on disk (or the default for this platform before download).
@@ -209,7 +221,11 @@ pub enum FlashEvent {
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
 
 pub struct FlashEngine {
+    /// Kills the process tree if the engine is dropped without `shutdown`. First field: dropped first.
+    tree: std::sync::Mutex<process::TreeGuard>,
     child: Mutex<Option<Child>>,
+    /// False once the engine's stdout closed, i.e. the process is gone.
+    alive: Arc<AtomicBool>,
     pid: u32,
     stdin: Mutex<ChildStdin>,
     pending: Pending,
@@ -253,8 +269,11 @@ impl FlashEngine {
         }
         let (events, _) = broadcast::channel(1024);
         let pending: Pending = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
         let engine = Arc::new(Self {
+            tree: std::sync::Mutex::new(process::TreeGuard::new(&child)),
             child: Mutex::new(Some(child)),
+            alive: alive.clone(),
             pid,
             stdin: Mutex::new(stdin),
             pending: pending.clone(),
@@ -283,12 +302,20 @@ impl FlashEngine {
                 let job = msg.get("job").and_then(Value::as_str).map(str::to_string);
                 let _ = events.send(FlashEvent::Fact { job, kind, body: msg });
             }
+            // Before draining: `request` checks it after queuing, so no request waits forever.
+            alive.store(false, Ordering::SeqCst);
             for (_, tx) in pending.lock().await.drain() {
                 let _ = tx.send(Err(anyhow!("engine exited")));
             }
             let _ = events.send(FlashEvent::Exited);
+            // After a crash its vLLM child lives on and keeps the VRAM.
+            process::terminate_tree(pid).await;
         });
         Ok(engine)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FlashEvent> {
@@ -299,6 +326,10 @@ impl FlashEngine {
         let id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
+        if !self.is_alive() {
+            self.pending.lock().await.remove(&id);
+            bail!("engine exited");
+        }
         let line = json!({"version": PROTOCOL, "op": op, "request": id, "data": data}).to_string();
         {
             let mut stdin = self.stdin.lock().await;
@@ -365,5 +396,6 @@ impl FlashEngine {
         process::terminate_tree(self.pid).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
+        self.tree.lock().unwrap().disarm();
     }
 }

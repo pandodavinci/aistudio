@@ -2940,6 +2940,7 @@ dependencies = [
  "serde_json",
  "studio-core",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -2965,8 +2966,10 @@ name = "studio-server"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
+ "hound",
  "rmcp",
  "schemars",
  "serde",
@@ -2974,6 +2977,7 @@ dependencies = [
  "studio-core",
  "studio-engine",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-appender",

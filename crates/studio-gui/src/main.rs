@@ -8,7 +8,7 @@ mod log;
 mod view;
 mod waveform;
 
-use api::{Inbox, Msg};
+use api::{Ask, Inbox, Msg};
 use rune::{AppSpec, Key, KeyEvent, LiveShape, LineCap, LiveText, Shape, TextEdit, Tx};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,10 +76,14 @@ pub struct State {
     pub live_progress: LiveShape,
     pub live_time: LiveText,
     pub mock: bool,
-    /// When Generate was last clicked, until the server's job shows up.
+    /// When Generate was last clicked, until the server answers.
     pub sending: Option<Instant>,
-    /// Song whose Split was clicked, until the server's job shows up.
+    /// The job of our last Generate click. Not an agent's: those don't block the button.
+    pub my_generate: Option<String>,
+    /// Song whose Split was clicked, until the server answers.
     pub split_sending: Option<(String, Instant)>,
+    /// Jobs whose Cancel was clicked: they take a few seconds to stop.
+    pub cancelling: Vec<String>,
     pub export_open: bool,
     pub export_format: ExportFormat,
     pub export_mix: bool,
@@ -143,8 +147,8 @@ impl State {
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
             mock: false,
-            sending: None, split_sending: None, last_seek_log: None,
-            export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
+            sending: None, my_generate: None, split_sending: None, last_seek_log: None,
+            cancelling: vec![], export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
             export_dir: TextEdit::new(default_export_dir().display().to_string()), export_busy: false, export_msg: None,
             autotest, autotest_fired: false,
         };
@@ -163,7 +167,7 @@ impl State {
         for n in STEMS {
             let p = dir.join("stems").join(format!("{n}.wav"));
             if let Ok(ld) = waveform::load(&p, 64) {
-                let peak = ld.data.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let peak = ld.data.iter().fold(0f32, |m, x| m.max((*x as f32 / 32768.0).abs()));
                 tracks.push(Track { name: n.into(), path: p, peak });
             }
         }
@@ -183,10 +187,11 @@ impl State {
         self.model_sel = Some("ace-flash".into());
         self.jobs = vec![
             Job { id: "j1".into(), spec: JobSpec::Generate(GenerateRequest::default()), status: JobStatus::Running,
-                stage: "music".into(), progress: Some(0.42), error: None, song_id: None, created_at: now() - 75 },
+                stage: "music".into(), progress: Some(0.42), error: None, song_id: None, split_job_id: None, created_at: now() - 75 },
             Job { id: "j2".into(), spec: JobSpec::Split { song_id: "m2".into() }, status: JobStatus::Running,
-                stage: "separating".into(), progress: Some(0.3), error: None, song_id: Some("m2".into()), created_at: 0 },
+                stage: "separating".into(), progress: Some(0.3), error: None, song_id: Some("m2".into()), split_job_id: None, created_at: 0 },
         ];
+        self.my_generate = Some("j1".into());
         self.caption = TextEdit::new("dark synthwave with arpeggios");
         self.lyrics = TextEdit::new("[Verse 1]\nLanterns in the harbor, salt upon the wind\nEvery boat is sleeping, every door is pinned\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Verse 2]\nFootsteps on the cobbles, echoes in the square\nSomeone hums a melody that hangs upon the air\n[Chorus]\nHold the light, hold the light\nThrough the long and quiet night\n[Bridge]\nAnd if the morning never comes\nWe will sing until it does\n[Outro]\nHold the light");
         let pick = if std::env::var("STUDIO_GUI_MOCK_SONG").as_deref() == Ok("2") { "m2" } else { "m1" };
@@ -219,6 +224,7 @@ impl State {
         self.play_when_ready = false;
         self.original = false;
         self.show_silent = false;
+        self.export_msg = None;
         if let Some(a) = &self.audio { a.set_tracks(vec![], false); }
         let (g, path, inbox) = (self.load_gen, song.audio.clone(), self.inbox.clone());
         if self.mock {
@@ -401,7 +407,22 @@ impl State {
         api::import_path(&self.inbox, Path::new(&p), self.import_split);
     }
 
+    /// Our last Generate click is still being sent, queued or made.
+    pub fn generating(&self) -> bool {
+        self.sending.is_some() || self.jobs.iter().any(|j| {
+            Some(&j.id) == self.my_generate.as_ref() && matches!(j.status, JobStatus::Queued | JobStatus::Running)
+        })
+    }
+
+    pub fn cancel_job(&mut self, id: &str) {
+        if self.cancelling.iter().any(|x| x == id) { return; }
+        log!("cancel clicked: job {id}");
+        self.cancelling.push(id.to_string());
+        api::cancel(&self.inbox, id);
+    }
+
     pub fn generate(&mut self) {
+        if self.generating() { log!("generate clicked while generating: ignored"); return; }
         let t = |e: &TextEdit| e.text.trim().to_string();
         let opt = |e: &TextEdit| Some(t(e)).filter(|x| !x.is_empty());
         if !self.online { self.notice = "server offline: start studiod".into(); log!("generate clicked while offline"); return; }
@@ -437,9 +458,6 @@ impl State {
                 self.songs.insert(0, sg);
                 if self.playing { log!("not selecting the new song: something is playing"); } else { self.select(id); }
             }
-        }
-        if self.split_sending.as_ref().is_some_and(|(id, _)| self.songs.iter().any(|s| &s.id == id && s.is_split())) {
-            self.split_sending = None;
         }
     }
 
@@ -512,13 +530,28 @@ impl State {
             Msg::Models(st) => self.model_state = Some(st),
             Msg::Notice(n) => {
                 log!("notice: {n}");
-                if n.contains("failed") { self.sending = None; self.split_sending = None; }
                 self.notice = n
+            }
+            Msg::Asked(ask, res) => {
+                let what = match &ask {
+                    Ask::Generate => {
+                        self.sending = None;
+                        self.my_generate = res.as_ref().ok().map(|j| j.id.clone());
+                        "generate"
+                    }
+                    Ask::Import => "import",
+                    Ask::Split(id) => {
+                        if self.split_sending.as_ref().is_some_and(|(s, _)| s == id) { self.split_sending = None; }
+                        "split"
+                    }
+                };
+                self.notice = match &res { Ok(_) => format!("{what}: accepted"), Err(e) => format!("{what} failed: {e}") };
+                log!("notice: {}", self.notice);
+                // Events may already have brought a newer state of this job.
+                if let Ok(j) = res && !self.jobs.iter().any(|x| x.id == j.id) { self.jobs.insert(0, j); }
             }
             Msg::Event(e) => match e {
                 Event::Job(j) => {
-                    self.sending = None;
-                    if j.song_id.is_some() && matches!(j.spec, JobSpec::Split { .. }) { self.split_sending = None; }
                     match self.jobs.iter_mut().find(|x| x.id == j.id) {
                         Some(x) => {
                             if x.status != j.status || x.stage != j.stage {
@@ -548,16 +581,23 @@ impl State {
                 self.refresh_mix();
             }
             Msg::Ended => { if self.playing { log!("playback ended"); } self.playing = false }
-            Msg::Exported(r) => {
+            Msg::CancelAsked(id, r) => if let Err(e) = r {
+                self.cancelling.retain(|x| *x != id);
+                self.notice = format!("cancel failed: {e}");
+                log!("notice: {}", self.notice);
+            },
+            Msg::Exported(id, r) => {
                 self.export_busy = false;
-                self.export_msg = Some(match r {
+                let msg = match r {
                     Ok(r) => {
                         log!("exported {} files: {:?}", r.written.len(), r.written);
                         let dir = r.written.first().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_default();
                         Ok((r.written.len(), dir))
                     }
                     Err(e) => { log!("export failed: {e}"); Err(e) }
-                });
+                };
+                // The panel shows the selected song: not the place for another one's result.
+                if self.sel.as_deref() == Some(&id) { self.export_msg = Some(msg); }
             }
             Msg::AutotestCheck => {
                 let pos = self.audio.as_ref().map(|a| a.sh.pos_secs()).unwrap_or(-1.0);
@@ -618,11 +658,16 @@ fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
     changed
 }
 
-/// Space = play/pause, unless a text field has the keyboard.
+/// Space = play/pause, unless something has the keyboard: a text field, or a button reached with
+/// Tab (clicks don't focus buttons, see `keyboard_focus_only` in the view).
 fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if tx.focused().is_some() { return false; }
     match &e.key {
-        Key::Text(t) if t == " " => { log!("space: toggle play"); s.toggle_play(); true }
+        Key::Text(t) if t == " " => {
+            // Holding the key down must not flip play/pause over and over.
+            if !tx.key_repeat() { log!("space: toggle play"); s.toggle_play(); }
+            true
+        }
         _ => false,
     }
 }
@@ -637,4 +682,119 @@ fn main() {
         min_size: Some((1000.0, 640.0)),
         ..AppSpec::new("Studio", (1400.0, 900.0), State::new, view::view)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
+
+    fn job(id: &str, spec: JobSpec, status: JobStatus) -> Job {
+        Job { id: id.into(), spec, status, stage: String::new(), progress: None, error: None, song_id: None, split_job_id: None, created_at: 0 }
+    }
+
+    fn song(id: &str) -> Song {
+        Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], created_at: 0 }
+    }
+
+    /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.
+    fn take_toggled(rt: &mut Runtime<State>) -> bool {
+        std::mem::take(&mut rt.state.notice) == "select a song first"
+    }
+
+    #[test]
+    fn space_plays_after_a_click_but_not_in_a_text_field() {
+        let mut rt = Runtime::new(State::new(), view::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        let space = || KeyEvent { key: Key::Text(" ".into()), mods: Mods::default() };
+        let split = rt.state.import_split;
+
+        rt.click("import-split");
+        rt.frame(0.1);
+        assert_ne!(rt.state.import_split, split, "the click pressed it");
+        rt.key(space());
+        rt.frame(0.2);
+        assert_ne!(rt.state.import_split, split, "Space did not press it again");
+        assert!(take_toggled(&mut rt));
+
+        rt.physical_key_input(
+            PhysicalInput::Key { key: PhysicalKeyCode::Space, mods: Mods::default(), pressed: true, repeat: true, text: None, consumed_mods: Default::default() },
+            space(), Some(' '));
+        rt.frame(0.3);
+        assert!(!take_toggled(&mut rt), "key repeat is ignored");
+
+        rt.click("caption");
+        rt.frame(0.4);
+        rt.key(space());
+        rt.frame(0.5);
+        assert!(!take_toggled(&mut rt), "typing a space in a field");
+        assert_eq!(rt.state.caption.text, " ");
+
+        // Clicking a button takes the keyboard away from the field.
+        rt.click("then-split");
+        rt.frame(0.6);
+        rt.key(space());
+        rt.frame(0.7);
+        assert!(take_toggled(&mut rt));
+    }
+
+    #[test]
+    fn only_our_own_requests_change_the_buttons() {
+        let mut s = State::new();
+        s.sending = Some(Instant::now());
+        s.split_sending = Some(("a".into(), Instant::now()));
+        // An agent's jobs, and a failure of something else.
+        s.handle(Msg::Event(Event::Job(job("x", JobSpec::Generate(Default::default()), JobStatus::Running))));
+        s.handle(Msg::Asked(Ask::Split("b".into()), Err("no".into())));
+        assert!(s.sending.is_some() && s.split_sending.is_some());
+
+        s.handle(Msg::Asked(Ask::Split("a".into()), Ok(job("sa", JobSpec::Split { song_id: "a".into() }, JobStatus::Queued))));
+        assert!(s.split_sending.is_none() && s.split_job("a").is_some());
+
+        s.handle(Msg::Asked(Ask::Generate, Ok(job("mine", JobSpec::Generate(Default::default()), JobStatus::Queued))));
+        assert!(s.sending.is_none() && s.generating());
+        s.handle(Msg::Event(Event::Job(job("mine", JobSpec::Generate(Default::default()), JobStatus::Done))));
+        assert!(!s.generating(), "the agent's job is still running but does not block the button");
+    }
+
+    #[test]
+    fn cancel_button_acts_once_on_the_shown_job() {
+        let mut s = State::new();
+        s.online = true;
+        s.songs = vec![song("a")];
+        s.sel = Some("a".into());
+        s.jobs = vec![
+            job("g", JobSpec::Generate(Default::default()), JobStatus::Running),
+            job("s", JobSpec::Split { song_id: "a".into() }, JobStatus::Queued),
+            job("i", JobSpec::Import(ImportRequest { path: "/x/y.flac".into(), split: true }), JobStatus::Queued),
+        ];
+        let mut rt = Runtime::new(s, view::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for (i, id) in ["g", "s", "i"].iter().enumerate() {
+            rt.click(&format!("cancel/{id}"));
+            rt.frame(0.1 * (i + 1) as f64);
+            assert_eq!(rt.state.cancelling.len(), i + 1);
+            assert_eq!(rt.state.cancelling[i], *id);
+        }
+        rt.state.cancel_job("g");
+        assert_eq!(rt.state.cancelling.len(), 3, "a second click does nothing");
+        // A failed request makes the button usable again.
+        rt.state.handle(Msg::CancelAsked("g".into(), Err("offline".into())));
+        assert!(!rt.state.cancelling.contains(&"g".to_string()));
+    }
+
+    #[test]
+    fn export_result_stays_with_its_song() {
+        let mut s = State::new();
+        s.songs = vec![song("a"), song("b")];
+        s.select("a".into());
+        s.handle(Msg::Exported("a".into(), Err("disk full".into())));
+        assert!(s.export_msg.is_some());
+        s.select("b".into());
+        assert!(s.export_msg.is_none());
+        s.handle(Msg::Exported("a".into(), Err("late".into())));
+        assert!(s.export_msg.is_none());
+    }
 }

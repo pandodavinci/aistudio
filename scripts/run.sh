@@ -17,7 +17,10 @@ case "$MODE" in app|server|gui) shift || true ;; -*) MODE=app ;; *) echo "usage:
 # --port also for the GUI and the health check.
 ARGS=("$@")
 for ((i = 0; i < ${#ARGS[@]}; i++)); do
-  [[ "${ARGS[$i]}" == "--port" ]] && export STUDIO_PORT="${ARGS[$((i + 1))]}"
+  case "${ARGS[$i]}" in
+    --port) export STUDIO_PORT="${ARGS[$((i + 1))]:-}" ;;
+    --port=*) export STUDIO_PORT="${ARGS[$i]#--port=}" ;;
+  esac
 done
 PORT="${STUDIO_PORT:-7777}"
 running() { curl -fsS -m 1 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; }

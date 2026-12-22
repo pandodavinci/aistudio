@@ -61,7 +61,10 @@ fn generate_panel(s: &State) -> El {
             field(&s.lyrics, "lyrics", "Lyrics ([Verse] / [Chorus]…), empty = instrumental")
                 .return_inserts_newline(true).on_edit(|s: &mut State| &mut s.lyrics),
             3, 8))
-        .child(status_line(s));
+        .child(match active_generate(s) {
+            Some(j) => row().gap(10.0).items_center().child(status_line(s)).child(cancel_btn(s, j)),
+            None => status_line(s),
+        });
     let right = col().w(300.0).gap(6.0)
         .child(row().gap(6.0)
             .child(field(&s.duration, "duration", "secs").w(70.0).on_edit(|s: &mut State| &mut s.duration).single_line())
@@ -76,16 +79,24 @@ fn generate_panel(s: &State) -> El {
             .child(label("split into tracks after")))
         .child(row().gap(8.0)
             .child({
-                let busy = s.sending.is_some() || active_generate(s).is_some();
+                let busy = s.generating();
                 let b = btn("generate".to_string(), if busy { "Generating…" } else { "Generate" });
-                if s.sending.is_some() { b.opacity(0.5) } else { b.on_press(|s: &mut State| s.generate()) }
+                if busy { b.opacity(0.5) } else { b.on_press(|s: &mut State| s.generate()) }
             }));
     row().gap(12.0).padding(10.0).fill(t.card).child(left).child(right)
 }
 
-/// The generate job the user is waiting for: the newest queued or running one.
+/// The newest queued or running generate job, ours or an agent's.
 fn active_generate(s: &State) -> Option<&Job> {
     s.jobs.iter().find(|j| matches!(j.spec, JobSpec::Generate(_)) && matches!(j.status, JobStatus::Queued | JobStatus::Running))
+}
+
+/// Stops this job. Until it has stopped (a few seconds) it says so and can't be clicked.
+fn cancel_btn(s: &State, j: &Job) -> El {
+    let id = j.id.clone();
+    let busy = s.cancelling.contains(&id);
+    let b = btn(format!("cancel/{id}"), if busy { "Cancelling…" } else { "Cancel" });
+    if busy { b.opacity(0.5) } else { b.on_press(move |s: &mut State| s.cancel_job(&id)) }
 }
 
 /// One line under the prompt: what is happening right now, always visible.
@@ -154,7 +165,7 @@ fn sidebar(s: &State) -> El {
         }
         list = list.child(c);
     }
-    let import = col().gap(6.0).padding(8.0).radius(6.0).fill(t.card)
+    let mut import = col().gap(6.0).padding(8.0).radius(6.0).fill(t.card)
         .child(text("Import file").font(type_::LABEL).color(t.text))
         .child(field(&s.import_path, "import-path", "/path/to/audio.flac").on_edit(|s: &mut State| &mut s.import_path).single_line())
         .child(check("import-split", s.import_split, "split into tracks", |s| s.import_split = !s.import_split))
@@ -168,6 +179,15 @@ fn sidebar(s: &State) -> El {
                 });
             }))
             .child(btn("import".to_string(), "Import").on_press(|s: &mut State| s.import_now())));
+    let active = |j: &&Job| matches!(j.status, JobStatus::Queued | JobStatus::Running);
+    for j in s.jobs.iter().filter(active) {
+        let JobSpec::Import(r) = &j.spec else { continue };
+        let name = r.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let pct = j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
+        import = import.child(row().gap(6.0).items_center()
+            .child(text(format!("{name}: {}{pct}", j.stage)).font(type_::LABEL).color(GREEN).truncate().grow(1.0).w(0.0))
+            .child(cancel_btn(s, j)));
+    }
     col().w(280.0).h_full().min_h(0.0).padding(10.0).gap(8.0).fill(t.bg)
         .child(text("Songs").font(type_::TITLE).color(t.text))
         .child(col().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
@@ -254,7 +274,9 @@ fn song_view(s: &State) -> El {
             let pct = j.progress.map(|p| format!(" {:.0}%", p * 100.0)).unwrap_or_default();
             let stage = if j.status == JobStatus::Queued { "queued".to_string() } else { j.stage.clone() };
             tracks = tracks.child(text(format!("Splitting… {stage}{pct}")).key("split-status").font(type_::BODY).color(GREEN))
-                .child(bar(j.progress.unwrap_or(0.0), 300.0, GREEN));
+                .child(row().gap(10.0).items_center()
+                    .child(bar(j.progress.unwrap_or(0.0), 300.0, GREEN))
+                    .child(cancel_btn(s, &j)));
         } else if starting {
             tracks = tracks.child(text("Splitting… starting").key("split-status").font(type_::BODY).color(GREEN));
         } else {
@@ -367,7 +389,9 @@ fn player_bar(s: &State) -> El {
         .child(label(s.audio_err.as_ref().map(|e| format!("audio: {e}")).unwrap_or_default()))
 }
 
-pub fn view(s: &State, _: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    // Clicking a button must not focus it, or Space would press it again instead of play/pause.
+    cx.keyboard_focus_only();
     let t = tok::theme(true);
     col().w_full().h_full().fill(t.bg)
         .child(generate_panel(s))

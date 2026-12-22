@@ -104,6 +104,19 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
 4. It takes an exclusive lock on `<out>/engine.lock`, so use our own `--out` dir.
 5. Messages ≤ 4 MiB; audio goes through files, not the pipe.
 
+## Concurrency rules in studiod
+
+- **GPU lock** (`AppState::gpu`): the queue holds it for a whole job; an unload only `try_lock`s it
+  (409 if busy). So an unload can't hit a running job.
+- **Cancel = one `CancellationToken` per job**, created before the job shows as running. It stops any
+  job at any point: setup, download, model load, generation, import, split.
+- **Dropped work kills its process tree** (`process::TreeGuard`), so a cancelled future or a stopping
+  server leaves no worker behind.
+- **Engine crash:** the engine's stdout closing marks it dead (`FlashEngine::is_alive`), its orphans
+  are killed, and the next generation starts a new one. `MusicBackend::state` never caches "loaded".
+- **Jobs are updated synchronously** (sync lock, event sent under it): events come in order and
+  nothing changes a finished job.
+
 ## Export
 
 `studio_engine::encode`: reads our 48 kHz s16 WAVs and writes WAV (copy), FLAC (`flacenc`, pure
@@ -138,8 +151,8 @@ installed" today.
 
 ## Data folder
 
-`~/.local/share/studio/` (Windows: `%LOCALAPPDATA%\studio\`), via the `directories` crate:
-`songs/<id>/`, `legacy/` (old layout, migrated once), `engine/` (the engine's own `--out`), `logs/`.
+`~/.local/share/spacebench/aistudio/` (Windows: `%LOCALAPPDATA%\spacebench\aistudio\`), via the `directories` crate:
+`songs/<id>/` (paths in `song.json` are relative to it, so the library can be moved), `legacy/` (old layout, migrated once), `engine/` (the engine's own `--out`), `logs/`.
 
 ## VRAM budget (RTX 3060 12 GB)
 

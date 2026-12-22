@@ -1,0 +1,385 @@
+//! Queue, cancel, unload, HTTP and library tests with a fake music model: no GPU, no weights.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use studio_core::*;
+use studio_engine::backend::{GeneratedAudio, ProgressFn};
+use studio_engine::{CancellationToken, Cancelled, MusicBackend};
+use tower::ServiceExt;
+
+use crate::state::{AppState, Shared, load_songs, migrate, write_song};
+
+/// "Loads", reports progress, then works until `finish` (or a cancel), and writes a short WAV.
+#[derive(Default)]
+struct Fake {
+    loading: AtomicBool,
+    loaded: AtomicBool,
+    generating: AtomicBool,
+    finish: AtomicBool,
+    unloaded_while_generating: AtomicBool,
+    generated: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl MusicBackend for Fake {
+    fn info(&self) -> ModelInfo {
+        ModelInfo { id: "fake".into(), name: "Fake".into(), available: true, loaded: self.is_loaded(), note: None }
+    }
+
+    fn state(&self) -> ModelState {
+        match (self.loaded.load(SeqCst), self.loading.load(SeqCst)) {
+            (true, _) => ModelState::Ready,
+            (_, true) => ModelState::Loading,
+            _ => ModelState::Unloaded,
+        }
+    }
+
+    async fn generate(&self, req: &GenerateRequest, wav: &Path, mut progress: ProgressFn, cancel: &CancellationToken) -> Result<GeneratedAudio> {
+        self.loading.store(true, SeqCst);
+        progress("loading model", None);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.loading.store(false, SeqCst);
+        self.loaded.store(true, SeqCst);
+        self.generating.store(true, SeqCst);
+        for i in 0..100 {
+            progress("music", Some(i as f32 / 100.0));
+        }
+        while !self.finish.load(SeqCst) && !cancel.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.generating.store(false, SeqCst);
+        if cancel.is_cancelled() {
+            return Err(Cancelled.into());
+        }
+        if req.caption == "cancel culture" {
+            anyhow::bail!("cannot sing about cancel culture");
+        }
+        self.generated.fetch_add(1, SeqCst);
+        write_wav(wav);
+        Ok(GeneratedAudio { seed: Some(1), plan: serde_json::Value::Null, duration_secs: 0.5 })
+    }
+
+    async fn unload(&self) {
+        if self.generating.load(SeqCst) {
+            self.unloaded_while_generating.store(true, SeqCst);
+        }
+        self.loaded.store(false, SeqCst);
+    }
+}
+
+/// Half a second of a stereo tone, different on each side.
+fn write_wav(path: &Path) {
+    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..SAMPLE_RATE / 2 {
+        let t = i as f32 / SAMPLE_RATE as f32 * std::f32::consts::TAU;
+        w.write_sample(((t * 440.0).sin() * 12000.0) as i16).unwrap();
+        w.write_sample(((t * 330.0).sin() * 9000.0) as i16).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+/// The data folder all tests of this process share (it comes from the environment).
+fn data_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        // A fixed name, emptied on each run, so runs don't pile up.
+        let dir = std::env::temp_dir().join("studio-server-tests");
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("STUDIO_DATA_DIR", &dir) };
+        dir
+    })
+}
+
+fn temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("studio-server-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn server() -> (Shared, Arc<Fake>) {
+    data_dir();
+    let fake = Arc::new(Fake::default());
+    let (state, queue) = AppState::with_backends(vec![fake.clone()]).unwrap();
+    tokio::spawn(state.clone().run_queue(queue));
+    (state, fake)
+}
+
+fn generate(caption: &str) -> JobSpec {
+    JobSpec::Generate(GenerateRequest { caption: caption.into(), ..Default::default() })
+}
+
+async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..1000 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+async fn finished(state: &Shared, id: &str) -> Job {
+    until("the job to finish", || !matches!(state.job(id).unwrap().status, JobStatus::Queued | JobStatus::Running)).await;
+    state.job(id).unwrap()
+}
+
+async fn http(state: &Shared, method: &str, path: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    let app = crate::api::routes().with_state(state.clone());
+    let req = Request::builder().method(method).uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn events_are_ordered_and_nothing_follows_the_end() {
+    let (state, fake) = server();
+    let mut events = state.events.subscribe();
+    fake.finish.store(true, SeqCst);
+    let job = state.submit(generate("a song")).await.unwrap();
+    let done = finished(&state, &job.id).await;
+    assert_eq!((done.status, done.stage.as_str()), (JobStatus::Done, "done"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut progress, mut models, mut last) = (vec![], vec![], None);
+    while let Ok(ev) = events.try_recv() {
+        match ev {
+            Event::Job(j) => {
+                if j.stage == "music" {
+                    progress.push(j.progress.unwrap());
+                }
+                last = Some(j);
+            }
+            Event::Models { state } => models.push(state),
+            Event::Song(_) => {}
+        }
+    }
+    assert!(progress.len() > 90, "{}", progress.len()); // whole percents only, so rounding merges a few
+    assert!(progress.is_sorted());
+    assert_eq!(last.unwrap().status, JobStatus::Done);
+    assert_eq!(models, [ModelState::Loading, ModelState::Ready, ModelState::Ready]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancels_running_and_queued_jobs() {
+    let (state, fake) = server();
+    let running = state.submit(generate("one")).await.unwrap();
+    let queued = state.submit(generate("two")).await.unwrap();
+    until("the first job to run", || fake.generating.load(SeqCst)).await;
+    assert_eq!(state.cancel(&queued.id).unwrap().status, JobStatus::Cancelled);
+    state.cancel(&running.id).unwrap();
+    assert_eq!(finished(&state, &running.id).await.status, JobStatus::Cancelled);
+
+    // The queue goes on, skipping the cancelled job. A failure that mentions "cancel" is a failure.
+    fake.finish.store(true, SeqCst);
+    let next = state.submit(generate("cancel culture")).await.unwrap();
+    assert_eq!(finished(&state, &next.id).await.status, JobStatus::Failed);
+    assert_eq!(state.job(&queued.id).unwrap().status, JobStatus::Cancelled);
+    assert_eq!(fake.generated.load(SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_is_never_lost_while_the_job_starts() {
+    let (state, _fake) = server();
+    for _ in 0..50 {
+        let job = state.submit(generate("x")).await.unwrap();
+        until("the job to start", || state.job(&job.id).unwrap().status == JobStatus::Running).await;
+        state.cancel(&job.id).unwrap();
+        assert_eq!(finished(&state, &job.id).await.status, JobStatus::Cancelled);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unload_never_hits_a_running_job() {
+    let (state, fake) = server();
+    let job = state.submit(generate("x")).await.unwrap();
+    until("the job to run", || fake.generating.load(SeqCst)).await;
+    assert_eq!(http(&state, "POST", "/api/models/unload", "").await.0, StatusCode::CONFLICT);
+    fake.finish.store(true, SeqCst);
+    assert_eq!(finished(&state, &job.id).await.status, JobStatus::Done);
+    assert_eq!(http(&state, "POST", "/api/models/unload", "").await.0, StatusCode::OK);
+    assert_eq!(state.model_state(), ModelState::Unloaded);
+
+    // Hammer unload while jobs come and go.
+    let unloader = tokio::spawn({
+        let state = state.clone();
+        async move {
+            loop {
+                let _ = state.unload().await;
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+    for _ in 0..20 {
+        let job = state.submit(generate("x")).await.unwrap();
+        assert_eq!(finished(&state, &job.id).await.status, JobStatus::Done);
+    }
+    unloader.abort();
+    assert!(!fake.unloaded_while_generating.load(SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_cancels_everything_and_unloads() {
+    let (state, fake) = server();
+    let running = state.submit(generate("one")).await.unwrap();
+    let queued = state.submit(generate("two")).await.unwrap();
+    until("the job to run", || fake.generating.load(SeqCst)).await;
+    state.shutdown().await;
+    assert_eq!(finished(&state, &running.id).await.status, JobStatus::Cancelled);
+    assert_eq!(state.job(&queued.id).unwrap().status, JobStatus::Cancelled);
+    assert!(!fake.is_loaded() && !fake.unloaded_while_generating.load(SeqCst));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn http_status_codes() {
+    let (state, fake) = server();
+    let export = r#"{"dest_dir": "/nonexistent"}"#;
+    for (path, body) in [("/api/songs/nope/split", ""), ("/api/songs/nope/export", export), ("/api/jobs/nope/cancel", "")] {
+        assert_eq!(http(&state, "POST", path, body).await.0, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(http(&state, "POST", "/api/generate", r#"{"caption": " "}"#).await.0, StatusCode::BAD_REQUEST);
+
+    // Splitting twice. A long job in front keeps the split queued, so no real splitter starts.
+    fake.finish.store(true, SeqCst);
+    let first = state.submit(generate("a song")).await.unwrap();
+    let song = finished(&state, &first.id).await.song_id.unwrap();
+    fake.finish.store(false, SeqCst);
+    let blocker = state.submit(generate("blocker")).await.unwrap();
+    until("the blocker to run", || fake.generating.load(SeqCst)).await;
+    assert_eq!(http(&state, "GET", "/api/models", "").await.1["state"], "ready");
+    let split = format!("/api/songs/{song}/split");
+    let (code, job) = http(&state, "POST", &split, "").await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(http(&state, "POST", &split, "").await.0, StatusCode::CONFLICT);
+    state.cancel(job["id"].as_str().unwrap()).unwrap();
+    state.cancel(&blocker.id).unwrap();
+    finished(&state, &blocker.id).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn then_split_names_the_split_job() {
+    let (state, fake) = server();
+    let spec = JobSpec::Generate(GenerateRequest { caption: "x".into(), then_split: true, ..Default::default() });
+    let job = state.submit(spec).await.unwrap();
+    until("the job to run", || fake.generating.load(SeqCst)).await;
+    // Cancel the split as soon as it appears: this test must not start the real splitter.
+    let mut events = state.events.subscribe();
+    let canceller = tokio::spawn({
+        let state = state.clone();
+        async move {
+            while let Ok(ev) = events.recv().await {
+                if let Event::Job(j) = ev && matches!(j.spec, JobSpec::Split { .. }) {
+                    return state.cancel(&j.id).unwrap().id;
+                }
+            }
+            unreachable!()
+        }
+    });
+    fake.finish.store(true, SeqCst);
+    let split = canceller.await.unwrap();
+    assert_eq!(finished(&state, &job.id).await.split_job_id, Some(split));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exports_every_format() {
+    let (state, fake) = server();
+    fake.finish.store(true, SeqCst);
+    let job = state.submit(generate("Dark synthwave!")).await.unwrap();
+    let id = finished(&state, &job.id).await.song_id.unwrap();
+    let source = std::fs::read(&state.song(&id).await.unwrap().audio).unwrap();
+    let dest_dir = temp_dir();
+    for format in ExportFormat::ALL {
+        let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, tracks: None, name: None };
+        let written = state.export(&id, req).await.unwrap().written;
+        assert_eq!(written, [dest_dir.join(format!("dark-synthwave.{}", format.ext()))]);
+        // ffmpeg is needed for imports anyway, but don't fail a machine without it.
+        let decoded = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&written[0]).args(["-f", "s16le", "-"]).output();
+        let Ok(decoded) = decoded else { continue };
+        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        if format == ExportFormat::Mp3 {
+            assert!(decoded.stdout.len() >= source.len() - 44);
+        } else {
+            assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
+        }
+    }
+    let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, tracks: Some(vec!["drums".into()]), name: None };
+    assert!(state.export(&id, bad).await.unwrap_err().to_string().contains("split it first"));
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+/// A split song in `<root>/songs/s1`, not yet saved.
+fn split_song(root: &Path) -> (PathBuf, Song) {
+    let dir = root.join("songs/s1");
+    std::fs::create_dir_all(dir.join("stems")).unwrap();
+    write_wav(&dir.join("audio.wav"));
+    write_wav(&dir.join("stems/drums.wav"));
+    let song = Song {
+        id: "s1".into(),
+        title: "S".into(),
+        source: SongSource::Imported { file_name: "s.flac".into() },
+        audio: dir.join("audio.wav"),
+        duration_secs: 0.5,
+        tracks: vec![Track { name: "drums".into(), path: dir.join("stems/drums.wav"), peak: 0.4 }],
+        created_at: 1,
+    };
+    (dir, song)
+}
+
+#[test]
+fn the_library_can_be_moved() {
+    let root = temp_dir();
+    let (dir, song) = split_song(&root);
+    for old_format in [false, true] {
+        if old_format {
+            // As written before: absolute paths, here to a place that no longer exists.
+            let mut old = song.clone();
+            old.audio = "/old/place/songs/s1/audio.wav".into();
+            old.tracks[0].path = "/old/place/songs/s1/stems/drums.wav".into();
+            std::fs::write(dir.join("song.json"), serde_json::to_vec(&old).unwrap()).unwrap();
+        } else {
+            write_song(&dir, &song).unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("song.json")).unwrap()).unwrap();
+            assert_eq!((&stored["audio"], &stored["tracks"][0]["path"]), (&"audio.wav".into(), &"stems/drums.wav".into()));
+            assert!(!dir.join("song.json.tmp").exists());
+        }
+        let moved = root.with_extension("moved");
+        std::fs::rename(&root, &moved).unwrap();
+        let songs = load_songs(&moved.join("songs"));
+        assert_eq!(songs[0].audio, moved.join("songs/s1/audio.wav"));
+        assert_eq!(songs[0].tracks[0].path, moved.join("songs/s1/stems/drums.wav"));
+        std::fs::rename(&moved, &root).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn migrates_the_first_layout() {
+    let root = temp_dir();
+    let (generation, project) = (root.join("generations/g1"), root.join("projects/p1"));
+    std::fs::create_dir_all(&generation).unwrap();
+    std::fs::create_dir_all(project.join("stems")).unwrap();
+    std::fs::create_dir_all(root.join("songs")).unwrap();
+    write_wav(&generation.join("audio.wav"));
+    write_wav(&project.join("stems/bass.wav"));
+    std::fs::write(generation.join("meta.json"), r#"{"id":"g1","title":"G","request":{"caption":"g"},"seed":3,"duration_secs":0.5,"created_at":1}"#).unwrap();
+    std::fs::write(
+        project.join("project.json"),
+        r#"{"id":"p1","title":"G","origin":"generation:g1","tracks":[{"name":"bass","path":"/old/p1/stems/bass.wav","peak":0.5}],"duration_secs":0.5,"created_at":2}"#,
+    )
+    .unwrap();
+    migrate(&root).unwrap();
+    let songs = load_songs(&root.join("songs"));
+    assert_eq!(songs.len(), 1);
+    assert_eq!(songs[0].tracks[0].path, root.join("songs/g1/stems/bass.wav"));
+    assert!(songs[0].audio.is_file() && songs[0].tracks[0].path.is_file());
+    assert!(!root.join("generations").exists() && root.join("legacy").is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}

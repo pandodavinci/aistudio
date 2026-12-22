@@ -16,6 +16,7 @@ hound.workspace = true
 directories.workspace = true
 
 async-trait = "0.1"
+tokio-util = "0.7"
 flacenc = "0.5"
 mp3lame-encoder = "0.3"
 

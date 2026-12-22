@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use studio_core::GenerateRequest;
-use studio_engine::{backend::ProgressFn, catalog};
+use studio_engine::{CancellationToken, backend::ProgressFn, catalog};
 
 #[derive(Parser)]
 #[command(name = "studio", about = "Studio dev CLI")]
@@ -84,10 +84,11 @@ async fn main() -> Result<()> {
             .clone();
             let out = std::path::absolute(out)?;
             // Make sure Ctrl-C still frees the GPU.
-            let b2 = backend.clone();
-            let task = tokio::spawn(async move { b2.generate(&req, &out, printer()).await.map(|g| (g, out)) });
+            let cancel = CancellationToken::new();
+            let (b2, c2) = (backend.clone(), cancel.clone());
+            let mut task = tokio::spawn(async move { b2.generate(&req, &out, printer(), &c2).await.map(|g| (g, out)) });
             tokio::select! {
-                res = task => {
+                res = &mut task => {
                     let res = res?;
                     backend.unload().await;
                     let (g, out) = res?;
@@ -96,13 +97,21 @@ async fn main() -> Result<()> {
                 }
                 _ = tokio::signal::ctrl_c() => {
                     eprintln!("interrupted; unloading");
+                    cancel.cancel();
+                    // Setup, download and load stop at once; a running generation at its next step.
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task).await;
                     backend.unload().await;
                     bail!("interrupted");
                 }
             }
         }
         Cmd::Import { input, out } => {
-            let s = studio_engine::stems::separate(&std::path::absolute(input)?, &std::path::absolute(out)?, printer()).await?;
+            let (input, out) = (std::path::absolute(input)?, std::path::absolute(out)?);
+            let s = tokio::select! {
+                res = studio_engine::stems::separate(&input, &out, printer()) => res?,
+                // Dropping the separation kills its worker.
+                _ = tokio::signal::ctrl_c() => bail!("interrupted"),
+            };
             println!("{} ({:.1}s)", s.source.display(), s.duration_secs);
             for t in s.tracks {
                 println!("  {:<7} peak {:.2}  {}", t.name, t.peak, t.path.display());

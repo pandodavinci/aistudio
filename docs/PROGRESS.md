@@ -82,6 +82,12 @@ Read this first when resuming. Update it and commit after every finished piece.
 - Engine discovery works without any vendor app (upstream installer or from-source + HF weights);
   verified with an empty HOME. LM precision picked from the weights on disk.
 
+## External review implemented (2026-12-22)
+- All 12 findings of `../REVIEW.md` fixed, plus its GPU-free test suite. The rules behind the fixes are in
+  ARCHITECTURE.md "Concurrency rules in studiod".
+- Beyond the review: Cancel buttons in the GUI (generate, split, import); import/split jobs can be cancelled too; an interrupted `uv sync` of the music
+  runtime is redone (`.venv/.studio-complete`), since cancel can now interrupt it.
+- Not run: `run.ps1` and every Windows path (no PowerShell or Windows here).
+
 ## Next action
-- The user is getting an external code review of the prototype. Resume from the review findings,
-  then pick the polish phase (ROADMAP "After a go"). Friends will try Windows/macOS from the README.
+- `../NEXT_STEPS.md` proposes features; pick from it or from the polish phase (ROADMAP "After a go"). Friends will try Windows/macOS from the README.

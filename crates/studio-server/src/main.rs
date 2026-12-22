@@ -3,6 +3,8 @@
 mod api;
 mod mcp;
 mod state;
+#[cfg(test)]
+mod tests;
 
 use anyhow::Result;
 use clap::Parser;
@@ -92,7 +94,7 @@ async fn main() -> Result<()> {
     }
     axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     tracing::info!("stopping: freeing the GPU…");
-    state.unload().await;
+    state.shutdown().await;
     tracing::info!("stopped; GPU freed");
     Ok(())
 }

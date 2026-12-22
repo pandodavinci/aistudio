@@ -10,7 +10,7 @@ use axum::{
 use serde_json::json;
 use studio_core::*;
 
-use crate::state::{Conflict, Shared};
+use crate::state::{Conflict, NotFound, Shared};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
@@ -39,7 +39,13 @@ impl IntoResponse for ApiError {
 }
 
 fn bad(e: anyhow::Error) -> ApiError {
-    let code = if e.downcast_ref::<Conflict>().is_some() { StatusCode::CONFLICT } else { StatusCode::BAD_REQUEST };
+    let code = if e.is::<Conflict>() {
+        StatusCode::CONFLICT
+    } else if e.is::<NotFound>() {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::BAD_REQUEST
+    };
     ApiError(code, format!("{e:#}"))
 }
 
@@ -60,15 +66,15 @@ async fn export(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json
 }
 
 async fn jobs(State(s): State<Shared>) -> Json<Vec<Job>> {
-    Json(s.jobs.read().await.clone())
+    Json(s.jobs.read().unwrap().clone())
 }
 
 async fn job(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
-    s.job(&id).await.map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such job".into()))
+    s.job(&id).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such job".into()))
 }
 
 async fn cancel(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
-    s.cancel(&id).await.map(Json).map_err(bad)
+    s.cancel(&id).map(Json).map_err(bad)
 }
 
 async fn generate(State(s): State<Shared>, Json(req): Json<GenerateRequest>) -> Result<Json<Job>, ApiError> {
@@ -88,10 +94,7 @@ async fn models(State(s): State<Shared>) -> Json<serde_json::Value> {
 }
 
 async fn unload(State(s): State<Shared>) -> Result<Json<serde_json::Value>, ApiError> {
-    if s.is_busy() {
-        return Err(ApiError(StatusCode::CONFLICT, "a job is running; cancel it first".into()));
-    }
-    s.unload().await;
+    s.unload().await.map_err(|e| bad(e.into()))?;
     Ok(Json(json!({"state": "unloaded"})))
 }
 

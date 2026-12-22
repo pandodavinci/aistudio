@@ -23,3 +23,8 @@ schemars = "1"
 tracing-appender = "0.2"
 tower-http = { version = "0.6", features = ["trace"] }
 clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+hound.workspace = true
+tower = { version = "0.5", features = ["util"] }

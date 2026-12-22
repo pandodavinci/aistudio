@@ -2,23 +2,27 @@
 
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use studio_core::*;
-use studio_engine::MusicBackend;
+use studio_engine::{CancellationToken, Cancelled, MusicBackend};
 use studio_engine::stems::AUDIO_FILE;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
 pub struct AppState {
     pub backends: Vec<Arc<dyn MusicBackend>>,
-    pub jobs: RwLock<Vec<Job>>,
+    /// Newest first. A sync lock (held for an instant) so progress callbacks update jobs directly:
+    /// in order, and never after the job has finished.
+    pub jobs: std::sync::RwLock<Vec<Job>>,
     /// Newest first.
     pub songs: RwLock<Vec<Song>>,
     pub events: broadcast::Sender<Event>,
     queue: mpsc::UnboundedSender<String>,
-    /// Id of the job the worker is running.
-    running: RwLock<Option<String>>,
+    /// Who may use the GPU: held by the worker for a whole job, and by an unload.
+    gpu: tokio::sync::Mutex<()>,
+    /// The job the worker is running, and the token that cancels it.
+    running: Mutex<Option<(String, CancellationToken)>>,
     /// When the last job finished (or the server started): drives the idle unload.
-    last_activity: std::sync::Mutex<std::time::Instant>,
+    last_activity: Mutex<std::time::Instant>,
 }
 
 pub type Shared = Arc<AppState>;
@@ -35,26 +39,47 @@ impl std::fmt::Display for Conflict {
 
 impl std::error::Error for Conflict {}
 
+/// No song or job has this id (HTTP 404).
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+fn no_such_song(id: &str) -> NotFound {
+    NotFound(format!("no such song: {id}"))
+}
+
 impl AppState {
     pub fn new() -> Result<(Shared, mpsc::UnboundedReceiver<String>)> {
+        Self::with_backends(studio_engine::catalog())
+    }
+
+    pub fn with_backends(backends: Vec<Arc<dyn MusicBackend>>) -> Result<(Shared, mpsc::UnboundedReceiver<String>)> {
         for dir in [paths::songs_dir(), paths::logs_dir()] {
             std::fs::create_dir_all(dir)?;
         }
-        if let Err(e) = migrate() {
+        if let Err(e) = migrate(&paths::data_dir()) {
             tracing::warn!("migrating the old library failed: {e:#}");
         }
-        let songs = load_songs();
+        let songs = load_songs(&paths::songs_dir());
         tracing::info!("{} songs ({} split)", songs.len(), songs.iter().filter(|s| s.is_split()).count());
         let (queue, rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(1024);
         let state = Arc::new(Self {
-            backends: studio_engine::catalog(),
-            jobs: RwLock::default(),
+            backends,
+            jobs: Default::default(),
             songs: RwLock::new(songs),
             events,
             queue,
-            running: RwLock::default(),
-            last_activity: std::sync::Mutex::new(std::time::Instant::now()),
+            gpu: Default::default(),
+            running: Default::default(),
+            last_activity: Mutex::new(std::time::Instant::now()),
         });
         Ok((state, rx))
     }
@@ -64,7 +89,18 @@ impl AppState {
     }
 
     pub fn model_state(&self) -> ModelState {
-        if self.backends.iter().any(|b| b.is_loaded()) { ModelState::Ready } else { ModelState::Unloaded }
+        let any = |state| self.backends.iter().any(|b| b.state() == state);
+        if any(ModelState::Ready) {
+            ModelState::Ready
+        } else if any(ModelState::Loading) {
+            ModelState::Loading
+        } else {
+            ModelState::Unloaded
+        }
+    }
+
+    fn send_model_state(&self) {
+        let _ = self.events.send(Event::Models { state: self.model_state() });
     }
 
     fn backend(&self, id: Option<&str>) -> Result<Arc<dyn MusicBackend>> {
@@ -84,10 +120,10 @@ impl AppState {
     }
 
     /// A queued or running split of this song, if any.
-    async fn pending_split(&self, song_id: &str) -> Option<Job> {
+    fn pending_split(&self, song_id: &str) -> Option<Job> {
         self.jobs
             .read()
-            .await
+            .unwrap()
             .iter()
             .find(|j| {
                 matches!(&j.spec, JobSpec::Split { song_id: s } if s == song_id)
@@ -111,11 +147,11 @@ impl AppState {
                 }
             }
             JobSpec::Split { song_id: id } => {
-                let song = self.song(id).await.with_context(|| format!("no such song: {id}"))?;
+                let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
                 if song.is_split() {
                     return Err(Conflict(format!("{} is already split into tracks", song.title)).into());
                 }
-                if let Some(j) = self.pending_split(id).await {
+                if let Some(j) = self.pending_split(id) {
                     return Err(Conflict(format!("already splitting this song (job {})", j.id)).into());
                 }
                 song_id = Some(id.clone());
@@ -129,56 +165,80 @@ impl AppState {
             progress: None,
             error: None,
             song_id,
+            split_job_id: None,
             created_at: now(),
         };
         tracing::info!("job {} queued: {}", job.id, serde_json::to_string(&job.spec).unwrap_or_default().chars().take(300).collect::<String>());
-        self.jobs.write().await.insert(0, job.clone());
+        self.jobs.write().unwrap().insert(0, job.clone());
         let _ = self.events.send(Event::Job(job.clone()));
         let _ = self.queue.send(job.id.clone());
         Ok(job)
     }
 
-    pub async fn job(&self, id: &str) -> Option<Job> {
-        self.jobs.read().await.iter().find(|j| j.id == id).cloned()
+    pub fn job(&self, id: &str) -> Option<Job> {
+        self.jobs.read().unwrap().iter().find(|j| j.id == id).cloned()
     }
 
-    async fn update(&self, id: &str, f: impl FnOnce(&mut Job)) -> Option<Job> {
-        let mut jobs = self.jobs.write().await;
+    /// Change a job and tell the clients, atomically, so they see the changes in order.
+    fn update(&self, id: &str, f: impl FnOnce(&mut Job)) -> Option<Job> {
+        let mut jobs = self.jobs.write().unwrap();
         let job = jobs.iter_mut().find(|j| j.id == id)?;
         f(job);
-        let job = job.clone();
-        drop(jobs);
         let _ = self.events.send(Event::Job(job.clone()));
-        Some(job)
+        Some(job.clone())
     }
 
-    pub async fn cancel(&self, id: &str) -> Result<Job> {
-        let job = self.job(id).await.context("no such job")?;
-        match job.status {
-            JobStatus::Queued => {
-                Ok(self.update(id, |j| { j.status = JobStatus::Cancelled; j.stage = "cancelled".into(); }).await.unwrap())
-            }
-            JobStatus::Running => {
-                if matches!(job.spec, JobSpec::Generate(_)) {
-                    for b in &self.backends {
-                        let _ = b.cancel().await;
-                    }
+    /// Cancel a queued job at once, or ask the running one to stop (it is `Cancelled` when it has).
+    pub fn cancel(&self, id: &str) -> Result<Job> {
+        let job = self
+            .update(id, |j| {
+                if j.status == JobStatus::Queued {
+                    j.status = JobStatus::Cancelled;
+                    j.stage = "cancelled".into();
                 }
-                Ok(job)
-            }
-            _ => Ok(job),
+            })
+            .ok_or_else(|| NotFound(format!("no such job: {id}")))?;
+        if let Some((running, token)) = &*self.running.lock().unwrap()
+            && running == id
+        {
+            token.cancel();
         }
+        Ok(job)
     }
 
-    pub async fn unload(&self) {
+    /// Free the GPU, unless a job is using it. A job queued meanwhile waits and then reloads.
+    pub async fn unload(&self) -> Result<(), Conflict> {
+        let Ok(_gpu) = self.gpu.try_lock() else {
+            return Err(Conflict("the GPU is busy: wait for the running job or cancel it first".into()));
+        };
+        self.unload_models().await;
+        Ok(())
+    }
+
+    /// The caller holds `gpu`.
+    async fn unload_models(&self) {
         for b in &self.backends {
             b.unload().await;
         }
-        let _ = self.events.send(Event::Models { state: ModelState::Unloaded });
+        self.send_model_state();
     }
 
-    pub fn is_busy(&self) -> bool {
-        self.running.try_read().map(|r| r.is_some()).unwrap_or(true)
+    /// Server stop: cancel every job, then free the GPU.
+    pub async fn shutdown(&self) {
+        let active: Vec<String> = self
+            .jobs
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
+            .map(|j| j.id.clone())
+            .collect();
+        for id in active {
+            let _ = self.cancel(&id);
+        }
+        // A cancelled job stops within seconds; if it does not, unloading kills its engine.
+        let _gpu = tokio::time::timeout(std::time::Duration::from_secs(10), self.gpu.lock()).await;
+        self.unload_models().await;
     }
 
     /// Free the GPU when the music model has sat unused for `after` (no job running or queued).
@@ -188,17 +248,16 @@ impl AppState {
         loop {
             tick.tick().await;
             let idle = self.last_activity.lock().unwrap().elapsed();
-            let queued = self.jobs.read().await.iter().any(|j| j.status == JobStatus::Queued);
-            if idle >= after && !queued && !self.is_busy() && self.backends.iter().any(|b| b.is_loaded()) {
-                tracing::info!("music model idle for {} min: unloading to free the GPU", idle.as_secs() / 60);
-                self.unload().await;
+            let queued = self.jobs.read().unwrap().iter().any(|j| j.status == JobStatus::Queued);
+            if idle >= after && !queued && self.backends.iter().any(|b| b.is_loaded()) && self.unload().await.is_ok() {
+                tracing::info!("music model was idle for {} min: unloaded to free the GPU", idle.as_secs() / 60);
             }
         }
     }
 
     /// Save a new or changed song and tell the clients.
     async fn put_song(&self, song: Song) -> Result<()> {
-        write_song(&song)?;
+        write_song(&paths::songs_dir().join(&song.id), &song)?;
         {
             let mut songs = self.songs.write().await;
             match songs.iter_mut().find(|s| s.id == song.id) {
@@ -214,20 +273,33 @@ impl AppState {
     /// The worker: one GPU job at a time, in order.
     pub async fn run_queue(self: Shared, mut rx: mpsc::UnboundedReceiver<String>) {
         while let Some(id) = rx.recv().await {
-            let Some(job) = self.job(&id).await else { continue };
-            if job.status != JobStatus::Queued {
+            let gpu = self.gpu.lock().await;
+            // Before the job shows as running, so a cancel always finds the token.
+            let cancel = CancellationToken::new();
+            *self.running.lock().unwrap() = Some((id.clone(), cancel.clone()));
+            // It may have been cancelled while it was queued.
+            let mut start = false;
+            let job = self.update(&id, |j| {
+                if j.status == JobStatus::Queued {
+                    start = true;
+                    j.status = JobStatus::Running;
+                    j.stage = "starting".into();
+                }
+            });
+            let Some(job) = job.filter(|_| start) else {
+                *self.running.lock().unwrap() = None;
                 continue;
-            }
-            tracing::info!("job {id} running");
-            *self.running.write().await = Some(id.clone());
-            self.update(&id, |j| { j.status = JobStatus::Running; j.stage = "starting".into(); }).await;
-            let res = match job.spec.clone() {
-                JobSpec::Generate(req) => self.run_generate(&id, req).await,
-                JobSpec::Import(req) => self.run_import(&id, req).await,
-                JobSpec::Split { song_id } => self.run_split(&id, &song_id).await,
             };
-            *self.running.write().await = None;
+            tracing::info!("job {id} running");
+            let res = match job.spec {
+                JobSpec::Generate(req) => self.run_generate(&id, req, &cancel).await,
+                JobSpec::Import(req) => self.run_import(&id, req, &cancel).await,
+                JobSpec::Split { song_id } => self.run_split(&id, &song_id, &cancel).await,
+            };
+            *self.running.lock().unwrap() = None;
             *self.last_activity.lock().unwrap() = std::time::Instant::now();
+            // Before the job shows as finished, so a client can unload as soon as it sees that.
+            drop(gpu);
             match res {
                 Ok(song_id) => {
                     tracing::info!("job {id} done -> song {song_id}");
@@ -236,19 +308,17 @@ impl AppState {
                         j.stage = "done".into();
                         j.progress = Some(1.0);
                         j.song_id = Some(song_id);
-                    })
-                    .await;
+                    });
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    tracing::warn!("job {id} failed: {msg}");
-                    let cancelled = msg.contains("cancel") || msg.contains("paused");
+                    let cancelled = e.is::<Cancelled>();
+                    tracing::warn!("job {id} {}: {msg}", if cancelled { "stopped" } else { "failed" });
                     self.update(&id, |j| {
                         j.status = if cancelled { JobStatus::Cancelled } else { JobStatus::Failed };
                         j.stage = if cancelled { "cancelled".into() } else { "failed".into() };
                         j.error = Some(msg);
-                    })
-                    .await;
+                    });
                 }
             }
         }
@@ -260,7 +330,6 @@ impl AppState {
         let state = self.clone();
         let id = id.to_string();
         let mut last: (String, i32) = (String::new(), -1);
-        let handle = tokio::runtime::Handle::current();
         Box::new(move |stage: &str, frac: Option<f32>| {
             let pct = frac.map(|f| (f * 100.0) as i32).unwrap_or(-1);
             if last.0 == stage && last.1 == pct {
@@ -269,18 +338,20 @@ impl AppState {
             if last.0 != stage {
                 tracing::info!("job {id} stage: {stage}");
             }
+            // Entering or leaving the load: the model state changed.
+            let load_changed = (last.0 == "loading model") != (stage == "loading model");
             last = (stage.to_string(), pct);
-            let (state, id, stage) = (state.clone(), id.clone(), stage.to_string());
-            if music && stage == "loading model" {
-                let _ = state.events.send(Event::Models { state: ModelState::Loading });
+            if music && load_changed {
+                state.send_model_state();
             }
-            handle.spawn(async move {
-                state.update(&id, |j| { j.stage = stage; j.progress = frac; }).await;
+            state.update(&id, |j| {
+                j.stage = stage.to_string();
+                j.progress = frac;
             });
         })
     }
 
-    async fn run_generate(self: &Shared, job_id: &str, req: GenerateRequest) -> Result<String> {
+    async fn run_generate(self: &Shared, job_id: &str, req: GenerateRequest, cancel: &CancellationToken) -> Result<String> {
         let backend = self.backend(req.model.as_deref())?;
         // One model in VRAM at a time.
         for other in &self.backends {
@@ -292,8 +363,8 @@ impl AppState {
         let dir = paths::songs_dir().join(&id);
         std::fs::create_dir_all(&dir)?;
         let wav = dir.join(AUDIO_FILE);
-        let out = backend.generate(&req, &wav, self.progress(job_id, true)).await;
-        let _ = self.events.send(Event::Models { state: self.model_state() });
+        let out = backend.generate(&req, &wav, self.progress(job_id, true), cancel).await;
+        self.send_model_state();
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -312,12 +383,13 @@ impl AppState {
         };
         self.put_song(song).await?;
         if req.then_split {
-            self.submit(JobSpec::Split { song_id: id.clone() }).await?;
+            let split = self.submit(JobSpec::Split { song_id: id.clone() }).await?;
+            self.update(job_id, |j| j.split_job_id = Some(split.id));
         }
         Ok(id)
     }
 
-    async fn run_import(self: &Shared, job_id: &str, req: ImportRequest) -> Result<String> {
+    async fn run_import(self: &Shared, job_id: &str, req: ImportRequest, cancel: &CancellationToken) -> Result<String> {
         let file_name = req.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let title = req.path.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Imported".into());
         if req.split {
@@ -327,9 +399,9 @@ impl AppState {
         let dir = paths::songs_dir().join(&id);
         let progress = self.progress(job_id, false);
         let res = if req.split {
-            studio_engine::stems::separate(&req.path, &dir, progress).await
+            or_cancelled(cancel, studio_engine::stems::separate(&req.path, &dir, progress)).await
         } else {
-            studio_engine::stems::convert(&req.path, &dir, progress).await
+            or_cancelled(cancel, studio_engine::stems::convert(&req.path, &dir, progress)).await
         };
         let sep = match res {
             Ok(s) => s,
@@ -342,21 +414,21 @@ impl AppState {
             id: id.clone(),
             title,
             source: SongSource::Imported { file_name },
-            audio: sep.source,
+            audio: dir.join(AUDIO_FILE),
             duration_secs: sep.duration_secs,
-            tracks: sep.tracks,
+            tracks: retarget(sep.tracks, &dir),
             created_at: now(),
         };
         self.put_song(song).await?;
         Ok(id)
     }
 
-    async fn run_split(self: &Shared, job_id: &str, song_id: &str) -> Result<String> {
+    async fn run_split(self: &Shared, job_id: &str, song_id: &str, cancel: &CancellationToken) -> Result<String> {
         let mut song = self.song(song_id).await.context("the song was deleted")?;
         self.free_vram_for_split().await;
         let dir = paths::songs_dir().join(song_id);
-        let sep = studio_engine::stems::separate(&song.audio, &dir, self.progress(job_id, false)).await?;
-        song.tracks = sep.tracks;
+        let sep = or_cancelled(cancel, studio_engine::stems::separate(&song.audio, &dir, self.progress(job_id, false))).await?;
+        song.tracks = retarget(sep.tracks, &dir);
         self.put_song(song).await?;
         Ok(song_id.to_string())
     }
@@ -364,7 +436,7 @@ impl AppState {
     /// Encode a song's mix and/or tracks into `req.dest_dir`. CPU only, so it runs at once
     /// (not in the GPU queue), one thread per file.
     pub async fn export(&self, song_id: &str, req: ExportRequest) -> Result<ExportResult> {
-        let song = self.song(song_id).await.with_context(|| format!("no such song: {song_id}"))?;
+        let song = self.song(song_id).await.ok_or_else(|| no_such_song(song_id))?;
         let ext = req.format.ext();
         let base = req.name.clone().filter(|n| !n.trim().is_empty()).map(|n| slug(&n)).unwrap_or_else(|| slug(&song.title));
         let tracks: Vec<&Track> = song
@@ -411,12 +483,22 @@ impl AppState {
         Ok(ExportResult { written })
     }
 
-    /// The music engine sizes itself to the whole GPU; separation needs ~1.5 GB.
+    /// The music engine sizes itself to the whole GPU; separation needs ~1.5 GB. Called by a
+    /// running job, which holds `gpu`.
     async fn free_vram_for_split(&self) {
         if self.backends.iter().any(|b| b.is_loaded()) && studio_engine::gpu::free_mib().is_none_or(|f| f < 2500) {
             tracing::info!("not enough free VRAM for separation; unloading the music model");
-            self.unload().await;
+            self.unload_models().await;
         }
+    }
+}
+
+/// Run `work`, or drop it (which kills its worker process) as soon as `cancel` is cancelled.
+async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Cancelled.into()),
+        res = work => res,
     }
 }
 
@@ -425,12 +507,12 @@ fn title_from(caption: &str) -> String {
     if caption.trim().chars().count() > 48 { format!("{}…", t.trim_end()) } else { t }
 }
 
-fn load_songs() -> Vec<Song> {
-    let mut songs: Vec<Song> = std::fs::read_dir(paths::songs_dir())
+pub(crate) fn load_songs(songs_dir: &Path) -> Vec<Song> {
+    let mut songs: Vec<Song> = std::fs::read_dir(songs_dir)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|e| read_json::<Song>(&e.path().join("song.json")))
+        .filter_map(|e| read_song(&e.path()))
         .filter(|s| s.audio.is_file())
         .collect();
     songs.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -438,12 +520,48 @@ fn load_songs() -> Vec<Song> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(p: &Path) -> Option<T> {
-    serde_json::from_slice(&std::fs::read(p).ok()?).ok()
+    let bytes = std::fs::read(p).ok()?;
+    serde_json::from_slice(&bytes).inspect_err(|e| tracing::warn!("ignoring {}: {e}", p.display())).ok()
 }
 
-fn write_song(song: &Song) -> Result<()> {
-    std::fs::write(paths::songs_dir().join(&song.id).join("song.json"), serde_json::to_vec_pretty(song)?)?;
-    Ok(())
+/// Read `<dir>/song.json`, with absolute paths.
+fn read_song(dir: &Path) -> Option<Song> {
+    let mut song: Song = read_json(&dir.join("song.json"))?;
+    song.audio = resolve(&song.audio, dir, "");
+    for t in &mut song.tracks {
+        t.path = resolve(&t.path, dir, "stems");
+    }
+    Some(song)
+}
+
+/// Older `song.json` files hold absolute paths, wrong once the library is moved or copied: the
+/// file of that name in the song's own folder wins.
+fn resolve(stored: &Path, dir: &Path, subdir: &str) -> PathBuf {
+    if stored.is_relative() {
+        return dir.join(stored);
+    }
+    let own = stored.file_name().map(|name| dir.join(subdir).join(name));
+    own.filter(|p| p.is_file()).unwrap_or_else(|| stored.to_path_buf())
+}
+
+/// Write `<dir>/song.json`, with paths relative to `dir` (and `/` on every OS) so the library can
+/// be moved. Through a temp file, so a crash leaves the old version or the new one, never half.
+pub(crate) fn write_song(dir: &Path, song: &Song) -> Result<()> {
+    let relative = |p: &Path| match p.strip_prefix(dir) {
+        Ok(rel) => PathBuf::from(rel.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")),
+        Err(_) => p.to_path_buf(),
+    };
+    let mut stored = song.clone();
+    stored.audio = relative(&song.audio);
+    for t in &mut stored.tracks {
+        t.path = relative(&t.path);
+    }
+    let (tmp, dst) = (dir.join("song.json.tmp"), dir.join("song.json"));
+    let mut file = std::fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&stored)?)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &dst).with_context(|| format!("write {}", dst.display()))
 }
 
 // ---- One-time migration from the first prototype layout (generations/ + projects/) ----
@@ -485,12 +603,12 @@ fn retarget(tracks: Vec<Track>, dir: &Path) -> Vec<Track> {
 /// Generations become songs; a project made from a generation becomes that song's tracks (the
 /// newest one if it was split twice); a project made from a file becomes an imported song.
 /// Leftovers are moved to `legacy/`, nothing is deleted.
-fn migrate() -> Result<()> {
-    let (gens, projs) = (paths::data_dir().join("generations"), paths::data_dir().join("projects"));
+pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
+    let (gens, projs) = (data_dir.join("generations"), data_dir.join("projects"));
     if !gens.is_dir() && !projs.is_dir() {
         return Ok(());
     }
-    let songs = paths::songs_dir();
+    let songs = data_dir.join("songs");
     let mut moved = 0;
     for e in std::fs::read_dir(&gens).into_iter().flatten().flatten() {
         let Some(g) = read_json::<OldGeneration>(&e.path().join("meta.json")) else { continue };
@@ -500,7 +618,7 @@ fn migrate() -> Result<()> {
         }
         std::fs::rename(e.path(), &dir)?;
         let _ = std::fs::remove_file(dir.join("meta.json"));
-        write_song(&Song {
+        write_song(&dir, &Song {
             id: g.id,
             title: g.title,
             source: SongSource::Generated { request: g.request, model: g.model, seed: g.seed, plan: g.plan },
@@ -521,13 +639,13 @@ fn migrate() -> Result<()> {
     for (path, p) in projects {
         if let Some(gid) = p.origin.strip_prefix("generation:") {
             let dir = songs.join(gid);
-            let Some(mut song) = read_json::<Song>(&dir.join("song.json")) else { continue };
+            let Some(mut song) = read_song(&dir) else { continue };
             if song.is_split() || dir.join("stems").exists() {
                 continue;
             }
             std::fs::rename(path.join("stems"), dir.join("stems"))?;
             song.tracks = retarget(p.tracks, &dir);
-            write_song(&song)?;
+            write_song(&dir, &song)?;
             let _ = std::fs::remove_dir_all(&path);
         } else {
             let dir = songs.join(&p.id);
@@ -537,7 +655,7 @@ fn migrate() -> Result<()> {
             std::fs::rename(&path, &dir)?;
             std::fs::rename(dir.join("source.wav"), dir.join(AUDIO_FILE))?;
             let _ = std::fs::remove_file(dir.join("project.json"));
-            write_song(&Song {
+            write_song(&dir, &Song {
                 id: p.id,
                 title: p.title,
                 source: SongSource::Imported { file_name: p.origin },
@@ -549,7 +667,7 @@ fn migrate() -> Result<()> {
         }
         moved += 1;
     }
-    let legacy = paths::legacy_dir();
+    let legacy = data_dir.join("legacy");
     std::fs::create_dir_all(&legacy)?;
     for d in [gens, projs] {
         if d.is_dir() {

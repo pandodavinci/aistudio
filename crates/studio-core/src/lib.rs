@@ -83,6 +83,9 @@ pub struct Job {
     pub error: Option<String>,
     /// The song this job is about: known from the start for `Split`, set when done otherwise.
     pub song_id: Option<String>,
+    /// For a `Generate` job with `then_split`: the split job it queued, set before it is `Done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_job_id: Option<String>,
     pub created_at: u64,
 }
 

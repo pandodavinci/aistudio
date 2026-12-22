@@ -5,6 +5,7 @@ stdout = JSON Lines only; all library logs go to stderr.
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -96,47 +97,46 @@ def main():
     from audio_separator.separator import Separator
 
     work = Path(tempfile.mkdtemp(prefix="sep_", dir=out))
-    sep = Separator(model_file_dir=str(model_dir), output_dir=str(work),
-                    output_format="WAV", log_level=30)
-    sep.load_model(model_filename=a.model)
-    patch_tqdm()
-
-    emit(event="stage", stage="separating")
-    files = sep.separate(str(source))
-
-    emit(event="stage", stage="writing")
-    found = {}
-    for f in files:
-        p = Path(f)
-        if not p.is_absolute():
-            p = work / p.name
-        low = p.name.lower()
-        for s in STEMS:
-            if f"({s})" in low or f"_{s}" in low:
-                found[s] = p
-    missing = [s for s in STEMS if s not in found]
-    if missing:
-        raise RuntimeError(f"model did not produce stems: {missing}; got {files}")
-
-    result = []
-    duration = 0.0
-    for s in STEMS:
-        data, sr = sf.read(str(found[s]), dtype="float32", always_2d=True)
-        if sr != SR:
-            import soxr
-            data = soxr.resample(data, sr, SR)
-        if data.shape[1] == 1:
-            data = np.repeat(data, 2, axis=1)
-        data = np.clip(data[:, :2], -1.0, 1.0)
-        dst = stems_dir / f"{s}.wav"
-        sf.write(str(dst), data, SR, subtype="PCM_16")
-        duration = max(duration, len(data) / SR)
-        result.append({"name": s, "path": str(dst), "peak": round(float(np.abs(data).max()), 4)})
-        found[s].unlink(missing_ok=True)
     try:
-        work.rmdir()
-    except OSError:
-        pass
+        sep = Separator(model_file_dir=str(model_dir), output_dir=str(work),
+                        output_format="WAV", log_level=30)
+        sep.load_model(model_filename=a.model)
+        patch_tqdm()
+
+        emit(event="stage", stage="separating")
+        files = sep.separate(str(source))
+
+        emit(event="stage", stage="writing")
+        found = {}
+        for f in files:
+            p = Path(f)
+            if not p.is_absolute():
+                p = work / p.name
+            low = p.name.lower()
+            for s in STEMS:
+                if f"({s})" in low or f"_{s}" in low:
+                    found[s] = p
+        missing = [s for s in STEMS if s not in found]
+        if missing:
+            raise RuntimeError(f"model did not produce stems: {missing}; got {files}")
+
+        result = []
+        duration = 0.0
+        for s in STEMS:
+            data, sr = sf.read(str(found[s]), dtype="float32", always_2d=True)
+            if sr != SR:
+                import soxr
+                data = soxr.resample(data, sr, SR)
+            if data.shape[1] == 1:
+                data = np.repeat(data, 2, axis=1)
+            data = np.clip(data[:, :2], -1.0, 1.0)
+            dst = stems_dir / f"{s}.wav"
+            sf.write(str(dst), data, SR, subtype="PCM_16")
+            duration = max(duration, len(data) / SR)
+            result.append({"name": s, "path": str(dst), "peak": round(float(np.abs(data).max()), 4)})
+            found[s].unlink(missing_ok=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
     emit(event="done", source=str(source), duration_secs=round(duration, 2), stems=result)
 
 

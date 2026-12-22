@@ -40,10 +40,11 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 | Feature | Where | Status |
 |---|---|---|
 | Generate a song from a caption + optional lyrics, duration, bpm, key, seed, model | `state.rs` `run_generate`; `backend.rs` `AceEngineBackend::generate`; `flash.rs` | ✅ CLI, REST, MCP and GUI (by user and by autotest) |
-| Model loads into the GPU on first use only (~75–150 s), then stays loaded | `backend.rs` `engine()`/`load` | ✅ logs show "model loaded … ready in 74–88 s" |
+| Model loads into the GPU on first use only (~75–150 s), then stays loaded | `backend.rs` `engine()` | ✅ logs show "model loaded … ready in 74–88 s" |
 | Progress stages: loading model → plan → music (token-based %) → writing audio | `backend.rs` `generate`, `state.rs` `progress` | ✅ seen in gui.log/studiod.log |
 | Engine output (raw f32) → 48 kHz stereo 16-bit WAV | `audio.rs` `f32_to_wav` | ✅ |
-| Cancel a running generation | `state.rs` `cancel` → `backend.cancel` | 🟡 code path exists; cancel via API not exercised end to end |
+| Cancel any job, at any point (setup, download, load, generation, import, split) | `state.rs` `cancel` → the job's `CancellationToken` | ✅ load and generation live on the GPU; `cargo test` |
+| Engine crash: the job fails, the next one starts a new engine | `flash.rs` `is_alive`; `backend.rs` `engine()` | ✅ engine killed mid-job, live; `cargo test` |
 | Swappable music models: `MusicBackend` trait + catalog (ACE Flash default; ACE-Step 1.5 turbo listed, "not installed") | `backend.rs` `catalog`, `AceVariant`; `GET /api/music-models`; GUI model picker | 🟡 listing ✅; only Flash actually runs here |
 | Smaller LM cache (512 MiB) when other apps already use > 600 MiB VRAM (fixes warm-up OOM); `STUDIO_FLASH_KV_MIB` override | `backend.rs` `engine()` | ✅ OOM reproduced at 900 MiB desktop use, then success with the fix |
 
@@ -101,18 +102,19 @@ Where: `mcp.rs`.
 ### 8. GUI
 | Feature | Where | Status |
 |---|---|---|
-| Prompt panel: caption, lyrics (grows to 8 lines, then scrolls), duration/bpm/key, model picker, "split into tracks after", Generate (disabled while sending, "Generating…" while busy) | `view.rs` `generate_panel` | ✅ snapshot + use |
+| Prompt panel: caption, lyrics (grows to 8 lines, then scrolls), duration/bpm/key, model picker, "split into tracks after", Generate (disabled, "Generating…", while your own last request runs) | `view.rs` `generate_panel` | ✅ snapshot + use |
 | Status line: stage, %, elapsed, "first time ~2 min" hint, errors from the server | `view.rs` `status_line` | ✅ |
 | Songs sidebar: newest first, ▤ when split, "splitting… N%" | `view.rs` `sidebar` | ✅ |
 | Song view: full-mix waveform with playhead (click/drag to seek), track lanes aligned with it (same left column), M / S / volume, hide silent tracks | `view.rs` `song_view`, `lane_view` | ✅ snapshot; ✅ user used solo and seek |
 | Split button in place, becomes "Splitting… N%"; lanes appear by themselves when done | `view.rs`; `main.rs` `on_song_event` | ✅ autotest `split` |
-| Playback: stems mix when split, "Original" A/B toggle, bottom player bar (play/pause, to start, time, seek bar), Space toggles | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); ⬜ Space key repeat behaviour |
+| Playback: stems mix when split, "Original" A/B toggle, bottom player bar (play/pause, to start, time, seek bar), Space toggles (not in a text field, no key repeat) | `audio.rs`; `main.rs` | ✅ autotest `play` (3.02 s after 3 s); Space in `cargo test` |
+| Cancel button next to every running or queued job: status line (generate), song view (split), import box (import, with its progress) | `view.rs` `cancel_btn`; `main.rs` `cancel_job` | ✅ clicked headlessly against a live server; `cargo test` |
 | New songs select themselves (unless something is playing) | `main.rs` `on_song_event` | ✅ |
 | Import box (path, Browse…, split checkbox) and drag-and-drop a file | `view.rs` `sidebar`; `main.rs` | 🟡 import via API ✅; drop not tested |
 | Model state + Unload in the player bar | `view.rs` `player_bar` | ✅ |
 
 ### 9. Observability and test hooks
-- Logs in `~/.local/share/studio/logs/`. Each launch starts with a `===== … session start =====` line.
+- Logs in `~/.local/share/spacebench/aistudio/logs/`. Each launch starts with a `===== … session start =====` line.
   - `gui.log` records every click, request/response and event.
   - `studiod.log` records every HTTP request, job transition, model load/unload, export and idle unload.
   - `flash-engine.log` is the engine's own log.
@@ -137,8 +139,12 @@ Where: `mcp.rs`.
   - With no nvidia-smi, VRAM checks are skipped, so the music model is always unloaded before a split.
   - Nothing has been run on a Mac.
 
-## Not covered by any automated test
-There are **no `cargo test` unit or integration tests**. Verification was done by:
+## Automated tests
+`cargo test` needs no GPU or weights: job queue, cancel, unload, HTTP codes, export round trip, library
+move and migration (`studio-server/src/tests.rs`); engine crash, cancel and process cleanup against a
+fake engine (`studio-engine/tests/`, Unix only); seek, Space and button state (`studio-gui`).
+
+Everything else was verified by:
 - running the real binaries against a copy of the library;
 - the GUI autotest hooks;
 - reading the logs;
@@ -152,8 +158,7 @@ All of this is recorded in PROGRESS.md.
   read songs, or make `export` / `import_audio` write or read any path the user can. This is
   intended for a local tool; review it if it is ever exposed.
 - **Jobs are in memory.** They are lost on restart (songs persist). There is no song delete or rename.
-- **Cancel only stops generations.** A running import/split can't be cancelled; it finishes, or
-  dies with the server.
+- **No MCP tool to cancel a job** (the GUI and REST can).
 - **Export runs inside the HTTP request.** It isn't queued; the GUI uses a 600 s timeout.
 - **The engine is used as a black box** through its stdio protocol (protocol v1). A runtime
   `acemusic` update could change it.

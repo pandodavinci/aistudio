@@ -20,11 +20,6 @@ pub fn songs_dir() -> PathBuf {
     data_dir().join("songs")
 }
 
-/// Folders of the old layout (generations/, projects/) are moved here after migration.
-pub fn legacy_dir() -> PathBuf {
-    data_dir().join("legacy")
-}
-
 /// The Flash engine's own `--out` directory (it locks `engine.lock` inside).
 pub fn engine_dir() -> PathBuf {
     data_dir().join("engine")

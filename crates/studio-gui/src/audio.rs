@@ -14,13 +14,21 @@ pub struct Shared {
     /// Length in source frames.
     pub len: AtomicU64,
     gains: [AtomicU32; MAX_TRACKS],
-    tracks: Mutex<Vec<Arc<Vec<f32>>>>,
+    tracks: Mutex<Vec<Arc<Vec<i16>>>>,
 }
 
 impl Shared {
     pub fn pos_frames(&self) -> f64 { f64::from_bits(self.pos.load(Relaxed)) }
     pub fn pos_secs(&self) -> f64 { self.pos_frames() / SRC_RATE }
     pub fn len_secs(&self) -> f64 { self.len.load(Relaxed) as f64 / SRC_RATE }
+
+    /// End of a callback that played from `from` to `to`; `ended`: it ran out of audio. If the
+    /// position is no longer `from`, the UI sought meanwhile: the seek wins and playback goes on.
+    fn advance(&self, from: u64, to: f64, ended: bool) {
+        if self.pos.compare_exchange(from, to.to_bits(), Relaxed, Relaxed).is_ok() && ended {
+            self.playing.store(false, Relaxed);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -46,11 +54,13 @@ impl Audio {
         Ok(Audio { sh })
     }
 
-    /// Replace the mixed tracks (interleaved stereo f32 @ 48 kHz). Keeps the position clamped.
+    /// Replace the mixed tracks (interleaved stereo i16 @ 48 kHz). Keeps the position clamped.
     /// With `keep_pos` the position survives (switching between the mix and the stems).
-    pub fn set_tracks(&self, tracks: Vec<Arc<Vec<f32>>>, keep_pos: bool) {
+    pub fn set_tracks(&self, tracks: Vec<Arc<Vec<i16>>>, keep_pos: bool) {
         let len = tracks.iter().map(|t| t.len() / 2).max().unwrap_or(0) as u64;
-        *self.sh.tracks.lock().unwrap() = tracks.into_iter().take(MAX_TRACKS).collect();
+        // Held until the length and position match the new tracks: the callback is silent meanwhile.
+        let mut current = self.sh.tracks.lock().unwrap();
+        *current = tracks.into_iter().take(MAX_TRACKS).collect();
         self.sh.len.store(len, Relaxed);
         if keep_pos { self.seek_secs(self.sh.pos_secs()); } else { self.seek_secs(0.0); }
     }
@@ -94,9 +104,10 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
         let guard = sh.tracks.try_lock().ok();
         let playing = sh.playing.load(Relaxed);
         let (Some(tracks), true) = (guard, playing) else { out.fill(silent); return; };
-        let gains: [f32; MAX_TRACKS] = std::array::from_fn(|i| f32::from_bits(sh.gains[i].load(Relaxed)));
+        let gains: [f32; MAX_TRACKS] = std::array::from_fn(|i| f32::from_bits(sh.gains[i].load(Relaxed)) / 32768.0);
         let len = sh.len.load(Relaxed) as f64;
-        let mut pos = sh.pos_frames();
+        let from = sh.pos.load(Relaxed);
+        let (mut pos, mut ended) = (f64::from_bits(from), false);
         for frame in out.chunks_mut(channels.max(1)) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             if pos < len - 1.0 {
@@ -107,12 +118,13 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
                     if g == 0.0 { continue; }
                     let n = tr.len() / 2;
                     if i + 1 >= n { continue; }
-                    l += g * (tr[2 * i] * (1.0 - f) + tr[2 * i + 2] * f);
-                    r += g * (tr[2 * i + 1] * (1.0 - f) + tr[2 * i + 3] * f);
+                    let at = |j: usize| tr[j] as f32;
+                    l += g * (at(2 * i) * (1.0 - f) + at(2 * i + 2) * f);
+                    r += g * (at(2 * i + 1) * (1.0 - f) + at(2 * i + 3) * f);
                 }
                 pos += step;
             } else {
-                sh.playing.store(false, Relaxed);
+                ended = true;
                 pos = len;
             }
             let (l, r) = (l.clamp(-1.0, 1.0), r.clamp(-1.0, 1.0));
@@ -120,6 +132,51 @@ fn cb<T: SizedSample + FromSample<f32>>(sh: Arc<Shared>, rate: f64, channels: us
                 *s = T::from_sample(match (channels, c) { (1, _) => (l + r) * 0.5, (_, 0) => l, (_, 1) => r, _ => 0.0 });
             }
         }
-        sh.pos.store(pos.to_bits(), Relaxed);
+        sh.advance(from, pos, ended);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(len: u64) -> Arc<Shared> {
+        Arc::new(Shared {
+            pos: AtomicU64::new(0f64.to_bits()),
+            playing: AtomicBool::new(true),
+            len: AtomicU64::new(len),
+            gains: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            tracks: Mutex::new(vec![Arc::new(vec![16384i16; 2 * len as usize])]),
+        })
+    }
+
+    #[test]
+    fn a_seek_during_the_callback_wins() {
+        let a = Audio { sh: shared(480_000) };
+        let from = a.sh.pos.load(Relaxed);
+        a.seek_secs(5.0); // the user clicks while the callback is mixing
+        a.sh.advance(from, 512.0, false);
+        assert_eq!(a.sh.pos_secs(), 5.0);
+        // Also when that callback had just reached the end: it must not stop playback.
+        let from = a.sh.pos.load(Relaxed);
+        a.seek_secs(0.0);
+        a.sh.advance(from, 480_000.0, true);
+        assert_eq!(a.sh.pos_secs(), 0.0);
+        assert!(a.sh.playing.load(Relaxed));
+    }
+
+    #[test]
+    fn callback_mixes_advances_and_stops_at_the_end() {
+        let sh = shared(100);
+        let mut call = cb::<f32>(sh.clone(), SRC_RATE, 2);
+        let t = cpal::StreamInstant::ZERO;
+        let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp { callback: t, playback: t });
+        let mut out = vec![0f32; 2 * 64];
+        call(&mut out, &info);
+        assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-4));
+        assert_eq!(sh.pos_frames(), 64.0);
+        call(&mut out, &info);
+        assert_eq!(sh.pos_frames(), 100.0);
+        assert!(!sh.playing.load(Relaxed));
     }
 }

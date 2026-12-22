@@ -13,6 +13,14 @@ pub fn base() -> &'static str {
     })
 }
 
+/// A job the GUI asked the server for.
+pub enum Ask {
+    Generate,
+    Import,
+    /// Of this song.
+    Split(String),
+}
+
 pub enum Msg {
     Online(bool),
     /// Redraw tick (elapsed timers).
@@ -31,8 +39,12 @@ pub enum Msg {
     Ended,
     /// Autotest: check that the playback position advanced.
     AutotestCheck,
-    /// Export finished: written files, or the error.
-    Exported(Result<ExportResult, String>),
+    /// The server's answer to a job request: the queued job, or the error. Always comes.
+    Asked(Ask, Result<Job, String>),
+    /// The server's answer to cancelling this job. The job's events say when it has stopped.
+    CancelAsked(String, Result<Job, String>),
+    /// Export of this song finished: written files, or the error.
+    Exported(String, Result<ExportResult, String>),
 }
 
 #[derive(Default)]
@@ -50,65 +62,31 @@ impl Inbox {
     pub fn drain(&self) -> Vec<Msg> { std::mem::take(&mut *self.q.lock().unwrap()) }
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into()
+fn agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(timeout_secs))).http_status_as_error(false).build().into()
 }
 
 fn get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
-    agent().get(format!("{}{path}", base())).call().map_err(|e| e.to_string())?
+    agent(10).get(format!("{}{path}", base())).call().map_err(|e| e.to_string())?
         .body_mut().read_json::<T>().map_err(|e| e.to_string())
 }
 
-/// Fire-and-forget POST; reports failures as a notice.
-pub fn post(inbox: &Arc<Inbox>, path: String, body: serde_json::Value, what: &'static str) {
+/// POST on its own thread; `done` turns the answer (or the server's error text) into a message.
+fn post<T: serde::de::DeserializeOwned>(
+    inbox: &Arc<Inbox>, path: String, body: impl serde::Serialize, timeout_secs: u64,
+    done: impl FnOnce(Result<T, String>) -> Msg + Send + 'static,
+) {
     let inbox = inbox.clone();
+    let body = serde_json::to_value(body).unwrap();
     std::thread::spawn(move || {
         crate::log!("POST {path} {body}");
-        match agent().post(format!("{}{path}", base())).send_json(&body) {
+        let res = match agent(timeout_secs).post(format!("{}{path}", base())).send_json(&body) {
             Ok(mut r) => {
                 let status = r.status().as_u16();
                 let text = r.body_mut().read_to_string().unwrap_or_default();
                 crate::log!("POST {path} -> {status} {text}");
                 if status < 300 {
-                    inbox.push(Msg::Notice(format!("{what}: accepted")));
-                } else {
-                    let err = serde_json::from_str::<serde_json::Value>(&text).ok()
-                        .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text);
-                    inbox.push(Msg::Notice(format!("{what} failed: {err}")));
-                }
-            }
-            Err(e) => {
-                crate::log!("POST {path} -> error {e}");
-                inbox.push(Msg::Notice(format!("{what} failed: {e}")));
-            }
-        }
-    });
-}
-
-pub fn import_path(inbox: &Arc<Inbox>, p: &std::path::Path, split: bool) {
-    let body = serde_json::to_value(ImportRequest { path: p.to_path_buf(), split }).unwrap();
-    post(inbox, "/api/import".into(), body, "import");
-}
-pub fn split_song(inbox: &Arc<Inbox>, id: &str) {
-    post(inbox, format!("/api/songs/{id}/split"), serde_json::json!({}), "split");
-}
-pub fn generate(inbox: &Arc<Inbox>, req: &GenerateRequest) {
-    post(inbox, "/api/generate".into(), serde_json::to_value(req).unwrap(), "generate");
-}
-/// Export runs synchronously on the server (a few seconds per minute of audio): own thread,
-/// long timeout, result as `Msg::Exported`.
-pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: &ExportRequest) {
-    let (inbox, path, body) = (inbox.clone(), format!("/api/songs/{song_id}/export"), serde_json::to_value(req).unwrap());
-    std::thread::spawn(move || {
-        crate::log!("POST {path} {body}");
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(600))).http_status_as_error(false).build().into();
-        let res = match agent.post(format!("{}{path}", base())).send_json(&body) {
-            Ok(mut r) => {
-                let status = r.status().as_u16();
-                let text = r.body_mut().read_to_string().unwrap_or_default();
-                crate::log!("POST {path} -> {status} {text}");
-                if status < 300 {
-                    serde_json::from_str::<ExportResult>(&text).map_err(|e| e.to_string())
+                    serde_json::from_str::<T>(&text).map_err(|e| e.to_string())
                 } else {
                     Err(serde_json::from_str::<serde_json::Value>(&text).ok()
                         .and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or(text))
@@ -116,8 +94,35 @@ pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: &ExportRequest) {
             }
             Err(e) => { crate::log!("POST {path} -> error {e}"); Err(e.to_string()) }
         };
-        inbox.push(Msg::Exported(res));
+        inbox.push(done(res));
     });
+}
+
+pub fn import_path(inbox: &Arc<Inbox>, p: &std::path::Path, split: bool) {
+    post(inbox, "/api/import".into(), ImportRequest { path: p.to_path_buf(), split }, 10, |r| Msg::Asked(Ask::Import, r));
+}
+pub fn split_song(inbox: &Arc<Inbox>, id: &str) {
+    let ask = Ask::Split(id.to_string());
+    post(inbox, format!("/api/songs/{id}/split"), serde_json::json!({}), 10, |r| Msg::Asked(ask, r));
+}
+pub fn generate(inbox: &Arc<Inbox>, req: &GenerateRequest) {
+    post(inbox, "/api/generate".into(), req, 10, |r| Msg::Asked(Ask::Generate, r));
+}
+pub fn cancel(inbox: &Arc<Inbox>, job_id: &str) {
+    let id = job_id.to_string();
+    post(inbox, format!("/api/jobs/{job_id}/cancel"), serde_json::json!({}), 10, |r| Msg::CancelAsked(id, r));
+}
+/// Export runs synchronously on the server (a few seconds per minute of audio): long timeout.
+pub fn export(inbox: &Arc<Inbox>, song_id: &str, req: &ExportRequest) {
+    let id = song_id.to_string();
+    post(inbox, format!("/api/songs/{song_id}/export"), req, 600, |r| Msg::Exported(id, r));
+}
+/// Slow (up to ~15 s): the server answers once the GPU is free.
+pub fn unload(inbox: &Arc<Inbox>) {
+    post(inbox, "/api/models/unload".into(), serde_json::json!({}), 60, |r: Result<serde_json::Value, _>| Msg::Notice(match r {
+        Ok(_) => "model unloaded".into(),
+        Err(e) => format!("unload failed: {e}"),
+    }));
 }
 
 /// Show a folder in the system file manager.
@@ -132,8 +137,6 @@ pub fn open_folder(dir: &std::path::Path) {
         crate::log!("open folder {}: {e}", dir.display());
     }
 }
-
-pub fn unload(inbox: &Arc<Inbox>) { post(inbox, "/api/models/unload".into(), serde_json::json!({}), "unload"); }
 
 fn refresh(inbox: &Inbox) {
     if let Ok(v) = get::<Vec<Song>>("/api/songs") { inbox.push(Msg::Songs(v)); }

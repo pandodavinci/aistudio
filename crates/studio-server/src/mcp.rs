@@ -22,7 +22,8 @@ then be split into tracks (vocals, drums, bass, guitar, piano, other) with split
 with then_split / split. These are slow GPU jobs (a 3-minute song takes about 3 minutes, plus ~1.5 min \
 of model loading the first time; a split ~20-40 s): they return a job_id at once; poll get_job every \
 10-30 s until status is done (it then includes the song with its file paths), and use export to copy \
-the files where you need them. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
+the files where you need them. With then_split, the done generate job has a split_job_id: poll that one \
+for the tracks. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
 Leave lyrics empty for an instrumental.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -141,14 +142,17 @@ impl StudioMcp {
         queued(self.state.submit(JobSpec::Split { song_id: a.song_id }).await)
     }
 
-    #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, and the song (with file paths) once known.")]
+    #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, split_job_id (after generate_music with then_split), and the song (with file paths) once known.")]
     async fn get_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
-        let Some(job) = self.state.job(&a.id).await else { return err("no such job") };
+        let Some(job) = self.state.job(&a.id) else { return err("no such job") };
         let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Split { .. } => "split" };
         let mut out = json!({
             "job_id": job.id, "kind": kind,
             "status": job.status, "stage": job.stage, "progress": job.progress, "error": job.error,
         });
+        if let Some(split) = &job.split_job_id {
+            out["split_job_id"] = json!(split);
+        }
         if let Some(id) = &job.song_id
             && let Some(song) = self.state.song(id).await
         {
@@ -194,11 +198,10 @@ impl StudioMcp {
 
     #[tool(description = "Free the GPU now (unload the music model). It reloads on the next generation.")]
     async fn unload_models(&self) -> String {
-        if self.state.is_busy() {
-            return err("a job is running; wait or cancel it first");
+        match self.state.unload().await {
+            Ok(()) => text(json!({"state": "unloaded"})),
+            Err(e) => err(e),
         }
-        self.state.unload().await;
-        text(json!({"state": "unloaded"}))
     }
 }
 

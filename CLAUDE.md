@@ -11,7 +11,7 @@
   override with STUDIO_FLASH_PYTHON / ACEMUSIC_PYTHON, STUDIO_FLASH_MODELS, STUDIO_FLASH_BITS). Don't modify them.
 - Never commit weights or audio (see `.gitignore`).
 - **When the user reports a problem, read the logs first** (each launch starts with a
-  `===== … session start =====` line): `~/.local/share/studio/logs/gui.log` (every click, request,
+  `===== … session start =====` line): `~/.local/share/spacebench/aistudio/logs/gui.log` (every click, request,
   result, server event), `studiod.log` (every HTTP request, job transition, model load/unload),
   `flash-engine.log` (the Python engine), and `songs/<id>/separate.log` (stem worker).
 - **Snapshots need the DEBUG build**: Rune's `--snap/--tree/--script` flags exist only in debug
@@ -19,4 +19,7 @@
   window (looks like a hang). Use:
   `STUDIO_GUI_MOCK=<dir with source.wav + stems/> target/debug/studio-gui --snap out.png --size 1400x900 --settle`
   and `--script s.json --snap out.png --at 1.0` to click by element key first. Look at the PNG.
+- `cargo test` (seconds, no GPU or weights): job queue, cancel, crash recovery, export, library, GUI
+  state. Add a case for every bug fixed. Fakes: `studio-engine/tests/fake_engine.py`,
+  `studio-server/src/tests.rs`.
 - Behaviour against a live server: `STUDIO_GUI_AUTOTEST=generate|split|play|export` and read gui.log.
