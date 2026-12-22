@@ -2,7 +2,7 @@
 
 use axum::{
     Json, Router,
-    extract::{Path, State, WebSocketUpgrade, ws::Message},
+    extract::{Path, Query, State, WebSocketUpgrade, ws::Message},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, patch, post},
@@ -18,6 +18,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/songs", get(songs))
         .route("/api/songs/{id}", get(song).patch(edit_song).delete(delete_song))
         .route("/api/songs/{id}/split", post(split))
+        .route("/api/songs/{id}/describe", get(describe))
         .route("/api/songs/{id}/retake", post(retake))
         .route("/api/songs/{id}/transcribe", post(transcribe))
         .route("/api/songs/{id}/midi", post(add_midi))
@@ -32,6 +33,9 @@ pub fn routes() -> Router<Shared> {
         .route("/api/models", get(models))
         .route("/api/models/unload", post(unload))
         .route("/api/events", get(events))
+        .route("/api/view", get(view).put(set_view))
+        .route("/api/agent/undo", post(undo))
+        .route("/api/agent/redo", post(redo))
 }
 
 pub struct ApiError(StatusCode, String);
@@ -67,6 +71,22 @@ async fn edit_song(State(s): State<Shared>, Path(id): Path<String>, Json(edit): 
 
 async fn delete_song(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<serde_json::Value>, ApiError> {
     s.delete_song(&id).await.map(|_| Json(json!({"deleted": id}))).map_err(bad)
+}
+
+#[derive(serde::Deserialize)]
+struct DescribeQuery {
+    /// Describe the sound of this track, or of the "mix". Without it: the song, bar by bar.
+    track: Option<String>,
+}
+
+async fn describe(State(s): State<Shared>, Path(id): Path<String>, Query(q): Query<DescribeQuery>) -> Result<Json<serde_json::Value>, ApiError> {
+    match q.track.as_deref() {
+        None => s.describe_song(&id).await,
+        Some("mix") => s.describe_sound(&id, None, None).await,
+        Some(t) => s.describe_sound(&id, Some(t), None).await,
+    }
+    .map(Json)
+    .map_err(bad)
 }
 
 async fn split(State(s): State<Shared>, Path(id): Path<String>) -> Result<Json<Job>, ApiError> {
@@ -130,8 +150,51 @@ async fn unload(State(s): State<Shared>) -> Result<Json<serde_json::Value>, ApiE
     Ok(Json(json!({"state": "unloaded"})))
 }
 
-async fn events(State(s): State<Shared>, ws: WebSocketUpgrade) -> Response {
+async fn view(State(s): State<Shared>) -> Json<Option<View>> {
+    Json(s.view())
+}
+
+async fn set_view(State(s): State<Shared>, Json(v): Json<View>) -> Json<serde_json::Value> {
+    s.set_view(Some(v));
+    Json(json!({"ok": true}))
+}
+
+async fn undo(State(s): State<Shared>) -> Result<Json<AgentChange>, ApiError> {
+    s.undo(None, false).await.map(Json).map_err(bad)
+}
+
+async fn redo(State(s): State<Shared>) -> Result<Json<AgentChange>, ApiError> {
+    s.undo(None, true).await.map(Json).map_err(bad)
+}
+
+/// Counts an open app; when the last one closes there is no view any more.
+struct AppGuard(Shared);
+
+impl AppGuard {
+    fn new(s: Shared) -> Self {
+        s.apps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(s)
+    }
+}
+
+impl Drop for AppGuard {
+    fn drop(&mut self) {
+        if self.0.apps.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.0.set_view(None);
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct EventsQuery {
+    /// The desktop app says so: it follows `app` commands.
+    #[serde(default)]
+    app: Option<u8>,
+}
+
+async fn events(State(s): State<Shared>, Query(q): Query<EventsQuery>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |mut socket| async move {
+        let _app = q.app.map(|_| AppGuard::new(s.clone()));
         let mut rx = s.events.subscribe();
         // Start with the current model state so clients don't need a second request.
         let hello = serde_json::to_string(&Event::Models { state: s.model_state() }).unwrap();

@@ -1,6 +1,7 @@
 //! studiod: the local music server. Owns the GPU; serves REST, WebSocket events and MCP.
 
 mod api;
+mod ears;
 mod mcp;
 mod state;
 #[cfg(test)]

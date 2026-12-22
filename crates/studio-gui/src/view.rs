@@ -558,6 +558,19 @@ fn player_bar(s: &State) -> El {
         .child(label(s.audio_err.as_ref().map(|e| format!("audio: {e}")).unwrap_or_default()))
 }
 
+/// What an agent just changed, with Undo: nothing it does is hidden or final.
+fn agent_bar(s: &State) -> El {
+    let Some(c) = &s.agent else { return el() };
+    let t = tok::theme(true);
+    let song = s.songs.iter().find(|x| x.id == c.song_id).filter(|x| s.sel.as_ref() != Some(&x.id)).map(|x| format!(" in {}", x.title)).unwrap_or_default();
+    let said = if c.undone { format!("Undone: {}{song}", c.what) } else { format!("Your agent changed: {}{song}", c.what) };
+    let redo = c.undone;
+    row().key("agent-bar").gap(10.0).px(10.0).py(5.0).items_center().fill(tok::accent(0, true).alpha(0.22))
+        .child(text(said).font(type_::BODY).color(t.text).truncate().grow(1.0).w(0.0))
+        .child(btn("agent-undo".to_string(), if redo { "Redo" } else { "Undo" }).on_press(move |s: &mut State| api::undo_agent(&s.inbox, redo)))
+        .child(btn("agent-hide".to_string(), "×").px(8.0).on_press(|s: &mut State| s.agent = None))
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Clicking a button must not focus it, or Space would press it again instead of play/pause.
     cx.keyboard_focus_only();
@@ -565,7 +578,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     col().w_full().h_full().fill(t.bg)
         .child(generate_panel(s))
         .child(row().grow(1.0).min_h(0.0).child(sidebar(s))
-            .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(player_bar(s)).child(song_view(s))))
+            .child(col().grow(1.0).min_w(0.0).min_h(0.0).child(player_bar(s)).child(agent_bar(s)).child(song_view(s))))
         .on_drop_files(|s: &mut State, files, _| for f in files {
             log!("file dropped: {}", f.display());
             api::import_path(&s.inbox, f, true)

@@ -1,5 +1,19 @@
 # SpaceBench AI Studio: architecture
 
+## Core principle: one studio, many interfaces
+
+**The server is the studio. Everything else is an interface to it.** `studiod` holds the songs and performs every
+action; the desktop app and MCP are two equal ways in. A command line or a web page could be added without
+touching the core.
+
+- **An action is written in the server first** (`state.rs`, or a crate it uses), once. REST and MCP only translate.
+- **Equal reach:** what the user can do in the app an agent can do over MCP, and the other way round. A new action
+  is finished when both have it; the few exceptions are listed in FEATURES.md with the reason.
+- **Interfaces hold no truth of their own**, only what is being typed or dragged. A change made in one shows
+  in the others at once (`Event`).
+- **What only an interface can do, the server can ask for:** playing sound and showing things happen in the app, so
+  agents steer it through the server (`AppCommand`), and it tells the server what it shows (`View`).
+
 ```
 ┌────────────────────┐  HTTP + WebSocket  ┌──────────────────────────────────────┐
 │ studio-gui (Rune)  │ ─────────────────▶ │ studiod (Rust: axum, tokio)          │

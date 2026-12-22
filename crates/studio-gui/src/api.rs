@@ -61,6 +61,8 @@ pub enum Msg {
     TurnPage,
     /// Whether the server can play General MIDI programs.
     Soundfont(bool),
+    /// The server knows what we show.
+    ViewSent,
     /// Export of this song finished: written files, or the error.
     Exported(String, Result<ExportResult, String>),
 }
@@ -168,6 +170,22 @@ pub fn delete_midi(inbox: &Arc<Inbox>, song_id: &str, track: &str) {
         inbox.push(Msg::EditFailed(format!("deleting the track failed: {e}")));
     });
 }
+/// Tell the server what the app shows, for agents. Not logged: it happens all the time.
+pub fn send_view(inbox: &Arc<Inbox>, view: View) {
+    let inbox = inbox.clone();
+    std::thread::spawn(move || {
+        let _ = agent(5).put(format!("{}/api/view", base())).send_json(&view);
+        inbox.push(Msg::ViewSent);
+    });
+}
+/// Undo (or redo) the last change an agent made.
+pub fn undo_agent(inbox: &Arc<Inbox>, redo: bool) {
+    let inbox = inbox.clone();
+    std::thread::spawn(move || {
+        let path = if redo { "/api/agent/redo" } else { "/api/agent/undo" };
+        if let Err(e) = send::<AgentChange>("POST", path, &serde_json::json!({}), 60) { inbox.push(Msg::EditFailed(format!("undo failed: {e}"))); }
+    });
+}
 pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
     let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
     std::thread::spawn(move || if let Err(e) = send::<serde_json::Value>("DELETE", &path, &serde_json::Value::Null, 30) {
@@ -225,7 +243,7 @@ pub fn spawn_net(inbox: Arc<Inbox>) {
             inbox.push(Msg::Online(true));
             inbox.push(Msg::Soundfont(health["soundfont"] == true));
             refresh(&inbox);
-            let ws = tungstenite::connect(format!("ws://{}/api/events", &base()[7..]));
+            let ws = tungstenite::connect(format!("ws://{}/api/events?app=1", &base()[7..]));
             if let Err(e) = &ws { crate::log!("events websocket failed: {e}"); }
             if let Ok((mut ws, _)) = ws {
                 crate::log!("events websocket connected");

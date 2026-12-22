@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub mod beat;
 pub mod paths;
 pub mod sound;
 pub use sound::{DrumKit, DrumPiece, Patch, Wave};
@@ -459,6 +460,50 @@ pub enum ModelState {
     Ready,
 }
 
+/// What the app shows right now: how an agent knows what "this" is. Sent by the app.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    pub song_id: Option<String>,
+    pub playing: bool,
+    /// Seconds.
+    pub position: f64,
+    /// The part that repeats, in seconds.
+    pub loop_range: Option<(f64, f64)>,
+    /// The untouched original is heard instead of the mix.
+    pub original: bool,
+    /// The MIDI track open in the editor.
+    pub track: Option<String>,
+    /// The note selected there.
+    pub note: Option<Note>,
+    /// The drum piece selected there.
+    pub piece: Option<String>,
+    /// Bars the editor shows: the first and the last (bar 1 starts at beat 0).
+    pub bars: Option<(i64, i64)>,
+}
+
+/// Something for the app to do, asked for by an agent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum AppCommand {
+    /// Show a song, and the editor of one of its MIDI tracks (`sound`: with the sound panel).
+    Show { song_id: String, track: Option<String>, #[serde(default)] sound: bool },
+    /// Play a song, from a moment (seconds) or where it is. `original`: None = leave the switch as it is.
+    Play { song_id: String, from: Option<f64>, original: Option<bool> },
+    Pause,
+    /// Repeat a part in seconds, or stop repeating.
+    Loop { song_id: String, range: Option<(f64, f64)> },
+}
+
+/// The last change an agent made, for the app to show next to an Undo button.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentChange {
+    pub song_id: String,
+    pub what: String,
+    /// It was undone: offer to redo it.
+    pub undone: bool,
+}
+
 /// Broadcast on `WS /events`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -467,6 +512,8 @@ pub enum Event {
     /// A song was added, or changed (e.g. its tracks appeared). Always the full song.
     Song(Song),
     SongDeleted { id: String },
+    App(AppCommand),
+    Agent(AgentChange),
     Models { state: ModelState },
 }
 

@@ -7,6 +7,7 @@ pub mod drum_hits;
 pub mod encode;
 pub mod flash;
 pub mod gpu;
+pub mod listen;
 pub mod midi_file;
 pub mod process;
 pub mod stems;

@@ -23,6 +23,12 @@ pub struct AppState {
     gpu: tokio::sync::Mutex<()>,
     /// Held while a MIDI track is changed and rendered.
     midi: tokio::sync::Mutex<()>,
+    /// What the app shows, and since when.
+    view: Mutex<Option<(View, std::time::Instant)>>,
+    /// Open apps (event sockets that say so).
+    pub apps: std::sync::atomic::AtomicUsize,
+    /// What agents changed: to undo, and what was undone.
+    history: Mutex<(Vec<Change>, Vec<Change>)>,
     /// The job the worker is running, and the token that cancels it.
     running: Mutex<Option<(String, CancellationToken)>>,
     /// When the last job finished (or the server started): drives the idle unload.
@@ -83,6 +89,9 @@ impl AppState {
             queue,
             gpu: Default::default(),
             midi: Default::default(),
+            view: Default::default(),
+            apps: Default::default(),
+            history: Default::default(),
             running: Default::default(),
             last_activity: Mutex::new(std::time::Instant::now()),
         });
@@ -294,11 +303,22 @@ impl AppState {
         taken.extend(STEMS.map(String::from)); // it may be split later
         taken.push(AUDIO_LAYER.into());
         apply_midi_edit(&mut new, edit, &taken)?;
+        if let Some(mix) = mix {
+            new.mix = mix;
+        }
+        let id = new.id.clone();
+        Ok((self.play_and_store(&song, new, track.is_some()).await?, id))
+    }
+
+    /// Play a MIDI track into a new WAV and put it in the song, in place of the one with its id.
+    /// The caller holds `midi`.
+    async fn play_and_store(&self, song: &Song, mut new: MidiTrack, must_exist: bool) -> Result<Song> {
+        let song_id = song.id.as_str();
         let old = std::mem::replace(&mut new.path, paths::songs_dir().join(song_id).join("midi").join(format!("{}.wav", new_id())));
         std::fs::create_dir_all(new.path.parent().unwrap())?;
         let (to_play, grid, secs) = (new.clone(), song.grid(), song.duration_secs);
         let played = tokio::task::spawn_blocking(move || studio_engine::synth::render(&to_play, &grid, secs, &to_play.path)).await?;
-        let (path, id) = (new.path.clone(), new.id.clone());
+        let path = new.path.clone();
         let saved = match played {
             Err(e) => Err(e),
             Ok(()) => {
@@ -311,8 +331,8 @@ impl AppState {
                     }
                     match s.midi.iter_mut().find(|m| m.id == new.id) {
                         Some(m) => *m = MidiTrack { mix: m.mix, ..new },
-                        None if track.is_some() => bail!("the MIDI track was deleted"),
-                        None => s.midi.push(MidiTrack { mix: mix.unwrap_or_default(), ..new }),
+                        None if must_exist => bail!("the MIDI track was deleted"),
+                        None => s.midi.push(new),
                     }
                     Ok(())
                 })
@@ -320,7 +340,7 @@ impl AppState {
             }
         };
         let _ = std::fs::remove_file(if saved.is_ok() { old } else { path });
-        Ok((saved?, id))
+        saved
     }
 
     pub async fn delete_midi(&self, song_id: &str, track: &str) -> Result<Song> {
@@ -333,6 +353,116 @@ impl AppState {
             .await?;
         let _ = std::fs::remove_file(path);
         Ok(song)
+    }
+
+    // ---- The app, seen and steered by agents ----
+
+    pub fn set_view(&self, view: Option<View>) {
+        *self.view.lock().unwrap() = view.map(|v| (v, std::time::Instant::now()));
+    }
+
+    /// What the app shows now (the position moves on while it plays). None: no app is open.
+    pub fn view(&self) -> Option<View> {
+        let (mut v, since) = self.view.lock().unwrap().clone()?;
+        if v.playing {
+            v.position += since.elapsed().as_secs_f64();
+            if let Some((from, to)) = v.loop_range.filter(|(a, b)| b > a && v.position > *b) {
+                v.position = from + (v.position - from) % (to - from);
+            }
+        }
+        Some(v)
+    }
+
+    /// Send commands to the app, opening it if needed, and wait until its view shows the result.
+    pub async fn steer(&self, commands: Vec<AppCommand>, done: impl Fn(&View) -> bool) -> Result<View> {
+        if self.view().is_none() {
+            open_app()?;
+            self.until(std::time::Duration::from_secs(15), |v| v.is_some()).await.context("the app did not open within 15 s")?;
+        }
+        for c in commands {
+            tracing::info!("agent steers the app: {c:?}");
+            let _ = self.events.send(Event::App(c));
+        }
+        // A song of several minutes takes a moment to load.
+        self.until(std::time::Duration::from_secs(12), |v| v.is_some_and(&done)).await.context("the app did not follow within 12 s")
+    }
+
+    async fn until(&self, limit: std::time::Duration, ok: impl Fn(Option<&View>) -> bool) -> Option<View> {
+        let end = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < end {
+            let v = self.view();
+            if ok(v.as_ref()) {
+                return v;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    /// Remember what an agent changed (`before` → the song now), so that it can be undone, and tell
+    /// the app. Nothing changed: nothing happens.
+    pub fn agent_changed(&self, before: &Song, after: &Song, what: &str) {
+        let Some(back) = Change::between(after, before, what) else { return };
+        let mut history = self.history.lock().unwrap();
+        history.0.push(back);
+        if history.0.len() > 100 {
+            history.0.remove(0);
+        }
+        history.1.clear();
+        let _ = self.events.send(Event::Agent(AgentChange { song_id: after.id.clone(), what: what.into(), undone: false }));
+    }
+
+    /// Take back an agent's last change (of this song), or make it again. What else happened since
+    /// stays. Returns what it was.
+    pub async fn undo(&self, song_id: Option<&str>, redo: bool) -> Result<AgentChange> {
+        let change = {
+            let mut history = self.history.lock().unwrap();
+            let from = if redo { &mut history.1 } else { &mut history.0 };
+            let i = from.iter().rposition(|c| song_id.is_none_or(|id| c.song_id == id));
+            from.remove(i.context(if redo { "nothing to redo" } else { "nothing to undo" })?)
+        };
+        let before = self.song(&change.song_id).await.ok_or_else(|| no_such_song(&change.song_id))?;
+        {
+            let _one = self.midi.lock().await;
+            for m in &change.midi {
+                match m {
+                    (id, None) => {
+                        if before.midi.iter().any(|m| &m.id == id) {
+                            self.delete_midi(&change.song_id, id).await?;
+                        }
+                    }
+                    (_, Some(track)) => {
+                        let song = self.song(&change.song_id).await.ok_or_else(|| no_such_song(&change.song_id))?;
+                        // The old WAV is gone, or is the current one: played again.
+                        let path = song.midi.iter().find(|m| m.id == track.id).map(|m| m.path.clone()).unwrap_or_default();
+                        self.play_and_store(&song, MidiTrack { path, ..track.clone() }, false).await?;
+                    }
+                }
+            }
+        }
+        let after = self
+            .change_song(&change.song_id, |s| {
+                if let Some(t) = &change.title {
+                    s.title = t.clone();
+                }
+                if let Some(b) = change.beats {
+                    move_grid(s, b);
+                }
+                for (name, mix) in &change.mix {
+                    if let Some(m) = s.mix_mut(name) {
+                        *m = *mix;
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        let told = AgentChange { song_id: change.song_id.clone(), what: change.what.clone(), undone: !redo };
+        if let Some(back) = Change::between(&after, &before, &change.what) {
+            let mut history = self.history.lock().unwrap();
+            if redo { history.0.push(back) } else { history.1.push(back) }
+        }
+        let _ = self.events.send(Event::Agent(told.clone()));
+        Ok(told)
     }
 
     /// Songs from before beat grids existed get theirs, one after the other.
@@ -848,6 +978,59 @@ fn planned_tempo(source: &SongSource) -> (Option<f64>, u32) {
     let SongSource::Generated { plan, .. } = source else { return (None, 4) };
     let number = |k: &str| plan[k].as_f64().or_else(|| plan[k].as_str()?.split('/').next()?.trim().parse().ok());
     (number("bpm").filter(|b| (30.0..=300.0).contains(b)), number("timesignature").map_or(4, |n| (n as u32).clamp(1, 16)))
+}
+
+/// What to put back to undo a change of a song: only the parts that changed, so that undoing one
+/// leaves everything done since alone.
+struct Change {
+    song_id: String,
+    what: String,
+    title: Option<String>,
+    beats: Option<Beats>,
+    mix: Vec<(String, TrackMix)>,
+    /// None: the track did not exist.
+    midi: Vec<(String, Option<MidiTrack>)>,
+}
+
+impl Change {
+    /// What leads from `from` back to `to`. None if that is nothing.
+    fn between(from: &Song, to: &Song, what: &str) -> Option<Change> {
+        let same = |a: &MidiTrack, b: &MidiTrack| {
+            a.name == b.name && a.program == b.program && a.drums == b.drums && a.synth == b.synth && a.kit == b.kit && a.notes == b.notes
+        };
+        let beats = to.beats.filter(|_| from.beats != to.beats);
+        let mut midi: Vec<(String, Option<MidiTrack>)> = vec![];
+        for m in &to.midi {
+            // Moving the grid rewrites every note: that is undone by moving it back.
+            if !from.midi.iter().any(|f| f.id == m.id && (beats.is_some() || same(f, m))) {
+                midi.push((m.id.clone(), Some(m.clone())));
+            }
+        }
+        for f in from.midi.iter().filter(|f| !to.midi.iter().any(|m| m.id == f.id)) {
+            midi.push((f.id.clone(), None));
+        }
+        let now = from.layers();
+        let mix = to.layers().into_iter().filter(|l| now.iter().any(|n| n.name == l.name && n.mix != l.mix)).map(|l| (l.name, l.mix)).collect();
+        let title = (from.title != to.title).then(|| to.title.clone());
+        let c = Change { song_id: to.id.clone(), what: what.into(), title, beats, mix, midi };
+        (c.title.is_some() || c.beats.is_some() || !c.mix.is_empty() || !c.midi.is_empty()).then_some(c)
+    }
+}
+
+/// Start the desktop app next to this server; it connects by itself.
+fn open_app() -> Result<()> {
+    let name = if cfg!(windows) { "studio-gui.exe" } else { "studio-gui" };
+    let path = std::env::current_exe()?.with_file_name(name);
+    if !path.is_file() {
+        bail!("the Studio app is not open, and {} does not exist: ask the user to start it (scripts/run.sh)", path.display());
+    }
+    let mut cmd = std::process::Command::new(&path);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().with_context(|| format!("open {}", path.display()))?;
+    // Waited for, so that it does not stay behind as a zombie.
+    std::thread::spawn(move || child.wait());
+    tracing::info!("opened the app: {}", path.display());
+    Ok(())
 }
 
 /// Run `work`, or drop it (which kills its worker process) as soon as `cancel` is cancelled.

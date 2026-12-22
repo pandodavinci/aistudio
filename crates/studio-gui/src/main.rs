@@ -89,6 +89,13 @@ pub struct State {
     editor_view: Arc<[std::sync::atomic::AtomicU64; 2]>,
     editor_save_due: bool,
     pub soundfont: bool,
+    /// The last change an agent made, shown with an Undo button.
+    pub agent: Option<AgentChange>,
+    /// Where to start once the song is loaded.
+    start_at: Option<f64>,
+    /// What the server was last told we show, and when; one message at a time.
+    view_sent: (View, Option<Instant>),
+    view_sending: bool,
     pub mock: bool,
     /// When Generate was last clicked, until the server answers.
     pub sending: Option<Instant>,
@@ -176,6 +183,7 @@ impl State {
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
             editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
+            agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
             cancelling: vec![], mix_unsaved: None, title_edit: TextEdit::new(""), renaming: false, confirm_delete: false, loop_range: None, snap: true, export_loop: false, export_daw: false, export_open: false, export_format: ExportFormat::Flac, export_mix: true, export_skip: vec![],
@@ -264,6 +272,7 @@ impl State {
         self.full = None;
         self.mix = Mix::None;
         self.play_when_ready = false;
+        self.start_at = None;
         self.original = false;
         self.show_silent = false;
         self.export_msg = None;
@@ -361,6 +370,7 @@ impl State {
         self.mix = want;
         if want == Mix::Stems { self.lanes_changed = false; }
         self.apply_gains();
+        if let Some(at) = self.start_at.take() { a.seek_secs(at); }
         if self.play_when_ready { self.play_when_ready = false; self.start_playback(); }
     }
 
@@ -487,6 +497,60 @@ impl State {
         let (Some(song), Some(id)) = (&self.sel, self.lanes.get(i).and_then(|l| l.midi.as_ref())) else { return };
         log!("delete MIDI track {}", self.lanes[i].name);
         api::delete_midi(&self.inbox, song, id);
+    }
+
+    /// Do what an agent asked for, exactly as the buttons do it.
+    fn follow(&mut self, c: AppCommand) {
+        log!("agent: {c:?}");
+        let id = match &c {
+            AppCommand::Show { song_id, .. } | AppCommand::Play { song_id, .. } | AppCommand::Loop { song_id, .. } => Some(song_id.clone()),
+            AppCommand::Pause => None,
+        };
+        if let Some(id) = id.filter(|id| self.sel.as_ref() != Some(id)) { self.select(id); }
+        match c {
+            AppCommand::Show { track, sound, .. } => if let Some(t) = track { self.open_editor(&t, sound); },
+            AppCommand::Play { from, original, .. } => {
+                if let Some(o) = original.filter(|o| *o != self.original) { self.set_original(o); }
+                if self.mix == Mix::None {
+                    self.start_at = from;
+                    self.play_when_ready = true;
+                    return;
+                }
+                if let (Some(at), Some(a)) = (from, &self.audio) { a.seek_secs(at); }
+                self.start_playback();
+            }
+            AppCommand::Pause => if self.playing { self.toggle_play(); },
+            AppCommand::Loop { range, .. } => self.set_loop(range),
+        }
+    }
+
+    pub fn view(&self) -> View {
+        let e = self.editor.as_ref();
+        View {
+            song_id: self.sel.clone(),
+            playing: self.playing,
+            position: self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs()),
+            loop_range: self.loop_range,
+            original: self.original,
+            track: e.map(|e| e.name.clone()),
+            note: e.and_then(|e| e.notes.get(e.selected?).copied()),
+            piece: e.filter(|e| e.drums).map(|e| e.piece.to_string()),
+            bars: e.map(|e| (e.bar + 1, e.bar + e.bars)),
+        }
+    }
+
+    /// Tell the server what we show, when that changed. While playing the position moves by
+    /// itself: only a jump is news.
+    fn report_view(&mut self) {
+        if self.mock || !self.online || self.view_sending { return; }
+        let now = self.view();
+        let (last, at) = &self.view_sent;
+        let moved = if last.playing { at.map_or(0.0, |t| t.elapsed().as_secs_f64()) } else { 0.0 };
+        let jumped = (now.position - last.position - moved).abs() > if now.playing { 0.4 } else { 0.01 };
+        if at.is_some() && !jumped && (View { position: 0.0, ..now.clone() }) == (View { position: 0.0, ..last.clone() }) { return; }
+        self.view_sent = (now.clone(), Some(Instant::now()));
+        self.view_sending = true;
+        api::send_view(&self.inbox, now);
     }
 
     pub fn start_rename(&mut self) {
@@ -705,7 +769,10 @@ impl State {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::Online(o) => { if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
+            Msg::Online(o) => {
+                // A new server knows nothing yet.
+                if o { self.view_sent.1 = None; self.view_sending = false; }
+                if o != self.online { log!("server {}", if o { "online" } else { "offline" }); } self.online = o; }
             Msg::Tick => {}
             Msg::Songs(mut v) => {
                 for s in &mut v { self.keep_unsaved_mix(s); }
@@ -771,7 +838,12 @@ impl State {
                     }
                 }
                 Event::Song(sg) => self.on_song_event(sg),
-                Event::SongDeleted { id } => self.on_song_deleted(&id),
+                Event::SongDeleted { id } => {
+                    if self.agent.as_ref().is_some_and(|a| a.song_id == id) { self.agent = None; }
+                    self.on_song_deleted(&id);
+                }
+                Event::App(c) => self.follow(c),
+                Event::Agent(c) => { log!("agent changed: {c:?}"); self.agent = Some(c); }
                 Event::Models { state } => { log!("model state: {state:?}"); self.model_state = Some(state) }
             },
             Msg::FullLoaded(g, r) => {
@@ -796,6 +868,7 @@ impl State {
                 log!("notice: {}", self.notice);
             },
             Msg::SaveMix => self.save_mix(),
+            Msg::ViewSent => self.view_sending = false,
             Msg::SaveEditor => self.save_editor(),
             Msg::EditorSaved(track, r) => self.editor_saved(&track, r),
             Msg::MidiAdded(song) => self.midi_added(song),
@@ -893,6 +966,7 @@ fn poll(s: &mut State, _t: f64, _tx: &mut Tx) -> bool {
     let msgs = s.inbox.drain();
     let changed = !msgs.is_empty();
     for m in msgs { s.handle(m); }
+    s.report_view();
     changed
 }
 
@@ -1098,6 +1172,35 @@ mod tests {
         s.handle(Msg::Event(Event::Song(Song { audio: dir.join("a.wav"), ..song("a") })));
         assert!(s.lanes.is_empty() && s.mix == Mix::Full && s.audio.as_ref().unwrap().tracks_loaded() == 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn follows_an_agent_and_tells_what_is_open() {
+        let mut s = State::new();
+        s.audio = Some(audio::Audio::silent());
+        s.songs = vec![split_song("a"), Song { midi: vec![MidiTrack { id: "m".into(), name: "lead".into(), program: 0, drums: false, synth: None, kit: None,
+            notes: vec![Note { start: 0.0, duration: 1.0, pitch: 60, velocity: 100 }], path: "/nonexistent.wav".into(), mix: Default::default() }], ..song("b") }];
+        s.select("a".into());
+        s.follow(AppCommand::Show { song_id: "b".into(), track: Some("m".into()), sound: true });
+        let v = s.view();
+        assert_eq!((v.song_id.as_deref(), v.track.as_deref(), v.bars), (Some("b"), Some("lead"), Some((1, 4))));
+        s.edit(|e| e.selected = Some(0));
+        assert_eq!(s.view().note.unwrap().pitch, 60);
+        // Asked to play before the audio is there: it waits, then starts where it was told.
+        s.follow(AppCommand::Loop { song_id: "b".into(), range: Some((0.01, 0.02)) });
+        s.follow(AppCommand::Play { song_id: "b".into(), from: Some(0.01), original: None });
+        assert!(!s.playing && s.play_when_ready);
+        s.full = Some(Loaded { data: Arc::new(vec![0; 9600]), peaks: Arc::new(vec![]) });
+        s.refresh_mix();
+        assert!(s.playing && s.view().position == 0.01 && s.view().loop_range == Some((0.01, 0.02)));
+        s.follow(AppCommand::Pause);
+        assert!(!s.view().playing);
+        s.handle(Msg::Event(Event::Agent(AgentChange { song_id: "b".into(), what: "sound of lead".into(), undone: false })));
+        let mut rt = Runtime::new(s, view::view, (1400.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("agent-hide");
+        rt.frame(0.1);
+        assert!(rt.state.agent.is_none());
     }
 
     #[test]

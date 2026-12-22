@@ -63,6 +63,19 @@ impl Audio {
     /// Opens the default output device. Err(message) if there is none.
     pub fn start() -> Result<Audio, String> {
         let sh = Self::shared();
+        if std::env::var("STUDIO_GUI_SILENT").is_ok() {
+            // Tests that play: everything runs as usual, but nobody hears it.
+            let mut call = cb::<f32>(sh.clone(), SRC_RATE, 2);
+            std::thread::spawn(move || {
+                let t = cpal::StreamInstant::ZERO;
+                let info = cpal::OutputCallbackInfo::new(cpal::OutputStreamTimestamp { callback: t, playback: t });
+                loop {
+                    call(&mut [0.0; 960], &info);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            });
+            return Ok(Audio { sh });
+        }
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let sh2 = sh.clone();
         std::thread::Builder::new().name("audio".into()).spawn(move || match build(sh2) {

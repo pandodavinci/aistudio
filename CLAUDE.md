@@ -1,5 +1,7 @@
 # SpaceBench AI Studio: notes for Claude
 
+- **Core principle: the server is the studio; the GUI and MCP are equal interfaces to it.** Write an action in the
+  server once, then expose it in both (see ARCHITECTURE.md). Never put logic in only one interface.
 - **Keep `docs/FEATURES.md` current**: every feature added, changed or removed is updated there in the same commit
   (what, where, how verified, what is not). Reviewers, including other models, rely on it. Plans go in ROADMAP.md only.
 - Read `docs/ARCHITECTURE.md` (decisions + engine gotchas) and `docs/ROADMAP.md` before coding.

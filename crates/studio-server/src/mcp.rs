@@ -9,6 +9,7 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
+use anyhow::{Context, bail};
 use serde::Deserialize;
 use serde_json::json;
 use std::path::PathBuf;
@@ -16,16 +17,36 @@ use studio_core::*;
 
 use crate::state::Shared;
 
-const INSTRUCTIONS: &str = "Local music studio. Everything is a song: generate_music makes one \
-from a style caption and optional lyrics; import_audio adds one from a local audio file. A song can \
-then be split into tracks (vocals, drums, bass, guitar, piano, other) with split_tracks, or in one go \
-with then_split / split. These are slow GPU jobs (a 3-minute song takes about 3 minutes, plus ~1.5 min \
-of model loading the first time; a split ~20-40 s): they return a job_id at once; poll get_job every \
-10-30 s until status is done (it then includes the song with its file paths), and use export to copy \
-the files where you need them. With then_split, the done generate job has a split_job_id: poll that one \
-for the tracks. Write the lyrics yourself, with [Verse]/[Chorus]/[Bridge] tags. \
-Leave lyrics empty for an instrumental. You can also add your own notes to any song with \
-create_midi_track, and read what a stem plays with extract_midi.";
+const INSTRUCTIONS: &str = "Studio is a music studio on this computer. The user has its app (a sequencer) \
+open next to you; you are the second way to control the same thing. Whatever you do shows and sounds in the \
+app at once. The user may know nothing about music: they say what they feel (\"warmer\", \"I don't like the \
+bass\"), you do the rest and explain in plain words, without jargon.
+
+THIS: when they say this song, this track, this note or this part, call get_view: it tells what is open, \
+selected, looped and playing. Every song_id and track may be left out: they default to what is open.
+
+YOU CAN'T HEAR: describe_song gives chords and energy per bar, listen measures how a track sounds. Listen before \
+and after a change of sound, to check that it went the way you meant. The user's ears decide: play it for them \
+(play, with a loop on the part that changed) and ask.
+
+CHANGES are undoable (undo, redo), and the app shows an Undo button. To let them compare, use undo and redo.
+
+NEW MUSIC: generate_music needs a caption (genre, mood, instruments, tempo, kind of voice) and lyrics that you \
+write, with [Verse]/[Chorus]/[Bridge] tags; none = instrumental. Pick length, tempo and key yourself unless told. \
+It runs on the GPU: about 1-2 min to load the model the first time, then faster than real time. Follow it with \
+get_job and wait_secs, then play it.
+
+REPLACING A PART (\"I don't like the bass\"): split_tracks if needed, extract_midi on that track, mute the original \
+with set_mix and unmute the notes, then shape them: set_sound for the sound, edit_midi_track or write_beat for \
+what is played, listen to compare, play.
+
+FROM WORDS TO SOUND (set_sound; ranges in list_sounds): warmer, rounder, darker = lower cutoff, less resonance, \
+triangle or sine waves, a little sub. Brighter, clearer = higher cutoff. Fatter, bigger = more detune, sub, \
+chorus. Punchier, snappier = short attack, more sweep with a short sweep_time, less sustain; drums: punch up, \
+decay down. Softer = longer attack, lower cutoff, lower velocity. Dirtier, aggressive = drive, resonance. Dreamy, \
+far away = reverb, delay, longer release, lower volume. Dry, close = no reverb or delay. Metallic, glassy = fm. \
+Retro game = square waves, no effects (preset chip). Heavier kick = tune down, decay up. Change two or three \
+things, clearly enough to be heard, rather than everything a little.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GenerateArgs {
@@ -67,13 +88,136 @@ pub struct IdArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct SongArgs {
+pub struct JobArgs {
+    pub id: String,
+    /// Wait up to this many seconds (at most 50) for the job to finish before answering.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct ShowArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Open the editor of this MIDI track (name or id).
+    #[serde(default)]
+    pub track: Option<String>,
+    /// With its sound panel.
+    #[serde(default)]
+    pub sound: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PlayArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Start at this bar (1 = the first). Left out: go on from where it is.
+    #[serde(default)]
+    pub from_bar: Option<i64>,
+    /// Or at this second.
+    #[serde(default)]
+    pub from_secs: Option<f64>,
+    /// Repeat this many bars from from_bar on, until told otherwise.
+    #[serde(default)]
+    pub loop_bars: Option<i64>,
+    /// true: hear the untouched original; false: the mix with all changes.
+    #[serde(default)]
+    pub original: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct LoopArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// First bar to repeat (1 = the first). Left out: stop repeating.
+    #[serde(default)]
+    pub from_bar: Option<i64>,
+    /// How many bars. Default 4.
+    #[serde(default)]
+    pub bars: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListenArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// A stem or MIDI track, or "mix" for everything as mixed. Left out: the track open in the editor, else the mix.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// Only from this bar (1 = the first)…
+    #[serde(default)]
+    pub from_bar: Option<i64>,
+    /// …for this many bars.
+    #[serde(default)]
+    pub bars: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct BeatArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Name or id of the drum track. Left out: the one open in the editor. If the song has no drum track of this name, it is made.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// By piece (kick, snare, clap, rim, closed hat, open hat, low tom, mid tom, high tom, crash, ride, cowbell), one character per sixteenth: X hard, x normal, o soft, . nothing. 16 = one 4/4 bar; the row repeats. Pieces not given stay as they are; "." empties one. e.g. {"kick": "x...x...x...x...", "closed hat": "x.o."}
+    pub pattern: std::collections::BTreeMap<String, String>,
+    /// First bar to write (1 = the first). Default 1.
+    #[serde(default)]
+    pub from_bar: Option<i64>,
+    /// How many bars. Default: to the end of the song.
+    #[serde(default)]
+    pub bars: Option<i64>,
+    /// A drum machine preset for a new track (list_sounds).
+    #[serde(default)]
+    pub sound: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct DeleteSongArgs {
+    /// Song id. Never guessed: must be given.
     pub song_id: String,
+    /// The exact title of that song, to be sure it is the right one.
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GridArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Move the bar lines by this many beats (they were measured, and may start on the wrong beat).
+    #[serde(default)]
+    pub shift_beats: Option<f64>,
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub beats_per_bar: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct UndoArgs {
+    /// Song id or title. Left out: whatever was changed last.
+    #[serde(default)]
+    pub song_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SongArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ExportArgs {
-    pub song_id: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
     /// Destination folder (absolute path). Created if missing.
     pub dest_dir: String,
     /// "flac" (default, lossless), "mp3" (320 kbps) or "wav" (16-bit).
@@ -104,9 +248,15 @@ pub struct ExportArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct MixArgs {
-    pub song_id: String,
-    /// Track name, e.g. "vocals", "drums", "bass".
-    pub track: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Track name, e.g. "vocals", "drums", "bass", or a MIDI track. Left out: the one open in the editor.
+    #[serde(default)]
+    pub track: Option<String>,
+    /// Put every track of the song back to normal first.
+    #[serde(default)]
+    pub reset_all: bool,
     /// 0.0 (silent) to 1.5; 1.0 = unchanged.
     #[serde(default)]
     pub volume: Option<f32>,
@@ -122,7 +272,9 @@ pub struct MixArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct CreateMidiArgs {
-    pub song_id: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
     /// e.g. "synth lead". Gets a number if the song already has a track of that name (the answer says).
     pub name: String,
     /// A preset of the built-in synth, or of the drum machine for drums (names in list_sounds). Refine it with set_sound.
@@ -137,9 +289,12 @@ pub struct CreateMidiArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct EditMidiArgs {
-    pub song_id: String,
-    /// Name or id of the MIDI track.
-    pub track: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Name or id of the MIDI track. Left out: the one open in the editor.
+    #[serde(default)]
+    pub track: Option<String>,
     /// New notes, as in create_midi_track. They replace all notes, or those starting in [from_beat, to_beat).
     #[serde(default)]
     pub notes: Option<Vec<Vec<f64>>>,
@@ -156,9 +311,12 @@ pub struct EditMidiArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct SoundArgs {
-    pub song_id: String,
-    /// Name or id of the MIDI track.
-    pub track: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Name or id of the MIDI track. Left out: the one open in the editor.
+    #[serde(default)]
+    pub track: Option<String>,
     /// Start from this preset (see list_sounds). Without it, from the current sound.
     #[serde(default)]
     pub preset: Option<String>,
@@ -172,9 +330,12 @@ pub struct SoundArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetMidiArgs {
-    pub song_id: String,
-    /// Name or id of the MIDI track.
-    pub track: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Name or id of the MIDI track. Left out: the one open in the editor.
+    #[serde(default)]
+    pub track: Option<String>,
     /// Only notes starting from this beat…
     #[serde(default)]
     pub from_beat: Option<f64>,
@@ -185,13 +346,17 @@ pub struct GetMidiArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TrackArgs {
-    pub song_id: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
     pub track: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RetakeArgs {
-    pub song_id: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
     /// Keep the song up to this point (seconds); everything after is generated again.
     pub from_secs: f64,
     #[serde(default)]
@@ -200,7 +365,9 @@ pub struct RetakeArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct RenameArgs {
-    pub song_id: String,
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
     pub title: String,
 }
 
@@ -223,10 +390,6 @@ fn short(mut v: serde_json::Value) -> serde_json::Value {
         _ => {}
     }
     v
-}
-
-fn no_track(song: &Song) -> String {
-    err(format!("no such MIDI track; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()))
 }
 
 fn preset(edit: &mut MidiEdit, drums: bool, name: &str) -> Result<(), String> {
@@ -268,6 +431,34 @@ fn midi_summary(song: &Song, id: &str) -> serde_json::Value {
     json!({"song_id": song.id, "id": m.id, "track": m.name, "drums": m.drums, "sound": short(if m.drums { json!(m.kit) } else { json!(m.synth) }), "note_count": m.notes.len(), "grid": song.grid()})
 }
 
+fn problem(e: anyhow::Error) -> String {
+    err(format!("{e:#}"))
+}
+
+/// `?` for tools: the error becomes the answer.
+macro_rules! ok {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(e) => return problem(e.into()),
+        }
+    };
+}
+
+/// Bars as people count them (1 = the first) to seconds.
+fn bar_secs(song: &Song, bar: i64) -> f64 {
+    let g = song.grid();
+    g.secs((bar - 1) as f64 * g.per_bar as f64).clamp(0.0, song.duration_secs)
+}
+
+/// "bar 5, beat 2" of a moment.
+fn bar_beat(song: &Song, secs: f64) -> String {
+    let g = song.grid();
+    let beat = g.at(secs);
+    let bar = (beat / g.per_bar as f64).floor();
+    format!("bar {}, beat {}", bar as i64 + 1, (beat - bar * g.per_bar as f64).floor() as i64 + 1)
+}
+
 #[derive(Clone)]
 pub struct StudioMcp {
     state: Shared,
@@ -289,10 +480,200 @@ fn queued(r: anyhow::Result<Job>) -> String {
     }
 }
 
+impl StudioMcp {
+    async fn undo_redo(&self, a: UndoArgs, redo: bool) -> String {
+        let song = match &a.song_id { Some(_) => Some(ok!(self.song(&a.song_id).await).id), None => None };
+        let c = ok!(self.state.undo(song.as_deref(), redo).await);
+        text(json!({if redo { "redone" } else { "undone" }: c.what, "song_id": c.song_id}))
+    }
+
+    /// The song meant: by id, by title, or the one open in the app.
+    async fn song(&self, which: &Option<String>) -> anyhow::Result<Song> {
+        let Some(w) = which else {
+            let open = self.state.view().and_then(|v| v.song_id).context("no song is open in the app: say which one (list_songs)")?;
+            return self.state.song(&open).await.context("the open song is gone");
+        };
+        if let Some(s) = self.state.song(w).await {
+            return Ok(s);
+        }
+        let songs = self.state.songs.read().await;
+        let named = |f: &dyn Fn(&str) -> bool| songs.iter().filter(|s| f(&s.title.to_lowercase())).cloned().collect::<Vec<_>>();
+        let w = w.to_lowercase();
+        let mut found = named(&|t| t == w);
+        if found.is_empty() {
+            found = named(&|t| t.contains(&w));
+        }
+        match found.len() {
+            1 => Ok(found.remove(0)),
+            0 => bail!("no song {w:?}; there are {:?}", songs.iter().map(|s| &s.title).collect::<Vec<_>>()),
+            _ => bail!("several songs match {w:?}: use the id of one of {:?}", found.iter().map(|s| (&s.id, &s.title)).collect::<Vec<_>>()),
+        }
+    }
+
+    /// The MIDI track meant: by id, by name, or the one open in the editor.
+    fn midi<'a>(&self, song: &'a Song, which: &Option<String>) -> anyhow::Result<&'a MidiTrack> {
+        let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
+        let w = which.clone().or(open).context("which track? None is open in the editor")?;
+        let found = song.midi.iter().find(|m| m.id == w || m.name == w);
+        found.with_context(|| format!("no MIDI track {w:?}; there are {:?}", song.midi.iter().map(|m| &m.name).collect::<Vec<_>>()))
+    }
+
+    /// Change a MIDI track, remember how to undo it, and describe the track.
+    async fn write(&self, before: &Song, track: Option<&str>, edit: MidiEdit, what: String) -> anyhow::Result<serde_json::Value> {
+        let (after, id) = self.state.write_midi(&before.id, track, edit, None).await?;
+        self.state.agent_changed(before, &after, &what);
+        Ok(midi_summary(&after, &id))
+    }
+
+    async fn view_text(&self, v: View) -> serde_json::Value {
+        let Some(song) = (match &v.song_id { Some(id) => self.state.song(id).await, None => None }) else {
+            return json!({"app_open": true, "song": null, "hint": "no song is open"});
+        };
+        let track = v.track.as_ref().and_then(|t| song.midi.iter().find(|m| &m.name == t));
+        json!({
+            "app_open": true,
+            "song": {"id": song.id, "title": song.title, "duration_secs": song.duration_secs},
+            "playing": v.playing, "position": bar_beat(&song, v.position), "position_secs": (v.position * 100.0).round() / 100.0,
+            "hearing": if v.original { "the untouched original" } else { "the mix" },
+            "loop": v.loop_range.map(|(a, b)| json!({"from": bar_beat(&song, a + 0.01), "secs": [a, b]})),
+            "open_track": track.map(|m| json!({"track": m.name, "drums": m.drums, "note_count": m.notes.len()})),
+            "selected_note [start_beat, duration, pitch, velocity]": v.note.map(|n| json!([n.start, n.duration, n.pitch, n.velocity])),
+            "selected_drum": v.piece.filter(|_| track.is_some_and(|m| m.drums)),
+            "bars_shown_in_editor": v.bars,
+            "tracks": song.layers().iter().map(|l| json!({"track": l.name, "mix": short(json!(l.mix))})).collect::<Vec<_>>(),
+        })
+    }
+}
+
 #[tool_router]
 impl StudioMcp {
     fn new(state: Shared) -> Self {
         Self { state, tool_router: Self::tool_router() }
+    }
+
+    #[tool(description = "What the user sees in the app right now: the open song, the track open in the editor, the selected note or drum, the loop, whether it plays and where. Call it whenever they say \"this\".")]
+    async fn get_view(&self) -> String {
+        match self.state.view() {
+            Some(v) => text(self.view_text(v).await),
+            None => text(json!({"app_open": false, "hint": "show or play opens the app"})),
+        }
+    }
+
+    #[tool(description = "Show a song in the app, and optionally open one of its MIDI tracks in the editor. Opens the app if it is closed.")]
+    async fn show(&self, Parameters(a): Parameters<ShowArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let track = match &a.track { Some(_) => Some(ok!(self.midi(&song, &a.track)).clone()), None => None };
+        let show = AppCommand::Show { song_id: song.id.clone(), track: track.as_ref().map(|t| t.id.clone()), sound: a.sound };
+        let done = |v: &View| v.song_id.as_ref() == Some(&song.id) && track.as_ref().is_none_or(|t| v.track.as_ref() == Some(&t.name));
+        text(self.view_text(ok!(self.state.steer(vec![show], done).await)).await)
+    }
+
+    #[tool(description = "Play a song out loud in the app for the user, from a bar if given, looping some bars if asked. Opens the app if it is closed.")]
+    async fn play(&self, Parameters(a): Parameters<PlayArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let from = a.from_bar.map(|b| bar_secs(&song, b)).or(a.from_secs);
+        let mut commands = vec![];
+        if let Some(bars) = a.loop_bars {
+            let first = a.from_bar.unwrap_or(1);
+            commands.push(AppCommand::Loop { song_id: song.id.clone(), range: Some((bar_secs(&song, first), bar_secs(&song, first + bars.max(1)))) });
+        }
+        commands.push(AppCommand::Play { song_id: song.id.clone(), from: from.or(a.loop_bars.map(|_| bar_secs(&song, 1))), original: a.original });
+        text(self.view_text(ok!(self.state.steer(commands, |v| v.playing && v.song_id.as_ref() == Some(&song.id)).await)).await)
+    }
+
+    #[tool(description = "Pause the music.")]
+    async fn pause(&self) -> String {
+        if self.state.view().is_none_or(|v| !v.playing) {
+            return text(json!({"playing": false}));
+        }
+        text(self.view_text(ok!(self.state.steer(vec![AppCommand::Pause], |v| !v.playing).await)).await)
+    }
+
+    #[tool(description = "Repeat some bars of a song in the app, or stop repeating (no from_bar).")]
+    async fn set_loop(&self, Parameters(a): Parameters<LoopArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let range = a.from_bar.map(|b| (bar_secs(&song, b), bar_secs(&song, b + a.bars.unwrap_or(4).max(1))));
+        let command = AppCommand::Loop { song_id: song.id.clone(), range };
+        text(self.view_text(ok!(self.state.steer(vec![command], |v| v.loop_range.is_some() == range.is_some()).await)).await)
+    }
+
+    #[tool(description = "What happens in a song, bar by bar: tempo, key, chords, and how loud each track is over time. Read it before writing notes that must fit. Takes a few seconds.")]
+    async fn describe_song(&self, Parameters(a): Parameters<SongArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        text(ok!(self.state.describe_song(&song.id).await))
+    }
+
+    #[tool(description = "Your ears: how a track or the whole mix sounds, measured (loudness, brightness, balance from deep to high, width, punch) and in words. Compare before and after a change, or one track with another.")]
+    async fn listen(&self, Parameters(a): Parameters<ListenArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
+        let track = a.track.or(open).filter(|t| t != "mix");
+        let range = a.from_bar.map(|b| (bar_secs(&song, b), a.bars.map_or(song.duration_secs, |n| bar_secs(&song, b + n.max(1)))));
+        let mut out = short(ok!(self.state.describe_sound(&song.id, track.as_deref(), range).await));
+        out["track"] = json!(track.unwrap_or("mix".into()));
+        text(out)
+    }
+
+    #[tool(description = "Write or change a drum part as text patterns, over any number of bars. Only the pieces given are replaced. Makes the drum track if the song has none.")]
+    async fn write_beat(&self, Parameters(a): Parameters<BeatArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let grid = song.grid();
+        let found = self.midi(&song, &a.track).ok().filter(|m| m.drums).or_else(|| song.midi.iter().find(|m| m.drums && a.track.is_none())).cloned();
+        if found.is_none() && a.track.as_ref().is_some_and(|t| song.midi.iter().any(|m| &m.name == t || &m.id == t)) {
+            return err("that track is not a drum track");
+        }
+        let first = a.from_bar.unwrap_or(1) - 1;
+        let per_bar = grid.per_bar as f64;
+        let end = a.bars.map_or((grid.at(song.duration_secs) / per_bar).floor(), |n| (first + n.max(1)) as f64);
+        let mut notes = found.as_ref().map(|m| m.notes.clone()).unwrap_or_default();
+        if let Err(e) = beat::write(&mut notes, &a.pattern, first as f64 * per_bar, end * per_bar) {
+            return err(e);
+        }
+        let mut edit = MidiEdit { notes: Some(notes), ..Default::default() };
+        if found.is_none() {
+            (edit.name, edit.drums) = (Some(a.track.unwrap_or("beat".into())), Some(true));
+        }
+        if let Some(sound) = &a.sound
+            && let Err(e) = preset(&mut edit, true, sound)
+        {
+            return err(e);
+        }
+        let what = found.as_ref().map_or("new beat".to_string(), |m| format!("beat of {}", m.name));
+        let mut out = ok!(self.write(&song, found.as_ref().map(|m| m.id.as_str()), edit, what).await);
+        out.as_object_mut().unwrap().remove("sound");
+        text(out)
+    }
+
+    #[tool(description = "Undo your last change (notes, sound, mix, title, tempo). What the user did since stays.")]
+    async fn undo(&self, Parameters(a): Parameters<UndoArgs>) -> String {
+        self.undo_redo(a, false).await
+    }
+
+    #[tool(description = "Make the last undone change again. With undo, lets the user compare before and after.")]
+    async fn redo(&self, Parameters(a): Parameters<UndoArgs>) -> String {
+        self.undo_redo(a, true).await
+    }
+
+    #[tool(description = "Correct a song's beat grid: move the bar lines, or set another tempo. Notes keep sounding when they did.")]
+    async fn set_beat_grid(&self, Parameters(a): Parameters<GridArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let mut g = song.grid();
+        g.first = g.secs(a.shift_beats.unwrap_or(0.0));
+        g.bpm = a.bpm.unwrap_or(g.bpm);
+        g.per_bar = a.beats_per_bar.unwrap_or(g.per_bar);
+        let after = ok!(self.state.edit_song(&song.id, SongEdit { beats: Some(g), ..Default::default() }).await);
+        self.state.agent_changed(&song, &after, "beat grid");
+        text(json!({"beats": after.beats}))
+    }
+
+    #[tool(description = "Delete a song and its files for good. There is no undo: only when the user clearly asked for this song to be deleted.")]
+    async fn delete_song(&self, Parameters(a): Parameters<DeleteSongArgs>) -> String {
+        let song = ok!(self.state.song(&a.song_id).await.context("no such song"));
+        if song.title != a.title {
+            return err(format!("the title of that song is {:?}: nothing was deleted", song.title));
+        }
+        ok!(self.state.delete_song(&song.id).await);
+        text(json!({"deleted": song.title}))
     }
 
     #[tool(description = "Queue a new song generation. Returns a job; poll get_job with its id.")]
@@ -318,30 +699,43 @@ impl StudioMcp {
 
     #[tool(description = "Make another take of a generated song: identical up to from_secs, newly composed from there to the end. Adds a new song and keeps the old one. Needs can_retake (see list_songs). Returns a job; poll get_job.")]
     async fn retake_song(&self, Parameters(a): Parameters<RetakeArgs>) -> String {
-        queued(self.state.submit(JobSpec::Retake { song_id: a.song_id, from_secs: a.from_secs, seed: a.seed }).await)
+        let song = ok!(self.song(&a.song_id).await);
+        queued(self.state.submit(JobSpec::Retake { song_id: song.id, from_secs: a.from_secs, seed: a.seed }).await)
     }
 
     #[tool(description = "Write down the notes of one stem of a split song as a new MIDI track, muted at first. Drums become kick, snare and hi-hat hits (hats under other hits are missed). Returns a job; poll get_job, then read the notes with get_midi_track.")]
     async fn extract_midi(&self, Parameters(a): Parameters<TrackArgs>) -> String {
-        queued(self.state.submit(JobSpec::Transcribe { song_id: a.song_id, track: a.track }).await)
+        let song = ok!(self.song(&a.song_id).await);
+        queued(self.state.submit(JobSpec::Transcribe { song_id: song.id, track: a.track }).await)
     }
 
-    #[tool(description = "The notes of a MIDI track as [start_beat, duration_beats, pitch, velocity], and the song's beat grid. Long tracks: ask for a range of beats.")]
+    #[tool(description = "The notes of a MIDI track as [start_beat, duration_beats, pitch, velocity], or for drums as text patterns per bar, and the song's beat grid. Long tracks: ask for a range of beats.")]
     async fn get_midi_track(&self, Parameters(a): Parameters<GetMidiArgs>) -> String {
-        let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
-        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else {
-            return no_track(&song);
-        };
+        let song = ok!(self.song(&a.song_id).await);
+        let m = ok!(self.midi(&song, &a.track));
         let range = a.from_beat.unwrap_or(f64::NEG_INFINITY)..a.to_beat.unwrap_or(f64::INFINITY);
         let rows: Vec<_> = m.notes.iter().filter(|n| range.contains(&n.start)).map(|n| json!([n.start, n.duration, n.pitch, n.velocity])).collect();
         let mut out = midi_summary(&song, &m.id);
         out["key"] = song.key().into();
         out["beats_in_song"] = json!(song.grid().at(song.duration_secs).floor());
-        out["notes"] = rows.into();
+        if m.drums {
+            // Bar by bar, as write_beat takes it.
+            let g = song.grid();
+            let per_bar = g.per_bar as f64;
+            let first = (a.from_beat.unwrap_or(0.0) / per_bar).floor().max(0.0) as i64;
+            let last = (a.to_beat.unwrap_or(g.at(song.duration_secs)) / per_bar).ceil() as i64;
+            let bars: serde_json::Map<String, serde_json::Value> = (first..last)
+                .map(|b| (format!("bar {}", b + 1), json!(beat::to_text(&m.notes, b as f64 * per_bar, (b + 1) as f64 * per_bar))))
+                .filter(|(_, v)| v.as_object().is_some_and(|o| !o.is_empty()))
+                .collect();
+            out["pattern"] = bars.into();
+        } else {
+            out["notes"] = rows.into();
+        }
         out.to_string()
     }
 
-    #[tool(description = "Compose a new MIDI track for a song: a bassline, counter-melody, pad, arpeggio, drum part… It plays in time with the song through the built-in synth or drum machine, and the user sees and hears it live. Look at the grid and key first (list_songs, or get_midi_track of an extracted stem).")]
+    #[tool(description = "Compose a new MIDI track for a song: a bassline, counter-melody, pad, arpeggio, drum part… It plays in time with the song through the built-in synth or drum machine, and the user sees and hears it live. Read describe_song first for the chords and where things happen. For drums, write_beat is easier.")]
     async fn create_midi_track(&self, Parameters(a): Parameters<CreateMidiArgs>) -> String {
         let notes = match notes(a.notes) { Ok(n) => n, Err(e) => return err(e) };
         let mut edit = MidiEdit { name: Some(a.name), drums: a.drums, notes: Some(notes), ..Default::default() };
@@ -350,10 +744,9 @@ impl StudioMcp {
         {
             return err(e);
         }
-        match self.state.write_midi(&a.song_id, None, edit, None).await {
-            Ok((song, id)) => text(midi_summary(&song, &id)),
-            Err(e) => err(format!("{e:#}")),
-        }
+        let song = ok!(self.song(&a.song_id).await);
+        let what = format!("new track {}", edit.name.as_deref().unwrap_or_default());
+        text(ok!(self.write(&song, None, edit, what).await))
     }
 
     #[tool(description = "Change a MIDI track: rewrite all or some bars, transpose, rename. Use set_sound for its sound and set_mix for its volume.")]
@@ -361,10 +754,9 @@ impl StudioMcp {
         let notes = match a.notes.map(notes).transpose() { Ok(n) => n, Err(e) => return err(e) };
         let range = (a.from_beat.is_some() || a.to_beat.is_some()).then(|| [a.from_beat.unwrap_or(f64::MIN), a.to_beat.unwrap_or(f64::MAX)]);
         let edit = MidiEdit { name: a.name, notes, range, transpose: a.transpose, ..Default::default() };
-        match self.state.write_midi(&a.song_id, Some(&a.track), edit, None).await {
-            Ok((song, id)) => text(midi_summary(&song, &id)),
-            Err(e) => err(format!("{e:#}")),
-        }
+        let song = ok!(self.song(&a.song_id).await);
+        let m = ok!(self.midi(&song, &a.track));
+        text(ok!(self.write(&song, Some(&m.id), edit, format!("notes of {}", m.name)).await))
     }
 
     #[tool(description = "The built-in synth and drum machine: every parameter with its range and meaning, and the presets.")]
@@ -391,8 +783,8 @@ impl StudioMcp {
 
     #[tool(description = "Design the sound of a MIDI track: pick a preset and/or change parameters of the built-in synth or drum machine (see list_sounds). The user hears it at once. Returns the full sound.")]
     async fn set_sound(&self, Parameters(a): Parameters<SoundArgs>) -> String {
-        let Some(song) = self.state.song(&a.song_id).await else { return err("no such song") };
-        let Some(m) = song.midi.iter().find(|m| m.id == a.track || m.name == a.track) else { return no_track(&song) };
+        let song = ok!(self.song(&a.song_id).await);
+        let m = ok!(self.midi(&song, &a.track));
         let mut edit = MidiEdit { program: a.program, ..Default::default() };
         if a.program.is_none() {
             if m.drums { edit.kit = Some(m.kit.clone().unwrap_or_default()) } else { edit.synth = Some(m.synth.clone().unwrap_or_else(|| Patch::for_program(m.program))) }
@@ -407,27 +799,30 @@ impl StudioMcp {
                 return err(e);
             }
         }
-        match self.state.write_midi(&a.song_id, Some(&m.id), edit, None).await {
-            Ok((song, id)) => text(midi_summary(&song, &id)),
-            Err(e) => err(format!("{e:#}")),
-        }
+        text(ok!(self.write(&song, Some(&m.id), edit, format!("sound of {}", m.name)).await))
     }
 
     #[tool(description = "Remove a MIDI track (name or id) from a song.")]
     async fn delete_midi_track(&self, Parameters(a): Parameters<TrackArgs>) -> String {
-        match self.state.delete_midi(&a.song_id, &a.track).await {
-            Ok(_) => text(json!({"deleted": a.track})),
-            Err(e) => err(format!("{e:#}")),
-        }
+        let song = ok!(self.song(&a.song_id).await);
+        let m = ok!(self.midi(&song, &Some(a.track.clone())));
+        let after = ok!(self.state.delete_midi(&song.id, &m.id).await);
+        self.state.agent_changed(&song, &after, &format!("removed {}", m.name));
+        text(json!({"deleted": m.name}))
     }
 
     #[tool(description = "Split an existing song into tracks (vocals, drums, bass, guitar, piano, other). Returns a job; poll get_job.")]
     async fn split_tracks(&self, Parameters(a): Parameters<SongArgs>) -> String {
-        queued(self.state.submit(JobSpec::Split { song_id: a.song_id }).await)
+        let song = ok!(self.song(&a.song_id).await);
+        queued(self.state.submit(JobSpec::Split { song_id: song.id }).await)
     }
 
     #[tool(description = "Status of a job: status (queued/running/done/failed/cancelled), stage, progress 0-1, error, split_job_id (after generate_music with then_split), and the song (with file paths) once known.")]
-    async fn get_job(&self, Parameters(a): Parameters<IdArgs>) -> String {
+    async fn get_job(&self, Parameters(a): Parameters<JobArgs>) -> String {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(a.wait_secs.unwrap_or(0).min(50));
+        while std::time::Instant::now() < end && self.state.job(&a.id).is_some_and(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running)) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
         let Some(job) = self.state.job(&a.id) else { return err("no such job") };
         let kind = match job.spec { JobSpec::Generate(_) => "generate", JobSpec::Import(_) => "import", JobSpec::Retake { .. } => "retake", JobSpec::Transcribe { .. } => "extract_midi", JobSpec::Split { .. } => "split" };
         let mut out = json!({
@@ -484,7 +879,8 @@ impl StudioMcp {
             tracks: a.tracks,
             name: a.name,
         };
-        match self.state.export(&a.song_id, req).await {
+        let song = ok!(self.song(&a.song_id).await);
+        match self.state.export(&song.id, req).await {
             Ok(r) => text(r),
             Err(e) => err(format!("{e:#}")),
         }
@@ -498,18 +894,33 @@ impl StudioMcp {
             m.mute = a.mute.unwrap_or(m.mute);
             m.solo = a.solo.unwrap_or(m.solo);
         };
-        match self.state.edit_track_mix(&a.song_id, &a.track, change).await {
-            Ok(s) => text(s.tracks.iter().map(|t| json!({"name": t.name, "mix": t.mix})).collect::<Vec<_>>()),
-            Err(e) => err(format!("{e:#}")),
+        let before = ok!(self.song(&a.song_id).await);
+        if a.reset_all {
+            // MIDI tracks that are muted stay so: they double a stem.
+            let mix = before.layers().into_iter().map(|l| {
+                let mute = l.mix.mute && before.midi.iter().any(|m| m.name == l.name);
+                (l.name, TrackMix { mute, ..Default::default() })
+            });
+            let edit = SongEdit { mix: Some(mix.collect()), ..Default::default() };
+            ok!(self.state.edit_song(&before.id, edit).await);
         }
+        let open = self.state.view().and_then(|v| v.track);
+        let track = match a.track.or(open) {
+            Some(t) => before.midi.iter().find(|m| m.id == t).map_or(t, |m| m.name.clone()),
+            None if a.reset_all => before.layers()[0].name.clone(),
+            None => return err("which track?"),
+        };
+        let after = ok!(self.state.edit_track_mix(&before.id, &track, change).await);
+        self.state.agent_changed(&before, &after, &if a.reset_all { "mix".into() } else { format!("mix of {track}") });
+        text(after.layers().iter().map(|l| json!({"name": l.name, "mix": short(json!(l.mix))})).collect::<Vec<_>>())
     }
 
     #[tool(description = "Rename a song.")]
     async fn rename_song(&self, Parameters(a): Parameters<RenameArgs>) -> String {
-        match self.state.edit_song(&a.song_id, SongEdit { title: Some(a.title), ..Default::default() }).await {
-            Ok(s) => text(json!({"song_id": s.id, "title": s.title})),
-            Err(e) => err(format!("{e:#}")),
-        }
+        let song = ok!(self.song(&a.song_id).await);
+        let after = ok!(self.state.edit_song(&song.id, SongEdit { title: Some(a.title), ..Default::default() }).await);
+        self.state.agent_changed(&song, &after, "title");
+        text(json!({"song_id": after.id, "title": after.title}))
     }
 
     #[tool(description = "Cancel a queued or running job. It stops within seconds; get_job then says cancelled.")]

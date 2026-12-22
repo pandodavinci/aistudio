@@ -173,7 +173,7 @@ async fn events_are_ordered_and_nothing_follows_the_end() {
                 last = Some(j);
             }
             Event::Models { state } => models.push(state),
-            Event::Song(_) | Event::SongDeleted { .. } => {}
+            _ => {}
         }
     }
     assert!(progress.len() > 90, "{}", progress.len()); // whole percents only, so rounding merges a few
@@ -660,4 +660,60 @@ async fn a_drum_stem_becomes_a_drum_track() {
     let grid = state.song(&id).await.unwrap().grid();
     let hits: Vec<_> = m.notes.iter().map(|n| (n.pitch, (grid.secs(n.start) * 10.0).round() as i32)).collect();
     assert_eq!(hits, [(36, 1), (38, 2), (36, 3)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_changes_are_undone_without_touching_the_rest() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let note = |pitch| Note { start: 0.0, duration: 0.5, pitch, velocity: 100 };
+    let now = async || state.song(&id).await.unwrap();
+    let edit = |pitch| MidiEdit { notes: Some(vec![note(pitch)]), ..Default::default() };
+
+    let before = now().await;
+    let (after, track) = state.write_midi(&id, None, MidiEdit { name: Some("lead".into()), ..edit(60) }, None).await.unwrap();
+    state.agent_changed(&before, &after, "new track lead");
+    let (after2, _) = state.write_midi(&id, Some(&track), edit(72), None).await.unwrap();
+    state.agent_changed(&after, &after2, "notes of lead");
+    let before = now().await;
+    let after = state.edit_track_mix(&id, "drums", |m| m.mute = true).await.unwrap();
+    state.agent_changed(&before, &after, "mix of drums");
+    state.agent_changed(&after, &after, "nothing");
+    // The user does something of their own in between.
+    state.edit_track_mix(&id, "bass", |m| m.pan = 0.5).await.unwrap();
+
+    assert_eq!(state.undo(None, false).await.unwrap().what, "mix of drums");
+    assert!(!now().await.tracks[0].mix.mute && now().await.tracks[1].mix.pan == 0.5);
+    state.undo(Some(&id), false).await.unwrap();
+    assert_eq!(now().await.midi[0].notes[0].pitch, 60);
+    assert!(now().await.midi[0].path.is_file());
+    state.undo(None, false).await.unwrap();
+    assert!(now().await.midi.is_empty() && midi_files(&id) == 0);
+    assert!(state.undo(None, false).await.is_err(), "nothing left");
+    for _ in 0..3 { state.undo(None, true).await.unwrap(); }
+    let s = now().await;
+    assert_eq!((s.midi[0].notes[0].pitch, s.midi[0].id == track, s.tracks[0].mix.mute, s.tracks[1].mix.pan), (72, true, true, 0.5));
+    assert!(s.midi[0].path.is_file() && midi_files(&id) == 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_moves_on_and_follows_commands() {
+    let (state, _fake) = server();
+    assert!(state.view().is_none());
+    let view = View { song_id: Some("s".into()), playing: true, position: 1.0, loop_range: Some((1.0, 1.1)), ..Default::default() };
+    assert_eq!(http(&state, "PUT", "/api/view", &serde_json::to_string(&view).unwrap()).await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let at = state.view().unwrap().position;
+    assert!((1.0..=1.1).contains(&at), "inside the loop: {at}");
+    // An app that follows.
+    let mut events = state.events.subscribe();
+    let app = state.clone();
+    tokio::spawn(async move {
+        while let Ok(ev) = events.recv().await {
+            if let Event::App(AppCommand::Pause) = ev {
+                app.set_view(Some(View { playing: false, ..Default::default() }));
+            }
+        }
+    });
+    assert!(!state.steer(vec![AppCommand::Pause], |v| !v.playing).await.unwrap().playing);
 }
