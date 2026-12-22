@@ -5,6 +5,7 @@ mod api;
 mod audio;
 #[macro_use]
 mod log;
+mod sections;
 mod editor;
 mod curves;
 mod effects;
@@ -94,6 +95,15 @@ pub struct State {
     curve_grab: Option<usize>,
     /// Curves changed and not saved yet.
     curves_unsaved: std::collections::BTreeSet<(String, String)>,
+    /// The section that is selected (its place in the list).
+    pub section: Option<usize>,
+    /// The new order being put together: places in the list of sections.
+    pub arrange: Option<Vec<usize>>,
+    /// The part of the new order that the buttons act on.
+    pub arrange_at: usize,
+    /// The game layers panel, and the level that is heard.
+    pub game_open: bool,
+    pub game_level: Option<u8>,
     /// Hear that track without them, to compare.
     pub fx_bypass: bool,
     /// Seconds from and to that the editor shows (f64 bits), for the playhead thread.
@@ -193,7 +203,7 @@ impl State {
             notice: String::new(),
             live_playhead: LiveShape::new(playhead_shape(0.0)), live_progress: LiveShape::new(progress_shape(0.0)),
             live_time: LiveText::new("0:00"),
-            fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
+            section: None, arrange: None, arrange_at: 0, game_open: false, game_level: None, fx_open: None, curve_open: None, curve_grab: None, curves_unsaved: Default::default(), fx_bypass: false, editor: None, live_editor: LiveShape::new(editor::head_shape(-1.0)), editor_view: Default::default(), editor_save_due: false, soundfont: false,
             agent: None, start_at: None, view_sent: (View::default(), None), view_sending: false,
             mock: false,
             sending: None, my_generate: None, split_sending: None, last_seek_log: None,
@@ -234,10 +244,14 @@ impl State {
                 path: dir.join("stems").join("drums.wav"), mix: Default::default() }];
         self.songs = vec![
             Song { id: "m1".into(), title: "Dark synthwave, 120 bpm".into(), source: gen_src("dark synthwave"),
-                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 2 },
+                audio: src.clone(), duration_secs: dur, tracks, midi: mock_midi, audio_mix: Default::default(), master: Default::default(), automation: vec![], sections: vec![], sections_by_hand: false, game: None, beats: Some(Beats { bpm: 120.0, first: 0.5, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 2 },
             Song { id: "m2".into(), title: "Lo-fi rain".into(), source: SongSource::Imported { file_name: "rain.flac".into() },
-                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 1 },
+                audio: src, duration_secs: dur, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], sections: vec![], sections_by_hand: false, game: None, beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 1 },
         ];
+        let bars = (dur / 2.0) as i64;
+        let names = ["Intro", "Verse 1", "Chorus 1", "Verse 2", "Chorus 2", "Outro"];
+        let each = (bars / names.len() as i64).max(1);
+        self.songs[0].sections = names.iter().enumerate().map(|(i, n)| Section { name: n.to_string(), bar: i as i64 * each, bars: if i == 5 { bars - 5 * each } else { each } }).collect();
         self.music_models = vec![
             ModelInfo { id: "ace-flash".into(), name: "ACE-Step Flash".into(), available: true, loaded: true, note: None },
             ModelInfo { id: "other".into(), name: "Other model (not installed)".into(), available: false, loaded: false, note: None },
@@ -280,6 +294,7 @@ impl State {
         self.close_editor();
         self.close_effects();
         self.curve_open = None;
+        (self.section, self.arrange, self.game_open, self.game_level) = (None, None, false, None);
 
         self.sel = Some(id);
         self.load_gen += 1;
@@ -312,7 +327,7 @@ impl State {
     fn sync_lanes(&mut self) {
         self.sync_editor();
         // Or once it has a mix of its own: the player then goes through its fader and effects.
-        let whole = self.fx_open.as_deref() == Some(AUDIO_LAYER) || self.curve_open.as_ref().is_some_and(|c| c.0 == AUDIO_LAYER);
+        let whole = self.fx_open.as_deref() == Some(AUDIO_LAYER) || self.curve_open.as_ref().is_some_and(|c| c.0 == AUDIO_LAYER) || self.game_open;
         let song = self.song().filter(|s| s.is_split() || !s.midi.is_empty() || s.is_mixed() || whole).cloned();
         let layers = song.as_ref().map(|s| s.layers()).unwrap_or_default();
         let same = layers.len() == self.lanes.len() && layers.iter().zip(&self.lanes).all(|(a, b)| a.path == b.path && a.name == b.name);
@@ -374,7 +389,12 @@ impl State {
                     a.set_strip(i, &mix, heard, &curves, &grid);
                 };
                 let mix: Vec<TrackMix> = self.lanes.iter().map(|l| l.mix).collect();
-                for ((i, l), heard) in self.lanes.iter().enumerate().zip(heard(&mix)) { set(i, &l.name, l.mix, heard); }
+                let mut audible = heard(&mix);
+                if let (Some(level), Some(game)) = (self.game_level, song.map(|s| s.game_mix())) {
+                    // As in the game: what has come in up to this level.
+                    audible = self.lanes.iter().map(|l| (1..=level).contains(game.levels.get(&l.name).unwrap_or(&0))).collect();
+                }
+                for ((i, l), heard) in self.lanes.iter().enumerate().zip(audible) { set(i, &l.name, l.mix, heard); }
                 set(audio::MASTER_STRIP, MASTER, song.map(|s| s.master).unwrap_or_default(), true);
             }
         }
@@ -558,7 +578,7 @@ impl State {
         // Answer with what we show, even if that stays the same.
         self.view_sent.1 = None;
         let id = match &c {
-            AppCommand::Show { song_id, .. } | AppCommand::Play { song_id, .. } | AppCommand::Loop { song_id, .. } => Some(song_id.clone()),
+            AppCommand::Show { song_id, .. } | AppCommand::Play { song_id, .. } | AppCommand::Loop { song_id, .. } | AppCommand::GameLevel { song_id, .. } => Some(song_id.clone()),
             AppCommand::Pause => None,
         };
         if let Some(id) = id.filter(|id| self.sel.as_ref() != Some(id)) { self.select(id); }
@@ -576,6 +596,7 @@ impl State {
             }
             AppCommand::Pause => if self.playing { self.toggle_play(); },
             AppCommand::Loop { range, .. } => self.set_loop(range),
+            AppCommand::GameLevel { level, .. } => { if level.is_some() { self.open_game(); } self.set_game_level(level); }
         }
     }
 
@@ -587,6 +608,7 @@ impl State {
             position: self.audio.as_ref().map_or(0.0, |a| a.sh.pos_secs()),
             loop_range: self.loop_range,
             original: self.original,
+            game_level: self.game_level,
             track: e.map(|e| e.name.clone()).or(self.fx_open.clone()),
             note: e.and_then(|e| e.notes.get(e.selected?).copied()),
             piece: e.filter(|e| e.drums).map(|e| e.piece.to_string()),
@@ -1066,7 +1088,7 @@ mod tests {
 
     fn song(id: &str) -> Song {
         Song { id: id.into(), title: id.into(), source: SongSource::Imported { file_name: String::new() },
-            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: None, beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 0 }
+            audio: "/nonexistent.wav".into(), duration_secs: 1.0, tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], sections: vec![], sections_by_hand: false, game: None, beats: None, beats_measured: true, beats_by_hand: false, can_retake: true, created_at: 0 }
     }
 
     /// "Play was toggled" without a sound card: no song is selected, so it only leaves a notice.
@@ -1281,6 +1303,52 @@ mod tests {
         rt.click("curve-clear");
         rt.frame(1.4);
         assert!(rt.state.song().unwrap().automation.is_empty());
+    }
+
+    #[test]
+    fn sections_are_selected_named_and_rearranged() {
+        let mut s = State::new();
+        let section = |name: &str, bar| Section { name: name.into(), bar, bars: 4 };
+        s.songs = vec![Song { duration_secs: 24.0, beats: Some(Beats { bpm: 120.0, first: 0.0, per_bar: 4 }), sections: vec![section("Intro", 0), section("Verse", 4), section("Chorus", 8)], ..split_song("a") }];
+        s.select("a".into());
+        let mut rt = Runtime::new(s, view::view, (1400.0, 1000.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.click("section/1");
+        rt.frame(0.1);
+        assert_eq!((rt.state.section, rt.state.loop_range), (Some(1), Some((8.0, 16.0))), "selected: it loops");
+        rt.click("section-name/Bridge");
+        rt.frame(0.2);
+        assert_eq!(rt.state.song().unwrap().sections[1].name, "Bridge");
+        rt.click("section-join");
+        rt.frame(0.3);
+        assert_eq!(rt.state.song().unwrap().sections.iter().map(|s| (s.name.as_str(), s.bars)).collect::<Vec<_>>(), [("Intro", 4), ("Bridge", 8)]);
+        // Intro, Bridge → Bridge, Intro, Intro.
+        rt.click("arrange");
+        rt.frame(0.4);
+        rt.click("arr-right");
+        rt.frame(0.5);
+        rt.click("arr-twice");
+        rt.frame(0.6);
+        assert_eq!(rt.state.arrange, Some(vec![1, 0, 0]));
+        rt.click("arr/0");
+        rt.frame(0.7);
+        rt.click("arr-remove");
+        rt.frame(0.8);
+        assert_eq!(rt.state.arrange, Some(vec![0, 0]));
+        // The game panel: a track changes its layer, and levels are heard.
+        rt.click("arr-close");
+        rt.frame(0.9);
+        rt.click("game");
+        rt.frame(1.0);
+        rt.click("game-l/drums/1");
+        rt.frame(1.1);
+        assert_eq!(rt.state.song().unwrap().game_mix().levels["drums"], 1);
+        rt.click("game-hear/1");
+        rt.frame(1.2);
+        assert_eq!(rt.state.view().game_level, Some(1));
+        rt.click("game-close");
+        rt.frame(1.3);
+        assert_eq!(rt.state.view().game_level, None);
     }
 
     #[test]

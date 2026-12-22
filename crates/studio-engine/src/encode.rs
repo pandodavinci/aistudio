@@ -113,6 +113,7 @@ fn write(samples: &[i16], channels: u16, rate: u32, dst: &Path, format: ExportFo
     let bytes = match format {
         ExportFormat::Flac => flac(samples, channels, rate)?,
         ExportFormat::Mp3 => mp3(samples, channels, rate, tags)?,
+        ExportFormat::Ogg => ogg(samples, channels, rate, tags)?,
         ExportFormat::Wav => {
             let spec = hound::WavSpec { channels, sample_rate: rate, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
             let mut w = hound::WavWriter::create(dst, spec).with_context(|| format!("write {}", dst.display()))?;
@@ -151,6 +152,28 @@ fn flac(samples: &[i16], channels: u16, rate: u32) -> Result<Vec<u8>> {
     let mut sink = flacenc::bitsink::ByteSink::new();
     stream.write(&mut sink).map_err(|e| anyhow!("flac write: {e:?}"))?;
     Ok(sink.as_slice().to_vec())
+}
+
+/// Ogg Vorbis, quality 7 (about 220 kbps). Exactly as long as the input: loops stay seamless.
+fn ogg(samples: &[i16], channels: u16, rate: u32, tags: &Tags) -> Result<Vec<u8>> {
+    use std::num::{NonZeroU8, NonZeroU32};
+    use vorbis_rs::{VorbisBitrateManagementStrategy as Rate, VorbisEncoderBuilder};
+    let (rate, count) = (NonZeroU32::new(rate).context("rate")?, NonZeroU8::new(channels as u8).context("channels")?);
+    let mut out = Vec::new();
+    let mut builder = VorbisEncoderBuilder::new_with_serial(rate, count, &mut out, 1);
+    builder.bitrate_management_strategy(Rate::QualityVbr { target_quality: 0.7 });
+    builder.comment_tag("TITLE", tags.title).map_err(|e| anyhow!("ogg title: {e}"))?;
+    let mut enc = builder.build().map_err(|e| anyhow!("ogg: {e}"))?;
+    let mut sides = vec![Vec::with_capacity(4096); channels as usize];
+    for part in samples.chunks(4096 * channels as usize) {
+        for (c, side) in sides.iter_mut().enumerate() {
+            side.clear();
+            side.extend(part.iter().skip(c).step_by(channels as usize).map(|s| *s as f32 / 32768.0));
+        }
+        enc.encode_audio_block(&sides).map_err(|e| anyhow!("ogg encode: {e}"))?;
+    }
+    enc.finish().map_err(|e| anyhow!("ogg finish: {e}"))?;
+    Ok(out)
 }
 
 fn mp3(samples: &[i16], channels: u16, rate: u32, tags: &Tags) -> Result<Vec<u8>> {

@@ -475,6 +475,7 @@ fn song_view(s: &State) -> El {
         .scroll(ScrollSpec { stick_bottom: false })
         .child(title);
     if s.export_open { view = view.child(export_panel(s, song)); }
+    if song.beats.is_some() { view = view.child(crate::sections::strip(s, song)); }
     view = view.child(ruler(s, song)).child(full);
     if let Some(e) = &s.editor {
         let lane = s.lanes.iter().position(|l| l.midi.as_ref() == Some(&e.track)).unwrap_or(0);

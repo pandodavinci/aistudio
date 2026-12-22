@@ -24,6 +24,8 @@ pub fn routes() -> Router<Shared> {
         .route("/api/songs/{id}/midi", post(add_midi))
         .route("/api/songs/{id}/midi/{track}", patch(edit_midi).delete(delete_midi))
         .route("/api/songs/{id}/export", post(export))
+        .route("/api/songs/{id}/game", post(export_game))
+        .route("/api/songs/{id}/arrange", post(arrange))
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(job))
         .route("/api/jobs/{id}/cancel", post(cancel))
@@ -111,6 +113,14 @@ async fn delete_midi(State(s): State<Shared>, Path((id, track)): Path<(String, S
 
 async fn retake(State(s): State<Shared>, Path(id): Path<String>, Json(r): Json<RetakeRequest>) -> Result<Json<Job>, ApiError> {
     s.submit(JobSpec::Retake { song_id: id, from_secs: r.from_secs, seed: r.seed }).await.map(Json).map_err(bad)
+}
+
+async fn export_game(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<GameExport>) -> Result<Json<ExportResult>, ApiError> {
+    s.export_game(&id, req).await.map(Json).map_err(bad)
+}
+
+async fn arrange(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<ArrangeRequest>) -> Result<Json<Song>, ApiError> {
+    s.arrange(&id, req).await.map(Json).map_err(bad)
 }
 
 async fn export(State(s): State<Shared>, Path(id): Path<String>, Json(req): Json<ExportRequest>) -> Result<Json<ExportResult>, ApiError> {

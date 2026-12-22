@@ -105,6 +105,70 @@ pub struct RetakeOf {
     pub from_secs: f64,
 }
 
+/// A part of a song with a name. Sections follow each other without gaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub name: String,
+    /// First bar, counted from 0 (the bar of beat 0).
+    pub bar: i64,
+    pub bars: i64,
+}
+
+impl Section {
+    /// "Verse 2" -> "Verse".
+    pub fn kind(&self) -> &str {
+        match self.name.rsplit_once(' ') {
+            Some((name, n)) if n.parse::<u32>().is_ok() => name,
+            _ => &self.name,
+        }
+    }
+
+    /// "Verse", "Chorus", "Verse" -> "Verse 1", "Chorus", "Verse 2": names that come more than once.
+    pub fn number(sections: &mut [Section]) {
+        let names: Vec<String> = sections.iter().map(|s| s.kind().to_string()).collect();
+        for i in 0..names.len() {
+            sections[i].name = names[i].clone();
+            if names.iter().filter(|n| **n == names[i]).count() > 1 {
+                sections[i].name = format!("{} {}", names[i], names[..=i].iter().filter(|n| **n == names[i]).count());
+            }
+        }
+    }
+}
+
+/// A song as layers for a game: each level of intensity adds tracks to the ones before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameMix {
+    /// From calm to intense.
+    pub names: Vec<String>,
+    /// Track → the level it comes in at (1 = the first), or 0 = not in the game.
+    pub levels: std::collections::BTreeMap<String, u8>,
+}
+
+/// `POST /api/songs/{id}/game`: one looping file per level, all the same length.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameExport {
+    pub dest_dir: PathBuf,
+    /// The part that loops, in seconds.
+    pub range: [f64; 2],
+    #[serde(default = "ogg")]
+    pub format: ExportFormat,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+fn ogg() -> ExportFormat {
+    ExportFormat::Ogg
+}
+
+/// Bars to take, for a new arrangement (`POST /api/songs/{id}/arrange`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArrangeRequest {
+    /// In the new order; a part may come more than once.
+    pub parts: Vec<Section>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
 /// Body of `POST /api/songs/{id}/transcribe`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeRequest {
@@ -315,6 +379,11 @@ pub struct SongEdit {
     /// Each replaces the line of its track and parameter; without points it removes it.
     #[serde(default)]
     pub automation: Option<Vec<Automation>>,
+    #[serde(default)]
+    pub game: Option<GameMix>,
+    /// All sections, in order.
+    #[serde(default)]
+    pub sections: Option<Vec<Section>>,
     /// Correct the measured beat grid.
     #[serde(default)]
     pub beats: Option<Beats>,
@@ -351,6 +420,14 @@ pub struct Song {
     /// Settings that change over the song.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<Automation>,
+    /// Intro, verse, chorus…: a guess until someone corrects it. Empty: not known.
+    #[serde(default)]
+    pub sections: Vec<Section>,
+    #[serde(default)]
+    pub sections_by_hand: bool,
+    /// None: `Song::game_mix` proposes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<GameMix>,
     /// Empty until split. Same length and rate as `audio`.
     #[serde(default)]
     pub tracks: Vec<Track>,
@@ -382,6 +459,22 @@ impl Song {
         }
         out.extend(self.midi.iter().map(|m| Layer { name: m.name.clone(), path: m.path.clone(), mix: m.mix }));
         out
+    }
+
+    /// The game layers: as set, or a proposal: harmony first, then the beat, then what stands in front.
+    pub fn game_mix(&self) -> GameMix {
+        let names = ["calm", "danger", "boss"].map(String::from).to_vec();
+        let mut g = self.game.clone().unwrap_or(GameMix { names, levels: Default::default() });
+        let layers = self.layers();
+        let heard = heard(&layers.iter().map(|l| l.mix).collect::<Vec<_>>());
+        for (l, heard) in layers.iter().zip(heard) {
+            let quiet = self.tracks.iter().any(|t| t.name == l.name && t.peak < 0.05);
+            let drums = l.name == "drums" || self.midi.iter().any(|m| m.name == l.name && m.drums);
+            let level = if !heard || quiet { 0 } else if drums { 2 } else if l.name == "vocals" || l.name == "guitar" { 3 } else { 1 };
+            g.levels.entry(l.name.clone()).or_insert(level);
+        }
+        g.levels.retain(|name, _| layers.iter().any(|l| l.name == *name));
+        g
     }
 
     /// Every fader by name: the layers and the whole mix.
@@ -449,16 +542,18 @@ pub enum ExportFormat {
     #[default]
     Flac,
     Mp3,
+    Ogg,
 }
 
 impl ExportFormat {
-    pub const ALL: [ExportFormat; 3] = [ExportFormat::Flac, ExportFormat::Mp3, ExportFormat::Wav];
+    pub const ALL: [ExportFormat; 4] = [ExportFormat::Flac, ExportFormat::Mp3, ExportFormat::Ogg, ExportFormat::Wav];
 
     pub fn ext(self) -> &'static str {
         match self {
             ExportFormat::Wav => "wav",
             ExportFormat::Flac => "flac",
             ExportFormat::Mp3 => "mp3",
+            ExportFormat::Ogg => "ogg",
         }
     }
 
@@ -467,6 +562,7 @@ impl ExportFormat {
             ExportFormat::Wav => "WAV (16-bit)",
             ExportFormat::Flac => "FLAC (lossless)",
             ExportFormat::Mp3 => "MP3 (320 kbps)",
+            ExportFormat::Ogg => "OGG (games)",
         }
     }
 }
@@ -546,6 +642,8 @@ pub struct View {
     pub loop_range: Option<(f64, f64)>,
     /// The untouched original is heard instead of the mix.
     pub original: bool,
+    /// Hearing the game layers up to this level.
+    pub game_level: Option<u8>,
     /// The track being worked on: a MIDI track open in the editor, or any whose effects are open.
     pub track: Option<String>,
     /// The note selected there.
@@ -566,6 +664,8 @@ pub enum AppCommand {
     /// Play a song, from a moment (seconds) or where it is. `original`: None = leave the switch as it is.
     Play { song_id: String, from: Option<f64>, original: Option<bool> },
     Pause,
+    /// Hear the game layers up to a level, or everything again.
+    GameLevel { song_id: String, level: Option<u8> },
     /// Repeat a part in seconds, or stop repeating.
     Loop { song_id: String, range: Option<(f64, f64)> },
 }

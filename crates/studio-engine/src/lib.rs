@@ -1,5 +1,6 @@
 //! Supervision of the Python workers: the Flash music engine and the stems separator.
 
+pub mod arrange;
 pub mod audio;
 pub mod backend;
 pub mod beats;
@@ -11,6 +12,7 @@ pub mod listen;
 pub mod midi_file;
 pub mod process;
 pub mod stems;
+pub mod structure;
 pub mod synth;
 pub mod transcribe;
 

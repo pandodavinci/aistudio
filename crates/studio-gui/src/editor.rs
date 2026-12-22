@@ -613,7 +613,7 @@ mod tests {
     fn editor(drums: bool, notes: Vec<Note>) -> Editor {
         let m = MidiTrack { id: "m".into(), name: "n".into(), program: 0, drums, synth: None, kit: None, notes, path: Default::default(), mix: Default::default() };
         let song = Song { id: "s".into(), title: String::new(), source: SongSource::Imported { file_name: String::new() }, audio: Default::default(), duration_secs: 32.0,
-            tracks: vec![], midi: vec![m.clone()], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: Some(Beats { bpm: 120.0, first: 0.0, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 0 };
+            tracks: vec![], midi: vec![m.clone()], audio_mix: Default::default(), master: Default::default(), automation: vec![], sections: vec![], sections_by_hand: false, game: None, beats: Some(Beats { bpm: 120.0, first: 0.0, per_bar: 4 }), beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 0 };
         let mut e = Editor::new(&song, &m, 0.0);
         e.low = 48;
         e
@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(e.notes, [note(1.0, 0.5, 60), note(2.5, 0.25, 62)]);
         let m = |notes| MidiTrack { id: "m".into(), name: "n".into(), program: 0, drums: false, synth: None, kit: None, notes, path: Default::default(), mix: Default::default() };
         let song = Song { id: "s".into(), title: String::new(), source: SongSource::Imported { file_name: String::new() }, audio: Default::default(), duration_secs: 32.0,
-            tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 0 };
+            tracks: vec![], midi: vec![], audio_mix: Default::default(), master: Default::default(), automation: vec![], sections: vec![], sections_by_hand: false, game: None, beats: None, beats_measured: true, beats_by_hand: false, can_retake: false, created_at: 0 };
         e.sync(&song, &m(vec![]));
         assert_eq!(e.notes.len(), 2, "ours is newer");
         assert!(e.to_save().unwrap().synth.is_none(), "only what changed is sent");

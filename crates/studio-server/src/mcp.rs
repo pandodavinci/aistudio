@@ -52,6 +52,9 @@ low_cut 100. Muddy = mid -3 at 300, low_cut up. Harsh = mid -3 at 3000. More pre
 (threshold -24, ratio 3). Punchier drums = compressor (threshold -22, ratio 4) with slow attack (35), fast release (60). Closer = compressor, \
 less reverb. Farther = reverb, less high. Bigger = width 1.3, reverb. The same effects work on synth tracks. A \
 track that disappears behind another: cut the other one where they meet, or lower it. \n\n\
+SECTIONS: people say \"the chorus\", \"the second verse\". describe_song and get_view list them; play, set_loop and \
+listen take a section; for the others use its bars. arrange_song makes a new song from them.\n\n\
+GAMES: when the music is for a video game, offer game_layers: calm, danger, boss from one song.\n\n\
 THE WHOLE SONG: track \"master\" is the whole mix; set_effects with preset \"finished\" at the end of the work. \
 automate lets a setting change over the song.\n\nChange two or three \
 things, clearly enough to be heard, rather than everything a little.";
@@ -120,6 +123,60 @@ pub struct ShowArgs {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SectionArg {
+    /// Intro, Verse, Chorus, Bridge, Break, Build, Drop, Outro… Numbers are added.
+    pub name: String,
+    /// First bar (1 = the first). It lasts until the next section.
+    pub from_bar: i64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SectionsArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// All of them, in order.
+    pub sections: Vec<SectionArg>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ArrangeArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// The new order: names of sections ("Verse 1") or bars ("9-16", counted from 1). A part may come more than once.
+    pub parts: Vec<String>,
+    /// Title of the new song.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GameArgs {
+    /// Song id or title. Left out: the song open in the app.
+    #[serde(default)]
+    pub song_id: Option<String>,
+    /// Which track comes in at which level: 1 = the calmest, 0 = not in the game. Tracks left out stay as they are (describe_song shows them).
+    #[serde(default)]
+    pub levels: Option<std::collections::BTreeMap<String, u8>>,
+    /// Names of the levels from calm to intense, 1 to 6. Default calm, danger, boss.
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    /// Let the user hear the song as at this level, or 0 for the normal song again.
+    #[serde(default)]
+    pub hear_level: Option<u8>,
+    /// Write the files into this folder (absolute): one loop per level, a .json and a how-to for Godot, Unity, FMOD.
+    #[serde(default)]
+    pub export_to: Option<String>,
+    /// Which part loops: a section, or bars like "9-16". Default: the loop set in the app, else the whole song.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// "ogg" (default), "wav" or "flac".
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct AutomateArgs {
     /// Song id or title. Left out: the song open in the app.
     #[serde(default)]
@@ -160,6 +217,9 @@ pub struct PlayArgs {
     /// Start at this bar (1 = the first). Left out: go on from where it is.
     #[serde(default)]
     pub from_bar: Option<i64>,
+    /// Or a section by name ("Chorus 1"), repeated until told otherwise.
+    #[serde(default)]
+    pub section: Option<String>,
     /// Or at this second.
     #[serde(default)]
     pub from_secs: Option<f64>,
@@ -176,7 +236,10 @@ pub struct LoopArgs {
     /// Song id or title. Left out: the song open in the app.
     #[serde(default)]
     pub song_id: Option<String>,
-    /// First bar to repeat (1 = the first). Left out: stop repeating.
+    /// A section to repeat, by name.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// Or the first bar to repeat (1 = the first). Neither: stop repeating.
     #[serde(default)]
     pub from_bar: Option<i64>,
     /// How many bars. Default 4.
@@ -192,7 +255,10 @@ pub struct ListenArgs {
     /// A stem or MIDI track, or "mix" for everything as mixed. Left out: the track open in the editor, else the mix.
     #[serde(default)]
     pub track: Option<String>,
-    /// Only from this bar (1 = the first)…
+    /// Only this section, by name.
+    #[serde(default)]
+    pub section: Option<String>,
+    /// Or only from this bar (1 = the first)…
     #[serde(default)]
     pub from_bar: Option<i64>,
     /// …for this many bars.
@@ -496,6 +562,24 @@ fn bar_secs(song: &Song, bar: i64) -> f64 {
     g.secs((bar - 1) as f64 * g.per_bar as f64).clamp(0.0, song.duration_secs)
 }
 
+/// A section by name, or bars like "9-16" (counted from 1).
+fn part(song: &Song, what: &str) -> anyhow::Result<Section> {
+    let bars = what.split_once('-').and_then(|(a, b)| Some((a.trim().parse::<i64>().ok()?, b.trim().parse::<i64>().ok()?)));
+    if let Some((a, b)) = bars {
+        if a < 1 || b < a {
+            bail!("{what:?}: bars go from 1 up, like \"9-16\"");
+        }
+        return Ok(Section { name: "Part".into(), bar: a - 1, bars: b - a + 1 });
+    }
+    let w = what.trim().to_lowercase();
+    let found = song.sections.iter().find(|s| s.name.to_lowercase() == w).or_else(|| song.sections.iter().find(|s| s.kind().to_lowercase() == w));
+    found.cloned().with_context(|| format!("no section {what:?}: there are {:?}", song.sections.iter().map(|s| &s.name).collect::<Vec<_>>()))
+}
+
+fn part_secs(song: &Song, p: &Section) -> (f64, f64) {
+    (bar_secs(song, p.bar + 1), bar_secs(song, p.bar + p.bars + 1))
+}
+
 /// "bar 5, beat 2" of a moment.
 fn bar_beat(song: &Song, secs: f64) -> String {
     let g = song.grid();
@@ -600,6 +684,8 @@ impl StudioMcp {
             "selected_note [start_beat, duration, pitch, velocity]": v.note.map(|n| json!([n.start, n.duration, n.pitch, n.velocity])),
             "selected_drum": v.piece.filter(|_| track.is_some_and(|m| m.drums)),
             "bars_shown_in_editor": v.bars,
+            "hearing_game_level": v.game_level,
+            "sections": song.sections.iter().map(|s| format!("{}: bars {}-{}", s.name, s.bar + 1, s.bar + s.bars)).collect::<Vec<_>>(),
             "tracks": song.layers().iter().map(|l| json!({"track": l.name, "mix": short(json!(l.mix))})).collect::<Vec<_>>(),
         })
     }
@@ -636,14 +722,18 @@ impl StudioMcp {
     #[tool(description = "Play a song out loud in the app for the user, from a bar if given, looping some bars if asked. Opens the app if it is closed.")]
     async fn play(&self, Parameters(a): Parameters<PlayArgs>) -> String {
         let song = ok!(self.song(&a.song_id).await);
-        let from = a.from_bar.map(|b| bar_secs(&song, b)).or(a.from_secs);
+        let section = match &a.section { Some(p) => Some(part_secs(&song, &ok!(part(&song, p)))), None => None };
+        let from = section.map(|s| s.0).or(a.from_bar.map(|b| bar_secs(&song, b))).or(a.from_secs);
         let mut commands = vec![];
+        if let Some(range) = section {
+            commands.push(AppCommand::Loop { song_id: song.id.clone(), range: Some(range) });
+        }
         if let Some(bars) = a.loop_bars {
             let first = a.from_bar.unwrap_or(1);
             commands.push(AppCommand::Loop { song_id: song.id.clone(), range: Some((bar_secs(&song, first), bar_secs(&song, first + bars.max(1)))) });
         }
         commands.push(AppCommand::Play { song_id: song.id.clone(), from: from.or(a.loop_bars.map(|_| bar_secs(&song, 1))), original: a.original });
-        let looped = a.loop_bars.is_some();
+        let looped = a.loop_bars.is_some() || section.is_some();
         let done = |v: &View| v.playing && v.song_id.as_ref() == Some(&song.id) && (!looped || v.loop_range.is_some());
         text(self.view_text(ok!(self.state.steer(commands, done).await)).await)
     }
@@ -659,7 +749,10 @@ impl StudioMcp {
     #[tool(description = "Repeat some bars of a song in the app, or stop repeating (no from_bar).")]
     async fn set_loop(&self, Parameters(a): Parameters<LoopArgs>) -> String {
         let song = ok!(self.song(&a.song_id).await);
-        let range = a.from_bar.map(|b| (bar_secs(&song, b), bar_secs(&song, b + a.bars.unwrap_or(4).max(1))));
+        let range = match &a.section {
+            Some(p) => Some(part_secs(&song, &ok!(part(&song, p)))),
+            None => a.from_bar.map(|b| (bar_secs(&song, b), bar_secs(&song, b + a.bars.unwrap_or(4).max(1)))),
+        };
         let command = AppCommand::Loop { song_id: song.id.clone(), range };
         text(self.view_text(ok!(self.state.steer(vec![command], |v| v.loop_range.is_some() == range.is_some()).await)).await)
     }
@@ -675,7 +768,10 @@ impl StudioMcp {
         let song = ok!(self.song(&a.song_id).await);
         let open = self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.track);
         let track = a.track.or(open).filter(|t| t != "mix" && t != MASTER);
-        let range = a.from_bar.map(|b| (bar_secs(&song, b), a.bars.map_or(song.duration_secs, |n| bar_secs(&song, b + n.max(1)))));
+        let range = match &a.section {
+            Some(p) => Some(part_secs(&song, &ok!(part(&song, p)))),
+            None => a.from_bar.map(|b| (bar_secs(&song, b), a.bars.map_or(song.duration_secs, |n| bar_secs(&song, b + n.max(1))))),
+        };
         let mut out = short(ok!(self.state.describe_sound(&song.id, track.as_deref(), range).await));
         out["track"] = json!(track.unwrap_or("mix".into()));
         text(out)
@@ -742,6 +838,63 @@ impl StudioMcp {
         self.state.agent_changed(&song, &after, &format!("{} of {track} over time", a.param.replace('_', " ")));
         let curves: Vec<_> = after.curves(&track).iter().map(|c| json!({c.param.clone(): c.points.iter().map(|(b, v)| json!([(b / per_bar + 1.0), v])).collect::<Vec<_>>()})).collect();
         text(json!({"track": track, "curves [bar, value]": short(json!({"c": curves}))["c"]}))
+    }
+
+    #[tool(description = "Name the sections of a song and say where they begin. What describe_song shows is only a guess: correct it with the lyrics, the energy and the chords, or with what the user says.")]
+    async fn set_sections(&self, Parameters(a): Parameters<SectionsArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let bars = (song.grid().at(song.duration_secs) / song.grid().per_bar as f64).ceil() as i64;
+        let sections = a.sections.iter().map(|s| Section { name: s.name.clone(), bar: s.from_bar - 1, bars: (bars - s.from_bar + 1).max(1) }).collect();
+        let after = ok!(self.state.edit_song(&song.id, SongEdit { sections: Some(sections), ..Default::default() }).await);
+        self.state.agent_changed(&song, &after, "sections");
+        text(after.sections.iter().map(|s| format!("{}: bars {}-{}", s.name, s.bar + 1, s.bar + s.bars)).collect::<Vec<_>>())
+    }
+
+    #[tool(description = "Make a new song from the sections (or bars) of this one, in any order: repeat the chorus, drop a verse, move the bridge. All tracks, notes, effects and curves move along. The song itself is kept.")]
+    async fn arrange_song(&self, Parameters(a): Parameters<ArrangeArgs>) -> String {
+        let song = ok!(self.song(&a.song_id).await);
+        let parts = ok!(a.parts.iter().map(|p| part(&song, p)).collect::<anyhow::Result<Vec<_>>>());
+        let new = ok!(self.state.arrange(&song.id, ArrangeRequest { parts, title: a.title }).await);
+        text(json!({"song_id": new.id, "title": new.title, "duration_secs": new.duration_secs,
+            "sections": new.sections.iter().map(|s| format!("{}: bars {}-{}", s.name, s.bar + 1, s.bar + s.bars)).collect::<Vec<_>>()}))
+    }
+
+    #[tool(description = "Music that follows a video game: the song as layers that loop in perfect time, each level of intensity adding tracks (calm: pads and bass; danger: drums; boss: everything). Set which track belongs to which level, let the user hear a level in the app, and export the files.")]
+    async fn game_layers(&self, Parameters(a): Parameters<GameArgs>) -> String {
+        let mut song = ok!(self.song(&a.song_id).await);
+        if a.levels.is_some() || a.names.is_some() {
+            let mut game = song.game_mix();
+            for (track, level) in a.levels.into_iter().flatten() {
+                game.levels.insert(ok!(self.any_track(&song, &Some(track))), level);
+            }
+            game.names = a.names.unwrap_or(game.names);
+            let after = ok!(self.state.edit_song(&song.id, SongEdit { game: Some(game), ..Default::default() }).await);
+            self.state.agent_changed(&song, &after, "game layers");
+            song = after;
+        }
+        let range = match &a.part {
+            Some(p) => Some(part_secs(&song, &ok!(part(&song, p)))),
+            None => self.state.view().filter(|v| v.song_id.as_ref() == Some(&song.id)).and_then(|v| v.loop_range),
+        };
+        let mut out = json!({"levels": song.game_mix()});
+        if let Some(level) = a.hear_level {
+            let level = Some(level).filter(|l| *l > 0);
+            let mut commands = vec![AppCommand::GameLevel { song_id: song.id.clone(), level }];
+            if let (Some(_), Some(range)) = (&a.part, range) {
+                commands.push(AppCommand::Loop { song_id: song.id.clone(), range: Some(range) });
+            }
+            let v = ok!(self.state.steer(commands, |v| v.game_level == level).await);
+            out["hearing"] = json!(level.and_then(|l| song.game_mix().names.get(l as usize - 1).cloned()).unwrap_or("the song".into()));
+            out["playing"] = json!(v.playing);
+        }
+        if let Some(dir) = a.export_to {
+            let format = match a.format.as_deref() { None | Some("ogg") => ExportFormat::Ogg, Some("wav") => ExportFormat::Wav, Some("flac") => ExportFormat::Flac, Some(f) => return err(format!("{f:?}: use ogg, wav or flac (mp3 can't loop without a gap)")) };
+            let last = (song.grid().at(song.duration_secs) / song.grid().per_bar as f64).floor() as i64;
+            let (from, to) = range.unwrap_or((bar_secs(&song, 1), bar_secs(&song, last + 1)));
+            let done = ok!(self.state.export_game(&song.id, GameExport { dest_dir: dir.into(), range: [from, to], format, name: None }).await);
+            out["written"] = json!(done.written);
+        }
+        text(out)
     }
 
     #[tool(description = "Undo your last change (notes, sound, mix, title, tempo). What the user did since stays.")]
@@ -966,7 +1119,8 @@ impl StudioMcp {
             None | Some("flac") => ExportFormat::Flac,
             Some("mp3") => ExportFormat::Mp3,
             Some("wav") => ExportFormat::Wav,
-            Some(f) => return err(format!("unknown format {f:?}: use flac, mp3 or wav")),
+            Some("ogg") => ExportFormat::Ogg,
+            Some(f) => return err(format!("unknown format {f:?}: use flac, mp3, ogg or wav")),
         };
         let range = match (a.loop_start, a.loop_end) {
             (None, None) => None,

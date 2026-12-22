@@ -464,6 +464,12 @@ impl AppState {
                 for c in &change.curves {
                     s.set_curve(c.clone());
                 }
+                if let Some((sections, by_hand)) = &change.sections {
+                    (s.sections, s.sections_by_hand) = (sections.clone(), *by_hand);
+                }
+                if let Some(game) = &change.game {
+                    s.game = game.clone();
+                }
                 Ok(())
             })
             .await?;
@@ -474,6 +480,189 @@ impl AppState {
         }
         let _ = self.events.send(Event::Agent(told.clone()));
         Ok(told)
+    }
+
+    /// Guess the sections of a song, unless someone has set them.
+    async fn find_sections(&self, id: &str) {
+        let Some(song) = self.song(id).await.filter(|s| !s.sections_by_hand && s.beats.is_some()) else { return };
+        let found = tokio::task::spawn_blocking(move || -> Result<Vec<Section>> {
+            let audio = studio_engine::listen::load(&song.audio)?;
+            let voice = song.tracks.iter().find(|t| t.name == "vocals").map(|t| studio_engine::listen::load(&t.path)).transpose()?;
+            Ok(studio_engine::structure::find(&audio, voice.as_ref(), &studio_engine::listen::bar_times(&song.grid(), song.duration_secs)))
+        });
+        match found.await {
+            Ok(Ok(sections)) => {
+                let _ = self
+                    .change_song(id, |s| {
+                        if !s.sections_by_hand {
+                            s.sections = sections;
+                        }
+                        Ok(())
+                    })
+                    .await;
+            }
+            Ok(Err(e)) => tracing::warn!("sections of {id}: {e:#}"),
+            Err(_) => {}
+        }
+    }
+
+    /// A new song from bars of this one, in a new order. Every track, note and curve moves along.
+    pub async fn arrange(&self, id: &str, req: ArrangeRequest) -> Result<Song> {
+        // No MIDI track may be played again (its file replaced) while it is being cut.
+        let _one = self.midi.lock().await;
+        let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
+        let grid = song.beats.context("this song has no beat grid to cut it by: set its tempo first")?;
+        let bars = studio_engine::listen::bar_times(&grid, song.duration_secs).len() as i64;
+        if req.parts.is_empty() || req.parts.len() > 200 || req.parts.iter().any(|p| p.bar < 0 || p.bars < 1 || p.bar + p.bars > bars) {
+            bail!("each part must be bars of the song (it has {bars}), and there must be at least one");
+        }
+        if req.parts.iter().map(|p| p.bars).sum::<i64>() > 1000 {
+            bail!("too long: at most 1000 bars");
+        }
+        let per_bar = grid.per_bar as f64;
+        let frame = |secs: f64| (secs * SAMPLE_RATE as f64).round() as usize;
+        // What comes before the first bar line stays in front if the song still begins there.
+        let lead = if req.parts[0].bar == 0 { grid.first } else { 0.0 };
+        let mut cuts: Vec<(usize, usize)> = req.parts.iter().map(|p| (frame(grid.secs(p.bar as f64 * per_bar)), frame(grid.secs((p.bar + p.bars) as f64 * per_bar)))).collect();
+        cuts[0].0 -= frame(grid.first) - frame(grid.first - lead);
+        // The end rings out if the song still ends there.
+        let all = frame(song.duration_secs);
+        let last = cuts.last_mut().unwrap();
+        last.1 = if req.parts.last().is_some_and(|p| p.bar + p.bars == bars) { all } else { last.1.min(all) };
+        let secs = cuts.iter().map(|(a, b)| b - a).sum::<usize>() as f64 / SAMPLE_RATE as f64;
+        let beats = Beats { first: lead, ..grid };
+
+        // (first beat there, first beat here, beats) of each part.
+        let mut here = 0.0;
+        let moves: Vec<(f64, f64, f64)> = req
+            .parts
+            .iter()
+            .map(|p| {
+                let m = (p.bar as f64 * per_bar, here, p.bars as f64 * per_bar);
+                here += m.2;
+                m
+            })
+            .collect();
+        let new_id = new_id();
+        let dir = paths::songs_dir().join(&new_id);
+        std::fs::create_dir_all(dir.join("stems"))?;
+        std::fs::create_dir_all(dir.join("midi"))?;
+        let mut new = Song {
+            id: new_id.clone(),
+            title: req.title.filter(|t| !t.trim().is_empty()).unwrap_or(format!("{} (arranged)", song.title)),
+            audio: dir.join(AUDIO_FILE),
+            duration_secs: secs,
+            beats: Some(beats),
+            beats_measured: true,
+            can_retake: false,
+            sections_by_hand: true,
+            created_at: now(),
+            ..song.clone()
+        };
+        for m in &mut new.midi {
+            let old = std::mem::take(&mut m.notes);
+            for (there, here, len) in &moves {
+                let part = old.iter().filter(|n| (*there..there + len).contains(&(n.start + 1e-6)));
+                m.notes.extend(part.map(|n| Note { start: n.start - there + here, duration: n.duration.min(there + len - n.start).max(0.01), ..*n }));
+            }
+            m.id = self::new_id();
+            m.path = dir.join("midi").join(format!("{}.wav", self::new_id()));
+        }
+        for t in &mut new.tracks {
+            t.path = dir.join("stems").join(format!("{}.wav", t.name));
+        }
+        for a in &mut new.automation {
+            let old = std::mem::take(&mut a.points);
+            for (there, here, len) in &moves {
+                // Its value at both ends of the part, and the points between.
+                a.points.push((*here, curve_at(&old, *there, &a.param)));
+                a.points.extend(old.iter().filter(|p| p.0 > *there && p.0 < there + len).map(|p| (p.0 - there + here, p.1)));
+                a.points.push((here + len, curve_at(&old, there + len, &a.param)));
+            }
+        }
+        let mut sections = req.parts.clone();
+        let mut bar = 0;
+        for s in &mut sections {
+            s.bar = bar;
+            bar += s.bars;
+        }
+        Section::number(&mut sections);
+        new.sections = sections;
+
+        let (from, to) = (song, new.clone());
+        let work = tokio::task::spawn_blocking(move || -> Result<()> {
+            let files: Vec<(PathBuf, PathBuf)> = std::iter::once((from.audio.clone(), to.audio.clone()))
+                .chain(from.tracks.iter().zip(&to.tracks).map(|(a, b)| (a.path.clone(), b.path.clone())))
+                .collect();
+            std::thread::scope(|scope| {
+                let cutting: Vec<_> = files.iter().map(|(a, b)| scope.spawn(|| studio_engine::arrange::cut(a, b, &cuts))).collect();
+                cutting.into_iter().try_for_each(|t| t.join().map_err(|_| anyhow::anyhow!("cutting failed"))?)
+            })?;
+            to.midi.iter().try_for_each(|m| studio_engine::synth::render(m, &beats, secs, &m.path))
+        });
+        if let Err(e) = work.await? {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+        self.put_song(new.clone()).await?;
+        Ok(new)
+    }
+
+    /// One looping file per level of intensity, a description for programs and one for people.
+    pub async fn export_game(&self, id: &str, req: GameExport) -> Result<ExportResult> {
+        drop(self.midi.lock().await);
+        let song = self.song(id).await.ok_or_else(|| no_such_song(id))?;
+        let (game, grid) = (song.game_mix(), song.grid());
+        let base = req.name.as_deref().filter(|n| !n.trim().is_empty()).map_or_else(|| slug(&song.title), slug);
+        std::fs::create_dir_all(&req.dest_dir).with_context(|| format!("create {}", req.dest_dir.display()))?;
+        let [from, to] = req.range;
+        let secs = to - from;
+        let mut layers = vec![];
+        for (i, name) in game.names.iter().enumerate() {
+            let tracks: Vec<Layer> = song.layers().into_iter().filter(|l| game.levels.get(&l.name) == Some(&(i as u8 + 1))).collect();
+            if !tracks.is_empty() {
+                layers.push((name.clone(), format!("{base}_{}-{}.{}", i + 1, slug(name), req.format.ext()), tracks));
+            }
+        }
+        if layers.is_empty() {
+            bail!("no track is in any layer");
+        }
+        let (dir, format, title, automation) = (req.dest_dir.clone(), req.format, song.title.clone(), song.automation.clone());
+        let work: Vec<(PathBuf, String, Vec<Source>)> = layers
+            .iter()
+            .map(|(name, file, tracks)| {
+                let source = |l: &Layer| {
+                    let curves = automation.iter().filter(|a| a.track == l.name).cloned().collect();
+                    Source { path: l.path.clone(), mix: TrackMix { mute: false, solo: false, ..l.mix }, heard: true, curves }
+                };
+                (dir.join(file), name.clone(), tracks.iter().map(source).collect())
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            work.iter().try_for_each(|(path, name, sources)| {
+                let tags = studio_engine::encode::Tags { title: &format!("{title} ({name})"), comment: "made with studio" };
+                studio_engine::encode::encode_mix(sources, None, &grid, path, format, &tags, Part::Loop([from, to]))
+            })
+        })
+        .await??;
+        let files: Vec<serde_json::Value> = layers
+            .iter()
+            .map(|(name, file, tracks)| serde_json::json!({"name": name, "file": file, "tracks": tracks.iter().map(|t| &t.name).collect::<Vec<_>>()}))
+            .collect();
+        let samples = ((to.min(song.duration_secs) * SAMPLE_RATE as f64).round() - (from.max(0.0) * SAMPLE_RATE as f64).round()) as u64;
+        let info = serde_json::json!({
+            "title": song.title, "bpm": grid.bpm, "beats_per_bar": grid.per_bar, "sample_rate": SAMPLE_RATE,
+            "loop_samples": samples, "loop_seconds": secs, "bars": (secs * grid.bpm / 60.0 / grid.per_bar as f64 * 100.0).round() / 100.0,
+            "layers": files,
+        });
+        let about = game_readme(&song.title, &layers.iter().map(|(n, f, _)| (n.as_str(), f.as_str())).collect::<Vec<_>>(), &grid);
+        let mut written: Vec<PathBuf> = layers.iter().map(|(_, f, _)| req.dest_dir.join(f)).collect();
+        for (file, text) in [(format!("{base}.json"), serde_json::to_string_pretty(&info)?), (format!("{base}-how-to-use.txt"), about)] {
+            std::fs::write(req.dest_dir.join(&file), text)?;
+            written.push(req.dest_dir.join(file));
+        }
+        tracing::info!("game layers of {id}: {} files -> {}", written.len(), req.dest_dir.display());
+        Ok(ExportResult { written })
     }
 
     /// Songs from before beat grids existed get theirs, one after the other.
@@ -490,6 +679,10 @@ impl AppState {
             if let Err(e) = done.await {
                 tracing::warn!("beat grid of {}: {e:#}", song.id);
             }
+        }
+        let unknown: Vec<String> = self.songs.read().await.iter().filter(|s| s.sections.is_empty()).map(|s| s.id.clone()).collect();
+        for id in unknown {
+            self.find_sections(&id).await;
         }
     }
 
@@ -528,10 +721,7 @@ impl AppState {
             for (name, mix) in edit.mix.into_iter().flatten() {
                 *mix_of(song, &name)? = mix.clamped();
             }
-            for a in edit.automation.into_iter().flatten() {
-                let a = checked_curve(song, a)?;
-                song.set_curve(a);
-            }
+            // The grid first: everything else is placed on it.
             if let Some(b) = edit.beats {
                 if !(20.0..=400.0).contains(&b.bpm) || !(1..=16).contains(&b.per_bar) || !b.first.is_finite() {
                     bail!("a beat grid needs a bpm of 20-400 and 1-16 beats per bar");
@@ -541,6 +731,28 @@ impl AppState {
                 move_grid(song, new);
                 song.beats_measured = true;
                 song.beats_by_hand = true;
+            }
+            for a in edit.automation.into_iter().flatten() {
+                let a = checked_curve(song, a)?;
+                song.set_curve(a);
+            }
+            if let Some(mut sections) = edit.sections {
+                sections.sort_by_key(|s| s.bar);
+                if sections.len() > 200 || sections.iter().any(|s| s.bars < 1 || s.bar < 0 || s.name.trim().is_empty()) {
+                    bail!("a section needs a name, a first bar of 0 or later and at least one bar");
+                }
+                // Without gaps: each lasts until the next.
+                for i in 1..sections.len() {
+                    sections[i - 1].bars = (sections[i].bar - sections[i - 1].bar).max(1);
+                }
+                Section::number(&mut sections);
+                (song.sections, song.sections_by_hand) = (sections, true);
+            }
+            if let Some(g) = edit.game {
+                if g.names.is_empty() || g.names.len() > 6 || g.levels.values().any(|l| *l as usize > g.names.len()) {
+                    bail!("game layers need 1 to 6 names, and levels no higher than that");
+                }
+                song.game = Some(g);
             }
             tracing::info!("song {} edited: {:?}", song.id, song.title);
             Ok(())
@@ -747,6 +959,9 @@ impl AppState {
             audio_mix: Default::default(),
             master: Default::default(),
             automation: Vec::new(),
+            sections: Vec::new(),
+            sections_by_hand: false,
+            game: None,
             beats,
             beats_measured: true,
             beats_by_hand: false,
@@ -754,6 +969,7 @@ impl AppState {
             created_at: now(),
         })
         .await?;
+        self.find_sections(&id).await;
         Ok(id)
     }
 
@@ -792,6 +1008,9 @@ impl AppState {
             audio_mix: Default::default(),
             master: Default::default(),
             automation: Vec::new(),
+            sections: Vec::new(),
+            sections_by_hand: false,
+            game: None,
             beats,
             beats_measured: true,
             beats_by_hand: false,
@@ -799,6 +1018,7 @@ impl AppState {
             created_at: now(),
         };
         self.put_song(song).await?;
+        self.find_sections(&id).await;
         Ok(id)
     }
 
@@ -869,6 +1089,8 @@ impl AppState {
             Ok(())
         })
         .await?;
+        // Again, now that the voice can be heard alone.
+        self.find_sections(song_id).await;
         Ok(song_id.to_string())
     }
 
@@ -1020,6 +1242,9 @@ struct Change {
     mix: Vec<(String, TrackMix)>,
     /// Without points: there was none.
     curves: Vec<Automation>,
+    /// The sections, and whether they were set by hand.
+    sections: Option<(Vec<Section>, bool)>,
+    game: Option<Option<GameMix>>,
     /// None: the track did not exist.
     midi: Vec<(String, Option<MidiTrack>)>,
 }
@@ -1051,8 +1276,10 @@ impl Change {
             curves.extend(gone.map(|f| Automation { points: vec![], ..f.clone() }));
         }
         let title = (from.title != to.title).then(|| to.title.clone());
-        let c = Change { song_id: to.id.clone(), what: what.into(), title, beats, mix, curves, midi };
-        (!c.curves.is_empty() || c.title.is_some() || c.beats.is_some() || !c.mix.is_empty() || !c.midi.is_empty()).then_some(c)
+        let sections = (from.sections != to.sections).then(|| (to.sections.clone(), to.sections_by_hand));
+        let game = (from.game != to.game).then(|| to.game.clone());
+        let c = Change { song_id: to.id.clone(), what: what.into(), title, beats, mix, curves, sections, game, midi };
+        (c.sections.is_some() || c.game.is_some() || !c.curves.is_empty() || c.title.is_some() || c.beats.is_some() || !c.mix.is_empty() || !c.midi.is_empty()).then_some(c)
     }
 }
 
@@ -1084,6 +1311,41 @@ async fn or_cancelled<T>(cancel: &CancellationToken, work: impl Future<Output = 
 /// The curves of a track that shape its sound; its place in the mix (volume, pan) is not part of it.
 pub fn effect_curves(all: &[Automation], track: &str) -> Vec<Automation> {
     all.iter().filter(|a| a.track == track && a.param != "volume" && a.param != "pan").cloned().collect()
+}
+
+/// The value of a curve at a beat.
+fn curve_at(points: &[(f64, f32)], beat: f64, param: &str) -> f32 {
+    let i = points.partition_point(|p| p.0 <= beat);
+    match (i.checked_sub(1).map(|i| points[i]), points.get(i)) {
+        (Some(a), Some(b)) => {
+            let t = ((beat - a.0) / (b.0 - a.0).max(1e-9)) as f32;
+            let log = Automation::limits(param).is_some_and(|l| l.2);
+            if log { a.1 * (b.1 / a.1).powf(t) } else { a.1 + (b.1 - a.1) * t }
+        }
+        (Some(a), None) => a.1,
+        (None, Some(b)) => b.1,
+        (None, None) => 0.0,
+    }
+}
+
+fn game_readme(title: &str, layers: &[(&str, &str)], grid: &Beats) -> String {
+    let list: String = layers.iter().map(|(name, file)| format!("  {file}   comes in at \"{name}\"\n")).collect();
+    format!(
+        "{title}: music that follows the game\n\n{list}\n\
+        These files are the same music in layers. They have exactly the same length and loop without a gap.\n\n\
+        1. Start ALL of them at the same moment, looping, with only the first one audible (volume 1, the others 0).\n\
+        2. When the game gets more intense, fade the next layer in. Keep the ones before it playing.\n\
+        3. When it calms down, fade it out again. Never stop or restart a layer: they would lose sync.\n\n\
+        A fade of {:.1} s (one bar) sounds natural; starting it on a bar line sounds best.\n\
+        Tempo {:.2} BPM, {} beats per bar. The .json file has all of this for your code.\n\n\
+        Godot 4:  one AudioStreamPlayer with an AudioStreamSynchronized holding the files (import them with Loop on);\n\
+                  set_sync_stream_volume(layer, dB) to fade.\n\
+        Unity:    one looping AudioSource per file, all started with PlayScheduled(the same time); fade .volume.\n\
+        FMOD / Wwise: one multi-track event (or blend container) driven by an \"intensity\" parameter.\n",
+        grid.per_bar as f64 * 60.0 / grid.bpm,
+        grid.bpm,
+        grid.per_bar,
+    )
 }
 
 /// Points in order and inside the limits. Err: no such track or parameter.
@@ -1320,6 +1582,9 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
             audio_mix: Default::default(),
             master: Default::default(),
             automation: Vec::new(),
+            sections: Vec::new(),
+            sections_by_hand: false,
+            game: None,
             beats: None,
             beats_measured: false,
             beats_by_hand: false,
@@ -1365,6 +1630,9 @@ pub(crate) fn migrate(data_dir: &Path) -> Result<()> {
                 audio_mix: Default::default(),
             master: Default::default(),
             automation: Vec::new(),
+            sections: Vec::new(),
+            sections_by_hand: false,
+            game: None,
                 beats: None,
                 beats_measured: false,
             beats_by_hand: false,

@@ -36,6 +36,8 @@ impl AppState {
                 "song_id": song.id, "title": song.title, "duration_secs": song.duration_secs, "key": song.key(),
                 "bpm": grid.bpm, "beats_per_bar": grid.per_bar, "bars": bars.len(),
                 "steady_beat": song.beats.is_some(),
+                "sections (a guess unless set)": song.sections.iter().map(|s| format!("{}: bars {}-{}", s.name, s.bar + 1, s.bar + s.bars)).collect::<Vec<_>>(),
+                "game_layers (track: level)": song.game_mix().levels,
                 "chords (one per bar, 4 bars per group)": chords.chunks(4).map(|c| c.join(" ")).collect::<Vec<_>>().join(" | "),
                 "energy": "one digit per bar, from 0 silent to 9 as loud as that track gets",
                 "tracks": tracks,

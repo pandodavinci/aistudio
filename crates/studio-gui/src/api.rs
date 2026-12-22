@@ -186,6 +186,17 @@ pub fn undo_agent(inbox: &Arc<Inbox>, redo: bool) {
         if let Err(e) = send::<AgentChange>("POST", path, &serde_json::json!({}), 60) { inbox.push(Msg::EditFailed(format!("undo failed: {e}"))); }
     });
 }
+/// A new song from parts of this one.
+pub fn arrange(inbox: &Arc<Inbox>, song_id: &str, req: ArrangeRequest) {
+    post(inbox, format!("/api/songs/{song_id}/arrange"), req, 120, |r: Result<Song, String>| match r {
+        Ok(s) => Msg::Notice(format!("made {}", s.title)),
+        Err(e) => Msg::EditFailed(format!("rearranging failed: {e}")),
+    });
+}
+pub fn export_game(inbox: &Arc<Inbox>, song_id: &str, req: GameExport) {
+    let id = song_id.to_string();
+    post(inbox, format!("/api/songs/{song_id}/game"), req, 600, |r| Msg::Exported(id, r));
+}
 pub fn delete_song(inbox: &Arc<Inbox>, id: &str) {
     let (inbox, path) = (inbox.clone(), format!("/api/songs/{id}"));
     std::thread::spawn(move || if let Err(e) = send::<serde_json::Value>("DELETE", &path, &serde_json::Value::Null, 30) {

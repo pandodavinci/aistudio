@@ -318,8 +318,8 @@ async fn exports_every_format() {
         let decoded = std::process::Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&written[0]).args(["-f", "s16le", "-"]).output();
         let Ok(decoded) = decoded else { continue };
         assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
-        if format == ExportFormat::Mp3 {
-            assert!(decoded.stdout.len() >= source.len() - 44);
+        if matches!(format, ExportFormat::Mp3 | ExportFormat::Ogg) {
+            assert!(decoded.stdout.len() >= source.len() - 44 - 4 * 128, "ffmpeg skips a little at the start of an Ogg file");
         } else {
             assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
         }
@@ -346,6 +346,9 @@ fn split_song(root: &Path) -> (PathBuf, Song) {
         audio_mix: Default::default(),
         master: Default::default(),
         automation: vec![],
+        sections: vec![],
+        sections_by_hand: false,
+        game: None,
         beats: None,
         beats_measured: false,
         beats_by_hand: false,
@@ -787,5 +790,66 @@ async fn the_whole_mix_and_curves_are_exported_and_undone() {
     for bad in [r#"{"automation": [{"track": "kazoo", "param": "volume", "points": []}]}"#, r#"{"automation": [{"track": "bass", "param": "colour", "points": []}]}"#] {
         assert_eq!(http(&state, "PATCH", &url, bad).await.0, StatusCode::BAD_REQUEST);
     }
+    std::fs::remove_dir_all(dest_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn songs_are_rearranged_with_everything_in_them() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let url = format!("/api/songs/{id}");
+    // Five bars of 0.1 s (4 beats at 2400 BPM would not do: 1 beat per bar, 0.1 s each).
+    let edit = r#"{"beats": {"bpm": 300, "first": 0.1, "per_bar": 1}, "sections": [{"name": "Verse", "bar": 0, "bars": 1}, {"name": "Chorus", "bar": 1, "bars": 9}], "automation": [{"track": "drums", "param": "volume", "points": [[0, 0], [2, 1]]}]}"#;
+    let (code, song) = http(&state, "PATCH", &url, edit).await;
+    assert_eq!((code, &song["sections"][0]["bars"]), (StatusCode::OK, &1.into()), "{song}");
+    let note = |start, pitch| Note { start, duration: 1.0, pitch, velocity: 100 };
+    state.write_midi(&id, None, MidiEdit { name: Some("lead".into()), notes: Some(vec![note(0.0, 60), note(1.0, 62)]), ..Default::default() }, None).await.unwrap();
+
+    // Bar 2, then bar 1: 0.2 s each.
+    let body = r#"{"parts": [{"name": "Chorus", "bar": 1, "bars": 1}, {"name": "Verse", "bar": 0, "bars": 1}, {"name": "Verse", "bar": 0, "bars": 1}]}"#;
+    let (code, new) = http(&state, "POST", &format!("{url}/arrange"), body).await;
+    assert_eq!(code, StatusCode::OK, "{new}");
+    let new = state.song(new["id"].as_str().unwrap()).await.unwrap();
+    let old = state.song(&id).await.unwrap();
+    assert_eq!((new.duration_secs, new.beats.unwrap().first, new.title.as_str()), (0.6, 0.0, "S (arranged)"));
+    assert_eq!(new.sections.iter().map(|s| (s.name.as_str(), s.bar)).collect::<Vec<_>>(), [("Chorus", 0), ("Verse 1", 1), ("Verse 2", 2)]);
+    assert_eq!(new.midi[0].notes.iter().map(|n| (n.start, n.pitch)).collect::<Vec<_>>(), [(0.0, 62), (1.0, 60), (2.0, 60)]);
+    assert_eq!(new.automation[0].points, [(0.0, 0.5), (1.0, 1.0), (1.0, 0.0), (2.0, 0.5), (2.0, 0.0), (3.0, 0.5)]);
+    for (a, b) in [(&old.audio, &new.audio), (&old.tracks[1].path, &new.tracks[1].path)] {
+        let (a, b) = (samples(a), samples(b));
+        assert_eq!(b.len(), 28_800 * 2);
+        // The old audio from 0.3 s on comes first; its bar 1 begins at 0.2 s in the new one.
+        assert_eq!(b[..9000], a[28_800..37_800]);
+        assert_eq!(b[19_200 + 2000..38_000], a[9_600 + 2000..28_400]);
+    }
+    assert!(samples(&new.midi[0].path).len() == 28_800 * 2 && old.midi[0].path.is_file());
+    assert_eq!(http(&state, "POST", &format!("{url}/arrange"), r#"{"parts": [{"name": "x", "bar": 1, "bars": 9}]}"#).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn game_layers_add_up_to_the_song() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let song = state.song(&id).await.unwrap();
+    assert_eq!(song.game_mix().levels.into_iter().collect::<Vec<_>>(), [("bass".to_string(), 1), ("drums".to_string(), 2)]);
+    let dest_dir = temp_dir();
+    let req = GameExport { dest_dir: dest_dir.clone(), range: [0.1, 0.3], format: ExportFormat::Wav, name: Some("cave".into()) };
+    let written = state.export_game(&id, req.clone()).await.unwrap().written;
+    let names: Vec<_> = written.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+    assert_eq!(names, ["cave_1-calm.wav", "cave_2-danger.wav", "cave.json", "cave-how-to-use.txt"]);
+    let (calm, danger) = (samples(&written[0]), samples(&written[1]));
+    assert!(calm.len() == 9600 * 2 && danger.len() == calm.len());
+    let bass = samples(&song.tracks[0].path);
+    assert!(calm[..8000].iter().zip(&bass[9600..]).all(|(a, b)| (a - b).abs() <= 1));
+    let info: serde_json::Value = serde_json::from_slice(&std::fs::read(&written[2]).unwrap()).unwrap();
+    assert_eq!((&info["loop_samples"], &info["layers"][1]["tracks"][0]), (&9600.into(), &"drums".into()));
+    // OGG keeps the exact length, or loops would drift apart.
+    let ogg = state.export_game(&id, GameExport { format: ExportFormat::Ogg, ..req }).await.unwrap().written;
+    // The last page says how many samples there are.
+    let bytes = std::fs::read(&ogg[0]).unwrap();
+    let last = bytes.windows(4).rposition(|w| w == b"OggS").unwrap();
+    assert_eq!(i64::from_le_bytes(bytes[last + 6..last + 14].try_into().unwrap()), 9600);
+    let bad = http(&state, "PATCH", &format!("/api/songs/{id}"), r#"{"game": {"names": ["a"], "levels": {"bass": 2}}}"#).await;
+    assert_eq!(bad.0, StatusCode::BAD_REQUEST);
     std::fs::remove_dir_all(dest_dir).unwrap();
 }
