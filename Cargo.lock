@@ -370,6 +370,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
+name = "claxon"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4bfbf56724aa9eca8afa4fcfadeb479e722935bb2a0900c2d37e0cc477af0688"
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3007,7 +3013,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "directories",
- "flacenc",
  "hound",
  "libc",
  "mp3lame-encoder",
@@ -3070,6 +3075,8 @@ dependencies = [
 name = "studio-synth"
 version = "0.1.0"
 dependencies = [
+ "claxon",
+ "flacenc",
  "hound",
  "studio-core",
 ]

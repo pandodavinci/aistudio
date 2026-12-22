@@ -15,7 +15,7 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("spacebench-aistudio-data"))
 }
 
-/// One folder per song: `song.json`, `audio.wav`, `stems/*.wav`.
+/// One folder per song: `song.json`, `audio.flac`, `stems/*.flac` (WAV in songs from before).
 pub fn songs_dir() -> PathBuf {
     data_dir().join("songs")
 }

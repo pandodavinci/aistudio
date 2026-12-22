@@ -13,7 +13,6 @@ use studio_core::{GenerateRequest, ModelInfo, ModelState};
 use tokio_util::sync::CancellationToken;
 
 use crate::flash::{CHECKPOINT, FlashConfig, FlashEngine, FlashEvent};
-use crate::stems::AUDIO_FILE;
 
 /// Progress report: a stage name and a 0..1 fraction when known.
 pub type ProgressFn = Box<dyn FnMut(&str, Option<f32>) + Send>;
@@ -39,7 +38,8 @@ pub struct GeneratedAudio {
 
 pub struct Retake {
     pub song_id: String,
-    /// Folder of the song to start from: its `AUDIO_FILE` and the files `generate` left next to it.
+    pub audio: PathBuf,
+    /// Folder with the files `generate` left next to that audio.
     pub song_dir: PathBuf,
     pub from_secs: f64,
     pub seed: i64,
@@ -63,7 +63,7 @@ pub trait MusicBackend: Send + Sync {
     fn is_loaded(&self) -> bool {
         self.state() == ModelState::Ready
     }
-    /// Generate one piece of audio and write it to `wav` (48 kHz stereo 16-bit), loading the model
+    /// Generate one piece of audio and write it to `wav` (48 kHz stereo 16-bit; FLAC or WAV by the name), loading the model
     /// first if needed. Cancelling `cancel` stops it at any point, setup, download and load
     /// included, with a `Cancelled` error.
     async fn generate(
@@ -293,8 +293,8 @@ impl MusicBackend for AceEngineBackend {
         let dir = SessionDir(engine.session_dir(&source));
         std::fs::create_dir_all(&dir.0)?;
         std::fs::copy(take.song_dir.join(RETAKE_CHECKPOINT), dir.0.join(CHECKPOINT)).context("this song cannot be retaken")?;
-        let (audio, raw) = (take.song_dir.join(AUDIO_FILE), engine.audio_path(&source));
-        tokio::task::spawn_blocking(move || crate::audio::wav_to_f32(&audio, &raw)).await??;
+        let (audio, raw) = (take.audio.clone(), engine.audio_path(&source));
+        tokio::task::spawn_blocking(move || crate::audio::to_f32(&audio, &raw)).await??;
         let id = new_session();
         let (options, checkpoint) = engine.fork(&source, &options, take.from_secs, take.seed, &id).await?;
         drop(dir);
@@ -408,7 +408,7 @@ async fn compute(
     }
     progress("writing audio", Some(1.0));
     let (raw, to) = (engine.audio_path(id), wav.to_path_buf());
-    let duration_secs = tokio::task::spawn_blocking(move || crate::audio::f32_to_wav(&raw, &to)).await.context("wav writer")??;
+    let duration_secs = tokio::task::spawn_blocking(move || crate::audio::from_f32(&raw, &to)).await.context("audio writer")??;
     // Without these the song is fine, it just can't be retaken.
     let dir = wav.parent().unwrap_or(Path::new("."));
     let saved = std::fs::copy(session.0.join(CHECKPOINT), dir.join(RETAKE_CHECKPOINT))

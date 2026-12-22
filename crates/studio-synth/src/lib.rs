@@ -3,6 +3,7 @@
 
 pub mod chain;
 mod drums;
+pub mod file;
 mod fx;
 pub mod samples;
 pub mod strip;

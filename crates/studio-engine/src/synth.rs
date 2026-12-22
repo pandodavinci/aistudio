@@ -1,7 +1,7 @@
 //! Plays a MIDI track into its WAV: with the built-in synth and drum machine (`studio-synth`), or
 //! with a General MIDI SoundFont if the track asks for one and this machine has it.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -45,12 +45,8 @@ fn load() -> Result<Arc<SoundFont>> {
 pub fn render(track: &MidiTrack, grid: &Beats, secs: f64, wav: &Path) -> Result<()> {
     let sampled = if track.drums { track.kit.is_none() } else { track.synth.is_none() } && soundfont().is_some();
     let audio = if sampled { sampled_audio(track, grid, secs)? } else { built_in(track, grid, secs) };
-    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut out = hound::WavWriter::create(wav, spec).with_context(|| wav.display().to_string())?;
-    for s in audio.iter().flatten() {
-        out.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
-    }
-    Ok(out.finalize()?)
+    let samples: Vec<i16> = audio.iter().flatten().map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).collect();
+    studio_synth::file::write(wav, &samples).map_err(|e| anyhow!(e))
 }
 
 fn built_in(track: &MidiTrack, grid: &Beats, secs: f64) -> Vec<[f32; 2]> {

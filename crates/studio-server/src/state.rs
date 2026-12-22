@@ -10,6 +10,9 @@ use studio_engine::encode::{Part, Source};
 use studio_engine::stems::AUDIO_FILE;
 use tokio::sync::{RwLock, broadcast, mpsc};
 
+/// The whole song, in its folder.
+const SONG_FILE: &str = "audio.flac";
+
 pub struct AppState {
     pub backends: Vec<Arc<dyn MusicBackend>>,
     /// Newest first. A sync lock (held for an instant) so progress callbacks update jobs directly:
@@ -314,7 +317,7 @@ impl AppState {
     /// The caller holds `midi`.
     async fn play_and_store(&self, song: &Song, mut new: MidiTrack, must_exist: bool) -> Result<Song> {
         let song_id = song.id.as_str();
-        let old = std::mem::replace(&mut new.path, paths::songs_dir().join(song_id).join("midi").join(format!("{}.wav", new_id())));
+        let old = std::mem::replace(&mut new.path, paths::songs_dir().join(song_id).join("midi").join(format!("{}.flac", new_id())));
         std::fs::create_dir_all(new.path.parent().unwrap())?;
         let (to_play, grid, secs) = (new.clone(), song.grid(), song.duration_secs);
         let played = tokio::task::spawn_blocking(move || studio_engine::synth::render(&to_play, &grid, secs, &to_play.path)).await?;
@@ -561,7 +564,7 @@ impl AppState {
         let mut new = Song {
             id: new_id.clone(),
             title: req.title.filter(|t| !t.trim().is_empty()).unwrap_or(format!("{} (arranged)", song.title)),
-            audio: dir.join(AUDIO_FILE),
+            audio: dir.join(SONG_FILE),
             duration_secs: secs,
             beats: Some(beats),
             beats_measured: true,
@@ -577,10 +580,10 @@ impl AppState {
                 m.notes.extend(part.map(|n| Note { start: n.start - there + here, duration: n.duration.min(there + len - n.start).max(0.01), ..*n }));
             }
             m.id = self::new_id();
-            m.path = dir.join("midi").join(format!("{}.wav", self::new_id()));
+            m.path = dir.join("midi").join(format!("{}.flac", self::new_id()));
         }
         for t in &mut new.tracks {
-            t.path = dir.join("stems").join(format!("{}.wav", t.name));
+            t.path = dir.join("stems").join(format!("{}.flac", t.name));
         }
         for a in &mut new.automation {
             let old = std::mem::take(&mut a.points);
@@ -705,6 +708,53 @@ impl AppState {
         Ok(ExportResult { written, notes })
     }
 
+    /// Songs from before 2026-12-22 are WAVs: made into FLACs, a third of the size. A WAV is deleted only
+    /// once its FLAC was read back, found to be the same, and written into the song.
+    pub async fn compress_library(self: Shared) {
+        let songs: Vec<Song> = self.songs.read().await.clone();
+        for old in songs {
+            // Not while a job reads its audio, nor while its MIDI tracks are being played again.
+            let _gpu = self.gpu.lock().await;
+            let _one = self.midi.lock().await;
+            let Some(song) = self.song(&old.id).await else { continue };
+            let files = |s: &Song| std::iter::once(s.audio.clone()).chain(s.tracks.iter().map(|t| t.path.clone())).chain(s.midi.iter().map(|m| m.path.clone())).collect::<Vec<_>>();
+            let wavs: Vec<PathBuf> = files(&song).into_iter().filter(|p| p.extension().is_some_and(|e| e == "wav") && p.starts_with(paths::songs_dir())).collect();
+            if wavs.is_empty() {
+                continue;
+            }
+            let work = wavs.clone();
+            let made = tokio::task::spawn_blocking(move || work.iter().map(|w| studio_synth::file::compress(w)).collect::<Result<Vec<_>, _>>()).await;
+            let made = match made {
+                Ok(Ok(m)) => m,
+                Ok(Err(e)) => {
+                    tracing::warn!("{} stays as it is: {e}", song.title);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let new = |p: &mut PathBuf| {
+                if let Some(i) = wavs.iter().position(|w| w == p) {
+                    *p = made[i].clone();
+                }
+            };
+            let saved = self
+                .change_song(&song.id, |s| {
+                    new(&mut s.audio);
+                    s.tracks.iter_mut().for_each(|t| new(&mut t.path));
+                    s.midi.iter_mut().for_each(|m| new(&mut m.path));
+                    Ok(())
+                })
+                .await;
+            if saved.is_ok() {
+                let size = |p: &PathBuf| std::fs::metadata(p).map_or(0, |m| m.len()) / 1_000_000;
+                tracing::info!("{}: {} MB of audio now take {} MB", song.title, wavs.iter().map(size).sum::<u64>(), made.iter().map(size).sum::<u64>());
+                for w in &wavs {
+                    let _ = std::fs::remove_file(w);
+                }
+            }
+        }
+    }
+
     /// Songs from before beat grids existed get theirs, one after the other.
     pub async fn measure_missing_beats(self: Shared) {
         let missing: Vec<Song> = self.songs.read().await.iter().filter(|s| !s.beats_measured).cloned().collect();
@@ -737,7 +787,7 @@ impl AppState {
 
     /// Change a song on disk and in memory, and tell the clients. One change at a time, each on top
     /// of the last (a rename during a split must not be lost when the split ends).
-    async fn change_song(&self, id: &str, change: impl FnOnce(&mut Song) -> Result<()>) -> Result<Song> {
+    pub(crate) async fn change_song(&self, id: &str, change: impl FnOnce(&mut Song) -> Result<()>) -> Result<Song> {
         let mut songs = self.songs.write().await;
         let slot = songs.iter_mut().find(|s| s.id == id).ok_or_else(|| no_such_song(id))?;
         let mut song = slot.clone();
@@ -929,6 +979,7 @@ impl AppState {
         let backend = self.backend(Some(&model))?;
         let take = Retake {
             song_id: song_id.to_string(),
+            audio: song.audio.clone(),
             song_dir: paths::songs_dir().join(song_id),
             from_secs,
             seed: seed.unwrap_or_else(|| (uuid::Uuid::new_v4().as_u128() as u32 >> 1) as i64),
@@ -967,7 +1018,7 @@ impl AppState {
         let id = new_id();
         let dir = paths::songs_dir().join(&id);
         std::fs::create_dir_all(&dir)?;
-        let audio = dir.join(AUDIO_FILE);
+        let audio = dir.join(SONG_FILE);
         let progress = self.progress(job_id, true);
         let made = match &take {
             None => backend.generate(request, &audio, progress, cancel).await,
@@ -1035,7 +1086,13 @@ impl AppState {
             }
         };
         let source = SongSource::Imported { file_name };
-        let audio = dir.join(AUDIO_FILE);
+        let mut tracks = retarget(sep.tracks, &dir);
+        let mut audio = dir.join(AUDIO_FILE);
+        let files = std::iter::once(&mut audio).chain(tracks.iter_mut().map(|t| &mut t.path)).collect();
+        if let Err(e) = compress(files).await {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
         let beats = measure_beats(&audio, &source).await;
         let song = Song {
             id: id.clone(),
@@ -1043,7 +1100,7 @@ impl AppState {
             source,
             audio,
             duration_secs: sep.duration_secs,
-            tracks: retarget(sep.tracks, &dir),
+            tracks,
             midi: Vec::new(),
             audio_mix: Default::default(),
             master: Default::default(),
@@ -1118,10 +1175,23 @@ impl AppState {
         let song = self.song(song_id).await.context("the song was deleted")?;
         self.free_vram_for_split().await;
         let dir = paths::songs_dir().join(song_id);
-        let sep = or_cancelled(cancel, studio_engine::stems::separate(&song.audio, &dir, self.progress(job_id, false))).await?;
-        let bars = self.bars_by_snare(&dir.join("stems").join("drums.wav"), song_id).await;
+        // The worker wants a WAV in the song's folder. A copy made for it goes away again, however this
+        // ends; the audio of an old song, which is that WAV, must stay.
+        let wav = dir.join(AUDIO_FILE);
+        let copy = (song.audio != wav).then(|| ForNow(wav.clone()));
+        if copy.is_some() {
+            let (from, to) = (song.audio.clone(), wav.clone());
+            let copied = tokio::task::spawn_blocking(move || studio_synth::file::write(&to, &studio_synth::file::read_stereo(&from)?)).await?;
+            copied.map_err(|e| anyhow::anyhow!(e))?;
+        }
+        let sep = or_cancelled(cancel, studio_engine::stems::separate(&wav, &dir, self.progress(job_id, false))).await?;
+        drop(copy);
+        let mut tracks = retarget(sep.tracks, &dir);
+        compress(tracks.iter_mut().map(|t| &mut t.path).collect()).await?;
+        let drums = tracks.iter().find(|t| t.name == "drums").map(|t| t.path.clone()).unwrap_or_default();
+        let bars = self.bars_by_snare(&drums, song_id).await;
         self.change_song(song_id, |song| {
-            song.tracks = retarget(sep.tracks, &dir);
+            song.tracks = tracks;
             if let Some(b) = bars.filter(|_| !song.beats_by_hand) {
                 move_grid(song, b);
             }
@@ -1336,6 +1406,30 @@ fn open_app() -> Result<()> {
     // Waited for, so that it does not stay behind as a zombie.
     std::thread::spawn(move || child.wait());
     tracing::info!("opened the app: {}", path.display());
+    Ok(())
+}
+
+/// A file that is only there for now.
+struct ForNow(PathBuf);
+
+impl Drop for ForNow {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Turn fresh WAVs into FLACs, all at once; each path is changed to the new file.
+async fn compress(files: Vec<&mut PathBuf>) -> Result<()> {
+    let wavs: Vec<PathBuf> = files.iter().map(|p| p.to_path_buf()).collect();
+    let made = tokio::task::spawn_blocking(move || {
+        std::thread::scope(|scope| {
+            let work: Vec<_> = wavs.iter().map(|w| scope.spawn(move || studio_synth::file::compress(w).inspect(|_| drop(std::fs::remove_file(w))))).collect();
+            work.into_iter().map(|t| t.join().unwrap_or(Err("compressing failed".into()))).collect::<Result<Vec<_>, String>>()
+        })
+    });
+    for (path, new) in files.into_iter().zip(made.await?.map_err(|e| anyhow::anyhow!(e))?) {
+        *path = new;
+    }
     Ok(())
 }
 

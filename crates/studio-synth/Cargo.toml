@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 studio-core.workspace = true
 hound.workspace = true
+claxon = "0.4"
+flacenc = "0.5"

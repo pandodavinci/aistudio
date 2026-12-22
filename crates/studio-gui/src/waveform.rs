@@ -1,4 +1,4 @@
-//! WAV loading + min/max peak buckets (done off the UI thread).
+//! Audio loading + min/max peak buckets (done off the UI thread).
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,19 +13,9 @@ pub const BUCKETS: usize = 1600;
 
 /// Decodes straight into the final buffer: no second copy while loading.
 pub fn load(path: &Path, buckets: usize) -> Result<Loaded, String> {
-    let mut r = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let spec = r.spec();
-    let ch = (spec.channels as usize).max(1);
-    let frames = r.duration() as usize;
-    let data = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Float, _) => {
-            stereo(r.samples::<f32>().map_while(Result::ok).map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16), ch, frames)
-        }
-        (hound::SampleFormat::Int, 16) => stereo(r.samples::<i16>().map_while(Result::ok), ch, frames),
-        (hound::SampleFormat::Int, bits) => {
-            let scale = 32768.0 / (1i64 << (bits - 1)) as f32;
-            stereo(r.samples::<i32>().map_while(Result::ok).map(|s| (s as f32 * scale) as i16), ch, frames)
-        }
+    let data = match studio_synth::file::read(path)? {
+        (samples, 2, _) => samples,
+        (samples, ch, _) => stereo(samples, ch.max(1) as usize),
     };
     let frames = data.len() / 2;
     let mut peaks = vec![(0f32, 0f32); buckets];
@@ -44,14 +34,10 @@ pub fn load(path: &Path, buckets: usize) -> Result<Loaded, String> {
 }
 
 /// The first two channels of each frame; mono is doubled.
-fn stereo(mut samples: impl Iterator<Item = i16>, ch: usize, frames: usize) -> Vec<i16> {
-    let mut data = Vec::with_capacity(frames * 2);
-    while let Some(l) = samples.next() {
-        let r = if ch > 1 { samples.next().unwrap_or(l) } else { l };
-        data.extend([l, r]);
-        for _ in 2..ch {
-            samples.next();
-        }
+fn stereo(samples: Vec<i16>, ch: usize) -> Vec<i16> {
+    let mut data = Vec::with_capacity(samples.len() / ch * 2);
+    for f in samples.chunks_exact(ch) {
+        data.extend([f[0], f[1.min(ch - 1)]]);
     }
     data
 }

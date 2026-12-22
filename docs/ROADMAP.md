@@ -108,13 +108,17 @@ sequencer is where you generate and edit by hand; your agent, next to it, does t
 ### 8b. Effects (built 2026-12-22)
 - EQ, compressor, warmth, width, echo and reverb on every track, live, in exports and for agents.
 - Also built: effects on the whole mix, and curves for any setting.
-- *Left:* ducking (bass gives way to the kick).
+- Decided against: ducking (bass gives way to the kick). That is mixing work, for a DAW.
 
 ### 8c. Finishing and using a song (built 2026-12-22)
 - Sections and new arrangements; music for games in layers; own samples in the drum machine; the app starts its own
   server; a package folder; a build for three systems on GitHub.
-- *Left:* moving things inside a section, a sampler for melodies, trying the layers in a real game engine.
+- *Left:* moving things inside a section, trying the layers in a real game engine.
 - Decided against: comparing versions side by side (user: too complex).
+
+### Next: a virtual MPC (user idea, 2026-12-22)
+Sixteen pads, each with a sample cut from a song or a file, chopped, tuned, and played from the keyboard or by an agent;
+also one sample played as notes. Builds on the samples of the drum machine (`add_sample`, `DrumKit.samples`).
 
 ### To test: AI that reworks one track (user idea, 2026-12-22)
 Give a model one track and the rest of the song, and ask "make this bass heavier" or "play it on a cello". Effects are
@@ -125,7 +129,7 @@ better for small changes; this is for real transformations. A short test first, 
 A command line and a web page, on the same server. Cheap because of the principle, not needed now.
 
 ### 9. Disk space
-- Stems as FLAC: a split 4-minute song takes ~320 MB as WAV, roughly half as FLAC.
+- Songs as FLAC: **built 2026-12-22**, a split 4-minute song takes ~100 MB instead of ~320.
 - Show what models take, with a "Remove model" action.
 
 ### 10. Sharing it

@@ -1,7 +1,7 @@
 //! Ears for agents, who can't hear: what a piece of audio is like, in numbers and plain words, and
 //! what happens in a song bar by bar.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use serde::Serialize;
 use std::path::Path;
@@ -14,13 +14,8 @@ pub struct Audio {
 }
 
 pub fn load(wav: &Path) -> Result<Audio> {
-    let mut r = hound::WavReader::open(wav).with_context(|| wav.display().to_string())?;
-    let spec = r.spec();
-    if spec.channels != 2 {
-        bail!("{} is not stereo", wav.display());
-    }
-    let s: Vec<i16> = r.samples::<i16>().collect::<Result<_, _>>()?;
-    Ok(Audio { frames: s.chunks_exact(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect(), rate: spec.sample_rate as f32 })
+    let s = studio_synth::file::read_stereo(wav).map_err(|e| anyhow!(e))?;
+    Ok(Audio { frames: s.chunks_exact(2).map(|f| [f[0] as f32 / 32768.0, f[1] as f32 / 32768.0]).collect(), rate: studio_core::SAMPLE_RATE as f32 })
 }
 
 impl Audio {

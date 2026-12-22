@@ -1,6 +1,6 @@
 //! Adds samples for the drum machine: from any audio file, or cut out of a track.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow, bail};
 use std::path::Path;
 use studio_core::{SAMPLE_RATE, paths, slug};
 use studio_synth::samples::MAX_SECS;
@@ -33,12 +33,8 @@ fn save(name: &str, mut audio: Vec<[f32; 2]>) -> Result<String> {
     let name = slug(name);
     std::fs::create_dir_all(paths::samples_dir())?;
     let path = paths::samples_dir().join(format!("{name}.wav"));
-    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut w = hound::WavWriter::create(&path, spec).with_context(|| path.display().to_string())?;
-    for s in audio.iter().flatten() {
-        w.write_sample((s * 32767.0) as i16)?;
-    }
-    w.finalize()?;
+    let samples: Vec<i16> = audio.iter().flatten().map(|s| (s * 32767.0) as i16).collect();
+    studio_synth::file::write(&path, &samples).map_err(|e| anyhow!(e))?;
     Ok(name)
 }
 

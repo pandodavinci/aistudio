@@ -344,7 +344,8 @@ impl State {
         self.lanes = layers.into_iter().map(|l| {
             let song = song.as_ref().unwrap();
             Lane {
-                loaded: old.iter_mut().find(|o| o.path == l.path).and_then(|o| o.loaded.take()),
+                // The same file in another format (old songs are compressed) sounds the same.
+                loaded: old.iter_mut().find(|o| o.path.with_extension("") == l.path.with_extension("")).and_then(|o| o.loaded.take()),
                 midi: song.midi.iter().find(|m| m.name == l.name).map(|m| m.id.clone()),
                 silent: song.tracks.iter().any(|t| t.name == l.name && t.peak < HIDE_BELOW),
                 name: l.name, path: l.path, mix: l.mix,

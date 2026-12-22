@@ -4,7 +4,7 @@
 //! the end of a song), but a good hint. What it plays is steady, so one spectrum of the whole
 //! song's onsets gives the tempo to a few hundredths of a BPM.
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::path::Path;
 use studio_core::Beats;
@@ -19,20 +19,19 @@ const MIN_CONTRAST: f32 = 6.0;
 
 /// None when there is no steady beat to find. `hint`: the planned tempo.
 pub fn measure(wav: &Path, hint: Option<f64>, per_bar: u32) -> Result<Option<Beats>> {
-    let mut reader = hound::WavReader::open(wav).with_context(|| wav.display().to_string())?;
-    let spec = reader.spec();
+    let (samples, channels, rate) = studio_synth::file::read(wav).map_err(|e| anyhow!(e))?;
     // Mono at half the rate: beats need no treble.
-    let step = 2 * spec.channels as usize;
-    let mut mono = Vec::with_capacity(reader.len() as usize / step);
+    let step = 2 * channels as usize;
+    let mut mono = Vec::with_capacity(samples.len() / step);
     let mut sum = 0.0;
-    for (i, s) in reader.samples::<i16>().enumerate() {
-        sum += s? as f32 / 32768.0;
+    for (i, s) in samples.into_iter().enumerate() {
+        sum += s as f32 / 32768.0;
         if (i + 1) % step == 0 {
             mono.push(sum / step as f32);
             sum = 0.0;
         }
     }
-    Ok(grid(&mono, spec.sample_rate as f32 / 2.0, hint, per_bar.max(1)))
+    Ok(grid(&mono, rate as f32 / 2.0, hint, per_bar.max(1)))
 }
 
 /// Per frame: how much louder the spectrum got, over all bands and in the bass only.

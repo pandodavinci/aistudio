@@ -22,8 +22,8 @@ fn load(name: &str) -> Option<Arc<Vec<[f32; 2]>>> {
     if name.is_empty() || name != studio_core::slug(name) {
         return None;
     }
-    let mut r = hound::WavReader::open(paths::samples_dir().join(format!("{name}.wav"))).ok()?;
-    let samples: Vec<f32> = r.samples::<i16>().map_while(Result::ok).map(|s| s as f32 / 32768.0).collect();
+    let samples = crate::file::read_stereo(&paths::samples_dir().join(format!("{name}.wav"))).ok()?;
+    let samples: Vec<f32> = samples.into_iter().map(|s| s as f32 / 32768.0).collect();
     Some(Arc::new(samples.chunks_exact(2).map(|f| [f[0], f[1]]).collect()))
 }
 

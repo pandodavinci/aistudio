@@ -67,7 +67,7 @@ impl MusicBackend for Fake {
     }
 
     async fn retake(&self, take: &Retake, wav: &Path, _progress: ProgressFn, _cancel: &CancellationToken) -> Result<GeneratedAudio> {
-        assert!(take.song_dir.join("audio.wav").is_file());
+        assert!(take.audio.is_file() && take.audio.starts_with(&take.song_dir));
         write_wav(wav);
         fake_retake_files(wav);
         Ok(GeneratedAudio { seed: None, plan: serde_json::Value::Null, duration_secs: 0.5 })
@@ -87,16 +87,15 @@ fn fake_retake_files(wav: &Path) {
     }
 }
 
-/// Half a second of a stereo tone, different on each side.
+/// Half a second of a stereo tone, different on each side. FLAC or WAV by the name.
 fn write_wav(path: &Path) {
-    let spec = hound::WavSpec { channels: 2, sample_rate: SAMPLE_RATE, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-    let mut w = hound::WavWriter::create(path, spec).unwrap();
-    for i in 0..SAMPLE_RATE / 2 {
-        let t = i as f32 / SAMPLE_RATE as f32 * std::f32::consts::TAU;
-        w.write_sample(((t * 440.0).sin() * 12000.0) as i16).unwrap();
-        w.write_sample(((t * 330.0).sin() * 9000.0) as i16).unwrap();
-    }
-    w.finalize().unwrap();
+    let samples: Vec<i16> = (0..SAMPLE_RATE / 2)
+        .flat_map(|i| {
+            let t = i as f32 / SAMPLE_RATE as f32 * std::f32::consts::TAU;
+            [((t * 440.0).sin() * 12000.0) as i16, ((t * 330.0).sin() * 9000.0) as i16]
+        })
+        .collect();
+    studio_synth::file::write(path, &samples).unwrap();
 }
 
 /// The data folder all tests of this process share (it comes from the environment).
@@ -107,6 +106,8 @@ fn data_dir() -> &'static Path {
         let dir = std::env::temp_dir().join("studio-server-tests");
         let _ = std::fs::remove_dir_all(&dir);
         unsafe { std::env::set_var("STUDIO_DATA_DIR", &dir) };
+        // No test may start the real splitter.
+        unsafe { std::env::set_var("STUDIO_UV", dir.join("no-uv")) };
         dir
     })
 }
@@ -308,7 +309,7 @@ async fn exports_every_format() {
     fake.finish.store(true, SeqCst);
     let job = state.submit(generate("Dark synthwave!")).await.unwrap();
     let id = finished(&state, &job.id).await.song_id.unwrap();
-    let source = std::fs::read(&state.song(&id).await.unwrap().audio).unwrap();
+    let source = samples(&state.song(&id).await.unwrap().audio);
     let dest_dir = temp_dir();
     for format in ExportFormat::ALL {
         let req = ExportRequest { dest_dir: dest_dir.clone(), format, mix: true, original: false, tracks: None, range: None, daw: false, name: None };
@@ -319,9 +320,10 @@ async fn exports_every_format() {
         let Ok(decoded) = decoded else { continue };
         assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
         if matches!(format, ExportFormat::Mp3 | ExportFormat::Ogg) {
-            assert!(decoded.stdout.len() >= source.len() - 44 - 4 * 128, "ffmpeg skips a little at the start of an Ogg file");
+            assert!(decoded.stdout.len() >= 2 * source.len() - 4 * 128, "ffmpeg skips a little at the start of an Ogg file");
         } else {
-            assert!(source.ends_with(&decoded.stdout) && decoded.stdout.len() == source.len() - 44, "{format:?} is lossless");
+            let same = decoded.stdout.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).eq(source.iter().copied());
+            assert!(same, "{format:?} is lossless");
         }
     }
     let bad = ExportRequest { dest_dir: dest_dir.clone(), format: ExportFormat::Wav, mix: false, original: false, tracks: Some(vec!["drums".into()]), range: None, daw: false, name: None };
@@ -428,7 +430,7 @@ async fn with_split_song() -> (Shared, Arc<Fake>, String) {
 static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn samples(path: &Path) -> Vec<i16> {
-    hound::WavReader::open(path).unwrap().into_samples::<i16>().map(Result::unwrap).collect()
+    studio_synth::file::read_stereo(path).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -882,4 +884,51 @@ async fn samples_are_cut_from_songs_and_played() {
     }
     let long = format!(r#"{{"name": "x", "song_id": "{id}", "range": [0, 60]}}"#);
     assert_eq!(http(&state, "POST", "/api/samples", &long).await.0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_songs_are_compressed_without_changing_a_sample() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let old = state.song(&id).await.unwrap();
+    let (audio, bass) = (samples(&old.audio), samples(&old.tracks[1].path));
+    // A song whose audio can't be read keeps what it has.
+    let (bad_state_file, good) = (old.tracks[0].path.clone(), std::fs::read(&old.tracks[0].path).unwrap());
+    std::fs::write(&bad_state_file, b"broken").unwrap();
+    state.clone().compress_library().await;
+    assert_eq!(state.song(&id).await.unwrap().audio, old.audio);
+    assert!(old.audio.is_file() && old.tracks[1].path.is_file());
+    std::fs::write(&bad_state_file, good).unwrap();
+
+    state.clone().compress_library().await;
+    let new = state.song(&id).await.unwrap();
+    assert!(new.audio.ends_with("audio.flac") && new.tracks[1].path.ends_with("stems/bass.flac"));
+    assert!(samples(&new.audio) == audio && samples(&new.tracks[1].path) == bass);
+    assert!(!old.audio.exists() && !old.tracks[1].path.exists(), "the WAVs are gone");
+    // After a restart too.
+    let again = load_songs(&data_dir().join("songs")).into_iter().find(|s| s.id == id).unwrap();
+    assert_eq!(again.tracks[1].path, new.tracks[1].path);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_split_keeps_the_song() {
+    let _one = ONE_AT_A_TIME.lock().await;
+    let (state, _fake, id) = with_split_song().await;
+    let unsplit = |s: &mut Song| {
+        s.tracks.clear();
+        Ok(())
+    };
+    state.change_song(&id, unsplit).await.unwrap();
+    let wav = data_dir().join("songs").join(&id).join("audio.wav");
+    for format in ["wav", "flac"] {
+        let before = state.song(&id).await.unwrap();
+        assert!(before.audio.ends_with(format!("audio.{format}")));
+        let audio = samples(&before.audio);
+        let job = finished(&state, &state.submit(JobSpec::Split { song_id: id.clone() }).await.unwrap().id).await;
+        assert_eq!(job.status, JobStatus::Failed, "{job:?}");
+        let after = state.song(&id).await.unwrap();
+        assert!(after.audio == before.audio && samples(&after.audio) == audio, "{format}");
+        assert_eq!(wav.exists(), format == "wav", "only the copy made for the splitter goes away");
+        state.clone().compress_library().await;
+    }
 }

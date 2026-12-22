@@ -48,7 +48,7 @@ pub(crate) fn uv() -> PathBuf {
     }
 }
 
-/// Name of the 48 kHz copy of the song inside its folder.
+/// The 48 kHz copy the worker makes of what it is given (or that it is given), in the song's folder.
 pub const AUDIO_FILE: &str = "audio.wav";
 
 /// Separate `input` into `<out>/stems/*.wav`. `input` is first converted to `<out>/audio.wav`

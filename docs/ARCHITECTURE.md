@@ -45,16 +45,16 @@ touching the core.
 ## Two decoupled steps
 
 ```
- Step 1  generate (prompt) ──▶ Generation (audio.wav + plan/meta)
+ Step 1  generate (prompt) ──▶ Generation (audio.flac + plan/meta)
                                      │ any audio file
  Step 2  import to tracks  ◀─────────┴──────────── (your FLAC/WAV/MP3/OGG)
               │
               ▼
-         Track project (source.wav + stems/vocals, drums, bass, guitar, piano, other)
+         Track project (audio.flac + stems/vocals, drums, bass, guitar, piano, other)
 ```
 
-- **Everything is a Song** (`songs/<id>/`: `song.json`, `audio.wav` = the full mix, 48 kHz).
-  A song is *generated* (prompt) or *imported* (a file). Its **tracks** (`stems/*.wav`) are an
+- **Everything is a Song** (`songs/<id>/`: `song.json`, `audio.flac` = the full mix, 48 kHz).
+  A song is *generated* (prompt) or *imported* (a file). Its **tracks** (`stems/*.flac`) are an
   optional layer, empty until the song is **split**. (Changed after feedback round 2: two separate
   lists "generations" and "projects" confused the user — a split result appeared elsewhere.)
 - **Generate** only makes audio. **Split** works on any song. "Generate and split" is just the two
@@ -105,7 +105,7 @@ Long jobs return at once with an id; the caller polls `get_job`. Register it fro
   **headless rendering to PNG**, so Claude can check the UI without a screen.
   Pre-release: **pin a `dev` rev** and bump on purpose.
 - **Audio playback: our own mixer on `cpal`**, not Rune's `Player`. We need sample-accurate
-  sync of 6 stems with per-track gain/mute/solo. WAVs are read with `hound`.
+  sync of 6 stems with per-track gain/mute/solo. Files are read by `studio_synth::file`.
 - **Models are backends.** The default backend (ACE Music V1 Flash) runs in upstream's Apache-2.0
   Python package (`acemusic`): weights alone can't run without it. Studio uses an existing
   install, read-only (`~/.local/share/acemusic/runtime/<hash>/venv` and `models/`, or the
@@ -153,7 +153,7 @@ exports the original file, not the sum of the stems.
 
 - **Beat grid** (`beats.rs`): one spectrum of the whole song's onsets → a constant tempo and a phase.
   `None` if nothing stands out. Everything musical (loops, notes, DAW export) uses `Song::grid()`.
-- **MIDI tracks** hold notes in beats. The server renders them (`synth.rs`) to `midi/<new id>.wav`: a new
+- **MIDI tracks** hold notes in beats. The server renders them (`synth.rs`) to `midi/<new id>.flac`: a new
   file name per change tells the GUI what to reload. `Song::layers()` is the one list of what plays.
 - **Sounds are data** (`studio-core` `sound.rs`): plain numbers with a table of limits and meanings (`PARAMS`) that
   the sliders, `list_sounds` and the server's checks all use. A new parameter = one field, one line in the
@@ -169,12 +169,12 @@ exports the original file, not the sum of the stems.
   same bar lines, so everything stays together.
 - **Loops** blend their last 10 ms into what precedes their start, in the player and in `encode.rs` alike.
 - **Retake:** `retake.npz` (the engine's checkpoint) and `retake.json` (its options) sit next to
-  `audio.wav`; the raw audio the engine wants is rebuilt from the WAV.
+  `audio.flac`; the raw audio the engine wants is rebuilt from it.
 - **`studio mcp`** relays stdio to `/mcp` and starts studiod if needed.
 
 ## Export
 
-`studio_engine::encode`: reads our 48 kHz s16 WAVs and writes WAV (copy), FLAC (`flacenc`, pure
+`studio_engine::encode`: reads our 48 kHz s16 files and writes WAV, FLAC (a copy, or `flacenc`, pure
 Rust, bit-exact) or MP3 (320 kbps CBR, LAME via `mp3lame-encoder`, built from bundled C source, ID3
 title). No ffmpeg, same code on Windows. A new format = an `ExportFormat` variant + one encoder fn.
 Files are encoded in parallel (one thread each): a 4-min song, mix + 6 tracks ≈ 3 s FLAC, 5 s MP3.

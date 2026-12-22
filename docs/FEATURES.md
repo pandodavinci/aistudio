@@ -3,11 +3,11 @@
 **For reviewers, human or model: start here.** Everything that is built, **where it lives**, **how it was
 verified**, and **what was not**. It is updated in the same commit as the feature it describes. What is
 planned is only in [ROADMAP.md](ROADMAP.md). Design and rules the code relies on:
-[ARCHITECTURE.md](ARCHITECTURE.md). HTTP contract: [api.md](api.md). History: [PROGRESS.md](PROGRESS.md).
+[ARCHITECTURE.md](ARCHITECTURE.md). HTTP contract: [api.md](api.md). History: [PROGRESS.md](PROGRESS.md). Versions: [CHANGELOG.md](../CHANGELOG.md).
 
 ## How to review
 
-1. `cargo test` (81 tests, under a minute, no GPU, weights or sound card).
+1. `cargo test` (84 tests, under a minute, no GPU, weights or sound card).
 2. Read "Core principle" and "Concurrency rules" in ARCHITECTURE.md: most of the code follows from them.
 3. Read "Known limitations" below, so that known things are not reported again.
 4. Where a bug would hurt most:
@@ -40,9 +40,9 @@ Size: about 14,700 lines (Rust + Python, tests included).
 | Crate / folder | Role |
 |---|---|
 | `crates/studio-core` | Shared serde types (`Song`, `Track`, `MidiTrack`, `Beats`, `Job`, `JobSpec`, `Event`, `ExportRequest`, …), what the mixer plays (`Song::layers`, `mix_gains`), `paths`, `slug` |
-| `crates/studio-engine` | `MusicBackend` trait + ACE engine bridge (`backend.rs`, `flash.rs`), process isolation/kill (`process.rs`), stems worker wrapper (`stems.rs`), transcription worker wrapper (`transcribe.rs`), beat grid (`beats.rs`), rendering of MIDI tracks (`synth.rs`), chords and sound measurements (`listen.rs`), drum listener (`drum_hits.rs`), `.mid` writer (`midi_file.rs`), encoders, mixdown and loops (`encode.rs`), VRAM query (`gpu.rs`), f32→WAV (`audio.rs`) |
+| `crates/studio-engine` | `MusicBackend` trait + ACE engine bridge (`backend.rs`, `flash.rs`), process isolation/kill (`process.rs`), stems worker wrapper (`stems.rs`), transcription worker wrapper (`transcribe.rs`), beat grid (`beats.rs`), rendering of MIDI tracks (`synth.rs`), chords and sound measurements (`listen.rs`), drum listener (`drum_hits.rs`), `.mid` writer (`midi_file.rs`), encoders, mixdown and loops (`encode.rs`), VRAM query (`gpu.rs`), raw f32 ↔ song files (`audio.rs`) |
 | `crates/studio-server` | `studiod`: descriptions of songs and sounds (`ears.rs`), job queue + library (`state.rs`), REST/WS (`api.rs`), MCP (`mcp.rs`), startup/shutdown/args (`main.rs`) |
-| `crates/studio-synth` | The built-in synth (`voice.rs`), drum machine (`drums.rs`), their effects (`fx.rs`) and the effects of any track (`chain.rs`): notes + a sound → audio. Pure Rust, no files. Used by the server to render tracks and by the GUI to preview notes |
+| `crates/studio-synth` | The built-in synth (`voice.rs`), drum machine (`drums.rs`), their effects (`fx.rs`) and the effects of any track (`chain.rs`), song files on disk (`file.rs`): notes + a sound → audio. Pure Rust. Used by the server to render tracks and by the GUI to preview notes |
 | `crates/studio-gui` | Rune GUI: state + logic (`main.rs`), layout (`view.rs`), HTTP/WS client (`api.rs`), cpal mixer (`audio.rs`), waveform peaks (`waveform.rs`), note editor, drum machine and sound panel (`editor.rs`), effects panel (`effects.rs`), session log (`log.rs`) |
 | `crates/studio-cli` | `studio models / generate / import / beats` without the server; `studio mcp` (`mcp.rs`) relays stdio to the server |
 | `worker/` | `stems.py` (audio-separator, htdemucs_6s) and `midi.py` (basic-pitch ONNX) with their uv project; `music/` for the engine: uv project and `download.py` |
@@ -58,7 +58,7 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 | Generate a song from a caption + optional lyrics, duration, bpm, key, seed, model | `state.rs` `run_generate`; `backend.rs` `AceEngineBackend::generate`; `flash.rs` | ✅ CLI, REST, MCP and GUI (by user and by autotest) |
 | Model loads into the GPU on first use only (~75–150 s), then stays loaded | `backend.rs` `engine()` | ✅ logs show "model loaded … ready in 74–88 s" |
 | Progress stages: loading model → plan → music (token-based %) → writing audio | `backend.rs` `generate`, `state.rs` `progress` | ✅ seen in gui.log/studiod.log |
-| Engine output (raw f32) → 48 kHz stereo 16-bit WAV | `audio.rs` `f32_to_wav` | ✅ |
+| Engine output (raw f32) → 48 kHz stereo 16-bit FLAC | `audio.rs` `from_f32` | ✅ |
 | Cancel any job, at any point (setup, download, load, generation, retake, import, split, transcription) | `state.rs` `cancel` → the job's `CancellationToken` | ✅ load and generation live on the GPU; `cargo test` |
 | Engine crash: the job fails, the next one starts a new engine | `flash.rs` `is_alive`; `backend.rs` `engine()` | ✅ engine killed mid-job, live; `cargo test` |
 | Swappable music models: `MusicBackend` trait + catalog (ACE Flash default; ACE-Step 1.5 turbo listed, "not installed") | `backend.rs` `catalog`, `AceVariant`; `GET /api/music-models`; GUI model picker | 🟡 listing ✅; only Flash actually runs here |
@@ -67,10 +67,11 @@ Legend: ✅ verified on this machine (Linux, RTX 3060 12 GB) · 🟡 partly veri
 ### 2. Song library (one Song model)
 | Feature | Where | Status |
 |---|---|---|
-| Everything is a `Song` (generated or imported) in `songs/<id>/` with `song.json`, `audio.wav`, optional `stems/`, `midi/`, `retake.*` | `studio-core` `Song`; `state.rs` `put_song`, `load_songs` | ✅ |
+| Everything is a `Song` (generated or imported) in `songs/<id>/` with `song.json`, `audio.flac`, optional `stems/`, `midi/`, `retake.*` | `studio-core` `Song`; `state.rs` `put_song`, `load_songs` | ✅ |
 | Movable library (paths relative to the song), atomic `song.json` writes | `state.rs` `write_song`, `read_song` | ✅ `cargo test` |
 | Rename; delete for good (GUI asks first; refused while splitting) | `state.rs` `edit_song`, `delete_song`; `view.rs` `song_view` | ✅ REST live; clicks in `cargo test` |
 | One-time migration of the first layout (generations/ + projects/) into songs/; duplicates and empty folders moved to `legacy/`, nothing deleted | `state.rs` `migrate` | ✅ on a copy, then on the user's real library (4 songs, 3 split) |
+| Song audio is stored as FLAC, without loss; WAV songs from before are converted at start, each checked sample by sample before its WAV goes | `studio-synth` `file.rs`; `state.rs` `compress_library` | ✅ `cargo test`; copies of two real songs, 769 → 211 MB, all 16 files identical |
 | Import an audio file (FLAC/WAV/MP3/OGG/M4A via ffmpeg), split by default, or convert only | `state.rs` `run_import`; `stems.rs` `convert`; `worker/stems.py --convert-only` | ✅ both modes |
 
 ### 3. Splitting into tracks
@@ -209,12 +210,12 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
   - Nothing has been run on a Mac.
 
 ## Automated tests
-`cargo test`: 81 tests in under a minute, no GPU or weights.
-- `studio-server` (26, with a fake model): queue, cancel, unload, HTTP codes, export, mix, effects, curves, MIDI, samples,
+`cargo test`: 84 tests in under a minute, no GPU or weights.
+- `studio-server` (28, with a fake model): queue, cancel, unload, HTTP codes, export, mix, effects, curves, MIDI, samples,
   retake, agent undo, the app's view, sections, arranging, game layers, library move and migration.
 - `studio-engine/tests/engine.rs` (6, Unix, with `fake_engine.py`): crash recovery, cancel, retake, no process left behind.
 - `studio-engine` units (12): chords, sound measurements, beats, sections, cutting, loops, `.mid` bytes, drum listener.
-- `studio-synth` (15): every effect, curves, samples, levels, pitch, repeatable output.
+- `studio-synth` (16): every effect, curves, samples, levels, pitch, repeatable output.
 - `studio-gui` (21): editors, effects, sections, following an agent, unsaved changes, the audio callback (playback =
   export to the sample). `studio-core` (1): drum patterns as text.
 
@@ -237,7 +238,7 @@ Everything else was verified by:
 - **Agent undo is kept in memory** (last 100 changes) and lost when the server stops.
 - **An agent and the editor on the same track at the same time:** the last save wins.
 - **Beat grids assume a constant tempo.**
-- **Disk:** a split 4-minute song takes ~320 MB (7 WAVs), more with MIDI tracks.
+- **Disk:** a split 4-minute song takes ~100 MB (7 FLACs), more with MIDI tracks.
 - **Curves have straight lines only**, and a setting with a curve ignores its fixed value (the fader does nothing).
 - **Arranging cuts on bar lines**: a word or note held across a cut is cut, with a 12 ms fade.
 - **Game layers leave out the effects of the whole mix**: they can't be divided over layers.

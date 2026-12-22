@@ -1,7 +1,9 @@
 //! Puts parts of a recording in a new order.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow};
 use std::path::Path;
+use studio_core::SAMPLE_RATE;
+use studio_synth::file;
 
 /// Over a cut the sound of before fades into that of after, in this many seconds.
 const JOIN: f64 = 0.012;
@@ -9,15 +11,10 @@ const JOIN: f64 = 0.012;
 /// Write the parts of `src`, [from, to) in frames, one after the other. The length is exactly theirs, so
 /// tracks cut the same way stay together.
 pub fn cut(src: &Path, dst: &Path, parts: &[(usize, usize)]) -> Result<()> {
-    let mut r = hound::WavReader::open(src).with_context(|| src.display().to_string())?;
-    let spec = r.spec();
-    if spec.channels != 2 || spec.bits_per_sample != 16 {
-        bail!("{} is not a 16-bit stereo file", src.display());
-    }
-    let samples: Vec<i16> = r.samples::<i16>().collect::<Result<_, _>>()?;
+    let samples = file::read_stereo(src).map_err(|e| anyhow!(e))?;
     let frame = |i: usize| [samples.get(2 * i).copied().unwrap_or(0), samples.get(2 * i + 1).copied().unwrap_or(0)];
-    let join = (JOIN * spec.sample_rate as f64) as usize;
-    let mut w = hound::WavWriter::create(dst, spec).with_context(|| dst.display().to_string())?;
+    let join = (JOIN * SAMPLE_RATE as f64) as usize;
+    let mut out: Vec<i16> = Vec::with_capacity(parts.iter().map(|(a, b)| 2 * (b - a)).sum());
     let mut before: Option<usize> = None;
     for &(from, to) in parts {
         for i in from..to {
@@ -28,12 +25,11 @@ pub fn cut(src: &Path, dst: &Path, parts: &[(usize, usize)]) -> Result<()> {
                 let old = frame(end + i - from);
                 f = std::array::from_fn(|c| (old[c] as f32 * (1.0 - t) + f[c] as f32 * t).round() as i16);
             }
-            w.write_sample(f[0])?;
-            w.write_sample(f[1])?;
+            out.extend(f);
         }
         before = Some(to);
     }
-    Ok(w.finalize()?)
+    file::write(dst, &out).map_err(|e| anyhow!(e))
 }
 
 #[cfg(test)]

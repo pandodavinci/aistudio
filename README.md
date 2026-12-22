@@ -169,7 +169,7 @@ Defaults:
 
 Inside it:
 - `models/` holds downloaded weights (`ace-music-flash/`, `separator/`).
-- `songs/<id>/` holds `song.json`, `audio.wav` and `stems/*.wav`.
+- `songs/<id>/` holds `song.json`, `audio.flac` and `stems/*.flac`.
 - `logs/` holds:
   - `studiod.log`: requests, jobs, model load/unload.
   - `gui.log`: every click and event.

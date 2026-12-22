@@ -38,7 +38,7 @@ impl Part {
 }
 
 pub fn encode(src: &Path, dst: &Path, format: ExportFormat, tags: &Tags, part: Part) -> Result<()> {
-    if format == ExportFormat::Wav && part == Part::Whole {
+    if part == Part::Whole && src.extension().is_some_and(|e| e == format.ext()) {
         std::fs::copy(src, dst).with_context(|| format!("copy to {}", dst.display()))?;
         return Ok(());
     }
@@ -113,7 +113,7 @@ pub fn mixdown(sources: &[Source], master: Option<&Source>, grid: &Beats) -> Res
 
 fn write(samples: &[i16], channels: u16, rate: u32, dst: &Path, format: ExportFormat, tags: &Tags) -> Result<()> {
     let bytes = match format {
-        ExportFormat::Flac => flac(samples, channels, rate)?,
+        ExportFormat::Flac => studio_synth::file::flac(samples, channels, rate).map_err(|e| anyhow!(e))?,
         ExportFormat::Mp3 => mp3(samples, channels, rate, tags)?,
         ExportFormat::Ogg => ogg(samples, channels, rate, tags)?,
         ExportFormat::Wav => {
@@ -130,30 +130,7 @@ fn write(samples: &[i16], channels: u16, rate: u32, dst: &Path, format: ExportFo
 
 /// Interleaved 16-bit samples, channel count, sample rate.
 fn read_i16(src: &Path) -> Result<(Vec<i16>, u16, u32)> {
-    let mut r = hound::WavReader::open(src).with_context(|| format!("open {}", src.display()))?;
-    let spec = r.spec();
-    let samples: Vec<i16> = match (spec.sample_format, spec.bits_per_sample) {
-        (hound::SampleFormat::Int, 16) => r.samples::<i16>().collect::<Result<_, _>>()?,
-        (hound::SampleFormat::Float, 32) => r
-            .samples::<f32>()
-            .map(|s| s.map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16))
-            .collect::<Result<_, _>>()?,
-        (f, b) => bail!("unsupported WAV sample format {f:?} {b}-bit in {}", src.display()),
-    };
-    Ok((samples, spec.channels, spec.sample_rate))
-}
-
-fn flac(samples: &[i16], channels: u16, rate: u32) -> Result<Vec<u8>> {
-    use flacenc::component::BitRepr;
-    use flacenc::error::Verify;
-    let wide: Vec<i32> = samples.iter().map(|&s| s as i32).collect();
-    let config = flacenc::config::Encoder::default().into_verified().map_err(|(_, e)| anyhow!("flac config: {e:?}"))?;
-    let source = flacenc::source::MemSource::from_samples(&wide, channels as usize, 16, rate as usize);
-    let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
-        .map_err(|e| anyhow!("flac encode: {e:?}"))?;
-    let mut sink = flacenc::bitsink::ByteSink::new();
-    stream.write(&mut sink).map_err(|e| anyhow!("flac write: {e:?}"))?;
-    Ok(sink.as_slice().to_vec())
+    studio_synth::file::read(src).map_err(|e| anyhow!(e))
 }
 
 /// Ogg Vorbis, quality 7 (about 220 kbps). Exactly as long as the input: loops stay seamless.

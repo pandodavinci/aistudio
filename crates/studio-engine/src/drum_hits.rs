@@ -3,7 +3,7 @@
 //! Each piece rises suddenly in its own part of the spectrum: the kick at the bottom, the snare in the
 //! body *and* the noise above it, hats only at the top. A hit is a rise that is large for this song.
 
-use anyhow::{Context, Result};
+use anyhow::{Result, anyhow};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::path::Path;
 use studio_core::Beats;
@@ -58,11 +58,9 @@ fn clear_hit(rise: &[[f32; 4]], band: usize, leave_out: &[bool]) -> f32 {
 }
 
 pub fn find(wav: &Path) -> Result<Vec<HeardNote>> {
-    let mut reader = hound::WavReader::open(wav).with_context(|| wav.display().to_string())?;
-    let spec = reader.spec();
-    let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>()?;
-    let mono: Vec<f32> = samples.chunks(spec.channels as usize).map(|f| f.iter().map(|s| *s as f32).sum::<f32>() / f.len() as f32 / 32768.0).collect();
-    Ok(hits(&mono, spec.sample_rate as f32))
+    let (samples, channels, rate) = studio_synth::file::read(wav).map_err(|e| anyhow!(e))?;
+    let mono: Vec<f32> = samples.chunks(channels as usize).map(|f| f.iter().map(|s| *s as f32).sum::<f32>() / f.len() as f32 / 32768.0).collect();
+    Ok(hits(&mono, rate as f32))
 }
 
 fn hits(mono: &[f32], rate: f32) -> Vec<HeardNote> {
