@@ -133,7 +133,7 @@ drum patterns as text, `describe_song` or `listen` (the user has ears).
 | Same for Windows | `scripts/run.ps1` | ⬜ never run |
 | The app started alone starts the server next to it, which stops when the app closes (`--with-app`) | `api.rs` `start_server`; `state.rs` `last_app_closed` | ✅ live on Linux |
 | A folder to give away | `scripts/package.sh` | ✅ started from there on Linux |
-| Tests and builds for Linux, Windows, macOS on GitHub | `.github/workflows/build.yml` | ⬜ not run yet |
+| Tests and builds for Linux, Windows, macOS on GitHub; a version tag puts the three on the Releases page | `.github/workflows/build.yml` | [Runs](https://github.com/spacebench/aistudio/actions/workflows/build.yml) |
 | `studiod --port N --idle-unload MIN` (env `STUDIO_PORT`, `STUDIO_IDLE_UNLOAD`); prints the `claude mcp add` line | `main.rs` `Args` | ✅ |
 | Idle unload: free the GPU after N minutes with no job (default 10) | `state.rs` `idle_unloader` | ✅ 1 min test: VRAM 11588 → 836 MiB |
 | Graceful stop on Ctrl-C, SIGTERM (Unix), console close (Windows): unload, then exit | `main.rs` `shutdown_signal` | ✅ Ctrl-C/SIGINT (stop in ~4.5 s); ⬜ Windows |

@@ -48,8 +48,12 @@ It has three parts:
 
 Details, code pointers and how each feature was verified: [docs/FEATURES.md](docs/FEATURES.md).
 
-**Status: prototype.** It works end to end on Linux with an NVIDIA GPU. Windows and macOS have
-code paths but have never been run.
+**Status: prototype.** It works end to end on Linux with an NVIDIA GPU. Windows and macOS are
+tested and built on GitHub, but nobody has used the app there yet.
+
+**Download:** ready-made versions for the three systems are on the
+[Releases page](https://github.com/spacebench/aistudio/releases); start `studio-gui`. They are not signed, so Windows and
+macOS warn before the first start. What each version can do: [CHANGELOG.md](CHANGELOG.md).
 
 ```
 studio-gui ──HTTP/WebSocket──┐
