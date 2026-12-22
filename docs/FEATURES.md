@@ -84,7 +84,7 @@ means the one open in the app.
 | App with server, server alone, or app alone | `run.sh`, `run.ps1`, `api.rs` `start_server` | ✅ Linux; ⬜ Windows |
 | The GPU is freed when idle, on exit and after a crash | `state.rs`, `process.rs` | ✅ Linux; ⬜ Windows |
 | A folder to give away, with nothing else to install | `package.sh` | 🟡 ⬜ on an empty computer |
-| Tests on Linux for every code change; a release, started by hand, tests and builds for Linux, Windows and macOS, then tags and publishes | `tests.yml`, `release.yml` | 🟡 the release has not been run in this form |
+| Tests on Linux for every code change; a release, started by hand, tests and builds for Linux, Windows and macOS, then tags and publishes; without the Mac version if only that fails | `tests.yml`, `release.yml` | 🟡 the release has not been run in this form |
 | The app used by hand on Windows or macOS | | ⬜ |
 
 The interface has no automated check of its layout. Snapshots are taken by hand.

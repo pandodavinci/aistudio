@@ -1,6 +1,7 @@
 # Makes a new version. Started by hand: Actions page → release → Run workflow.
 # The version is the one in Cargo.toml, its notes are in CHANGELOG.md. Tests and builds on the three systems;
-# only if all pass, the version is tagged and put on the Releases page.
+# once Linux and Windows pass, the version is tagged and put on the Releases page. A Mac version that fails (GitHub
+# often has no free Mac) is left out: "Re-run failed jobs" adds it later.
 name: release
 on:
   workflow_dispatch:
@@ -105,7 +106,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: inputs.publish
+    # Also when a build failed: the first step below says which ones it can't do without.
+    if: ${{ !cancelled() && inputs.publish && needs.check.result == 'success' }}
     needs: [check, build]
     runs-on: ubuntu-latest
     permissions:
@@ -119,9 +121,18 @@ jobs:
         with:
           path: files
           merge-multiple: true
+      - name: Linux and Windows are there
+        run: ls -l files && test -f files/studio-linux.tar.gz && test -f files/studio-windows.zip
       - name: Publish
         run: |
           # The part of CHANGELOG.md about this version.
           awk -v v="## ${TAG#v} " 'index($0, "## ") == 1 { on = index($0, v) == 1; next } on' CHANGELOG.md > notes.md
           test -s notes.md
-          gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "SpaceBench AI Studio ${TAG#v}" --notes-file notes.md
+          [ -f files/studio-mac.tar.gz ] || printf '\nThere is no Mac version of this release yet.\n' >> notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # Run again, for the Mac version.
+            gh release upload "$TAG" files/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "SpaceBench AI Studio ${TAG#v}" --notes-file notes.md
+          fi
